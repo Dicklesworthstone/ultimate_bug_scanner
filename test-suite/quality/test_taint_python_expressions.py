@@ -365,5 +365,162 @@ class NativeStringSequenceTests(SourceTest):
                 self.scan(source + 'any(part == "item" for part in parts)\n')
 
 
+class NativeTextSourceTests(SourceTest):
+    """Typed native source results must survive ordinary generator consumers."""
+
+    def test_environment_getters_keep_text_and_taint_after_line_checks(self):
+        cases = (
+            ('', 'os.getenv("UBS_INPUT", "")'),
+            ('import os', 'os.getenv("UBS_INPUT", "")'),
+            ('import os.path', 'os.getenv("UBS_INPUT", "")'),
+            ('import os as process', 'process.getenv(key="UBS_INPUT", default="")'),
+            ('from os import getenv as get', 'get("UBS_INPUT", "")'),
+            ('import os\nget = os.getenv', 'get("UBS_INPUT", "")'),
+            ('import os', 'os.environ.get("UBS_INPUT", "")'),
+            ('from os import environ as environment', 'environment.get("UBS_INPUT", "")'),
+            ('import os\nget = os.environ.get', 'get("UBS_INPUT", "")'),
+            ('import os', 'os.environ.__getitem__("UBS_INPUT")'),
+        )
+        for setup, producer in cases:
+            with self.subTest(producer=producer):
+                source = ((setup + '\n' if setup else '') + f'value = {producer}\n'
+                          'any("x" in line for line in value.splitlines())\n'
+                          'eval(value)\n')
+                rows = self.assert_rules(source, 'eval')
+                self.assertEqual([(row['line'], row['col']) for row in rows],
+                                 [(len(source.splitlines()), 1)])
+
+    def test_native_text_readers_keep_text_and_taint_after_line_checks(self):
+        for stream in ('sys.stdin', 'sys.__stdin__'):
+            for operation in ('read()', 'read(-1)', 'read(None)', 'readline()',
+                              'readline(8)', '__next__()'):
+                with self.subTest(stream=stream, operation=operation):
+                    self.assert_rules(
+                        f'import sys\nvalue = {stream}.{operation}\n'
+                        'any("x" in line for line in value.splitlines())\neval(value)\n', 'eval')
+        self.assert_rules(
+            'from sys import stdin as stream\nread = stream.read\nvalue = read()\n'
+            'any("x" in line for line in value.splitlines())\neval(value)\n', 'eval')
+
+    def test_readlines_returns_native_text_elements_instead_of_a_string(self):
+        for operation in ('readlines()', 'readlines(0)', 'readlines(None)', 'readlines(8)'):
+            with self.subTest(operation=operation):
+                self.assert_rules(
+                    f'import sys\nlines = sys.stdin.{operation}\n'
+                    'any("x" in line for line in lines)\neval("".join(lines))\n', 'eval')
+        with self.assertRaises(taint_py.AnalysisLimit):
+            self.scan('import sys\nvalue = sys.stdin.readlines()\n'
+                      'any(line for line in value.splitlines())\n')
+
+    def test_zero_reads_and_overwrites_keep_clean_results(self):
+        for operation in ('read(0)', 'read(False)', 'readline(0)'):
+            with self.subTest(operation=operation):
+                self.assert_rules(f'import sys\nvalue = sys.stdin.{operation}\n'
+                                  'any("x" in line for line in value.splitlines())\neval(value)\n')
+        for setup, producer in (('import sys', 'sys.stdin.read()'),
+                                ('import os', 'os.getenv("UBS_INPUT", "")')):
+            with self.subTest(producer=producer):
+                self.assert_rules(setup + f'\nvalue = {producer}\nvalue = "fixed"\n'
+                                  'any("x" in line for line in value.splitlines())\neval(value)\n')
+
+    def test_selected_factories_and_alias_helpers_keep_native_result_authority(self):
+        for setup, producer in (('import sys', 'sys.stdin.read()'),
+                                ('import sys', 'sys.stdin.readlines()'),
+                                ('import os', 'os.getenv("UBS_INPUT", "")')):
+            lines = 'value' if 'readlines' in producer else 'value.splitlines()'
+            sink = '"".join(value)' if 'readlines' in producer else 'value'
+            for body in (f'return {producer}', f'value = {producer}\n    return value'):
+                with self.subTest(producer=producer, body=body):
+                    self.assert_rules(setup + f'\ndef read():\n    {body}\n'
+                                      'def identity(value):\n    return value\n'
+                                      f'value = identity(read())\nany("x" in line for line in {lines})\n'
+                                      f'eval({sink})\n', 'eval')
+
+    def test_native_type_proofs_do_not_sanitize_payloads(self):
+        sinks = (('os.system(value)', ('command',)),
+                 ('cursor.execute(value)', ('sql',)),
+                 ('HttpResponse(value)', ('xss',)),
+                 ('requests.get(value)', ('ssrf',)),
+                 ('cursor.execute("SELECT * FROM t WHERE k = ?", (value,))', ()))
+        for producer in ('os.getenv("UBS_INPUT", "")', 'sys.stdin.read()'):
+            for sink, expected in sinks:
+                with self.subTest(producer=producer, sink=sink):
+                    self.assert_rules('import os, sys, requests\n' + f'value = {producer}\n'
+                                      'any("x" in line for line in value.splitlines())\n'
+                                      + sink + '\n', *expected)
+
+    def test_custom_defaults_sizes_and_binary_values_do_not_gain_text_identity(self):
+        cases = (
+            ('import os', 'os.getenv("UBS_INPUT")'),
+            ('import os', 'os.getenv("UBS_INPUT", opaque)'),
+            ('import os', 'os.getenv(opaque, "")'),
+            ('import os', 'os.getenv("UBS_INPUT", b"")'),
+            ('import sys', 'sys.stdin.read(opaque)'),
+            ('import sys', 'sys.stdin.read(size=0)'),
+            ('import sys', 'sys.stdin.readline(None)'),
+            ('import sys', 'sys.stdin.buffer.read()'),
+            ('import os\nclass Text(str):\n    pass', 'os.getenv("UBS_INPUT", Text(""))'),
+        )
+        for setup, producer in cases:
+            with self.subTest(producer=producer), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan(setup + f'\nvalue = {producer}\n'
+                          'any("x" in line for line in value.splitlines())\n')
+
+    def test_opaque_producer_frames_do_not_gain_native_consumer_authority(self):
+        cases = (
+            'import os\ndef fallback():\n    owned = opaque()\n    return ""\n'
+            'value = os.getenv("UBS_INPUT", fallback())\n',
+            'import os\ndef key():\n    owned = opaque()\n    return "UBS_INPUT"\n'
+            'value = os.getenv(key(), "")\n',
+            'import sys\ndef read():\n    owned = opaque()\n    return sys.stdin.read()\n'
+            'value = read()\n',
+        )
+        for source in cases:
+            with self.subTest(source=source), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan(source + 'any("x" in line for line in value.splitlines())\n')
+
+    def test_source_namespaces_and_internal_protocols_cannot_escape_native_proof(self):
+        cases = (
+            'import os\nos.environ.decodevalue = replacement\nvalue = os.getenv("UBS_INPUT", "")\n',
+            'import os\nos.environ.encodekey = replacement\nvalue = os.getenv("UBS_INPUT", "")\n',
+            'import os\nstore = os.environ._data\nstore[key] = replacement\nvalue = os.getenv("UBS_INPUT", "")\n',
+            'import os\nconsume(os)\nvalue = os.getenv("UBS_INPUT", "")\n',
+            'consume(os)\nvalue = os.getenv("UBS_INPUT", "")\n',
+            'namespace = os\nconsume(namespace)\nvalue = os.getenv("UBS_INPUT", "")\n',
+            'import os.path\nconsume(os)\nvalue = os.getenv("UBS_INPUT", "")\n',
+            'import os.path\nget = os.getenv\nconsume(os)\nvalue = get("UBS_INPUT", "")\n',
+            'import os.path\nmodule = os\nconsume(module)\nvalue = os.environ.get("UBS_INPUT", "")\n',
+            'import os\nconsume(os.environ)\nvalue = os.getenv("UBS_INPUT", "")\n',
+            'import sys\nconsume(sys)\nvalue = sys.stdin.read()\n',
+            'consume(sys)\nvalue = sys.stdin.read()\n',
+            'stream = sys.stdin\nconsume(stream)\nvalue = stream.read()\n',
+            'import sys\nstream = sys.stdin\nconsume(stream)\nvalue = stream.read()\n',
+        )
+        for source in cases:
+            with self.subTest(source=source), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan(source + 'any("x" in line for line in value.splitlines())\n')
+
+    def test_custom_decoder_callbacks_cannot_be_hidden_by_native_text_results(self):
+        prefix = ('import sys, os, codecs\nvalue_after = "fixed"\n'
+                  'def on_decode(error):\n    global value_after\n'
+                  '    value_after = os.getenv("UBS_INPUT", "")\n'
+                  '    return ("fixed", error.end)\n')
+        registrations = (
+            'codecs.register_error("ubs_payload", on_decode)\n'
+            'sys.stdin.reconfigure(encoding="ascii", errors="ubs_payload")\nvalue = sys.stdin.read()\n',
+            'change = sys.stdin.reconfigure\ncodecs.register_error("ubs_payload", on_decode)\n'
+            'change(encoding="ascii", errors="ubs_payload")\nvalue = sys.stdin.read()\n',
+            'from codecs import register_error as install_handler\n'
+            'install_handler("ubs_payload", on_decode)\nstream = sys.stdin\n'
+            'stream.reconfigure(encoding="ascii", errors="ubs_payload")\nvalue = stream.read()\n',
+            'read = sys.stdin.read\ncodecs.register_error("ubs_payload", on_decode)\n'
+            'sys.stdin.reconfigure(encoding="ascii", errors="ubs_payload")\nvalue = read()\n',
+        )
+        for registration in registrations:
+            with self.subTest(registration=registration), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan(prefix + registration +
+                          'if any(line for line in value.splitlines()):\n    eval(value_after)\n')
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

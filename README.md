@@ -9,7 +9,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT%2BOpenAI%2FAnthropic%20Rider-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
-[![Version](https://img.shields.io/badge/version-5.5.177-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
+[![Version](https://img.shields.io/badge/version-5.5.178-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
 
 <div align="center">
 
@@ -2268,6 +2268,14 @@ helper returns, integer indexing, slices, and simple eager string
 comprehensions retain their source facts. Supported generator consumers can
 analyze these elements without treating every split result as an opaque
 iterator. The model does not assume a list length or a valid index.
+
+Native text stdin reads and environment getters with a proven string default
+also retain their string identity through these operations and selected helpers.
+For example, checking lines with `any(...)` no longer stops analysis before a
+later SQL, command or `eval` sink. An exact zero-size text read stays clean, and
+separate SQL parameter bindings do not become query text. Binary readers,
+arbitrary defaults, modified source namespaces and custom decoding callbacks
+remain explicit analysis boundaries; they do not acquire native type guarantees.
 
 Aliased `+=` writes update the shared list's source facts. Element writes,
 opaque calls, and storage inside another object revoke the old element proof.

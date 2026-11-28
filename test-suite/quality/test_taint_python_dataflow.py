@@ -2827,6 +2827,68 @@ class RunnerIntegrationTests(unittest.TestCase):
         self.assertEqual(sites, expected, report)
         return report
 
+    def test_native_text_sources_module_and_runner_keep_sites_and_completion(self):
+        cases = (
+            ('environment', 'import os\ntext = os.getenv("UBS_QUERY", "")\n'
+             'if any(line for line in text.splitlines()):\n    cursor.execute(text)\n', [(4, 5)], False),
+            ('stdin', 'import sys\ntext = sys.stdin.read()\n'
+             'if any(line for line in text.splitlines()):\n    cursor.execute(text)\n', [(4, 5)], False),
+            ('bound-query', 'import os\ntext = os.getenv("UBS_QUERY", "")\n'
+             'if any(line for line in text.splitlines()):\n'
+             '    cursor.execute("SELECT * FROM t WHERE name = ?", (text,))\n', [], False),
+            ('zero-read', 'import sys\ntext = sys.stdin.read(0)\n'
+             'any(line for line in text.splitlines())\ncursor.execute(text)\n', [], False),
+            ('binary-boundary', 'import sys\ncursor.execute(input())\n'
+             'text = sys.stdin.buffer.read()\n'
+             'any(line for line in text.splitlines())\ncursor.execute(text)\n', [(2, 1)], True),
+        )
+        artifacts = ROOT / 'test-suite/artifacts/python-native-text-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='formats-', dir=artifacts))
+        for name, source, expected, partial in cases:
+            project = scratch / name
+            project.mkdir()
+            target = project / 'view.py'
+            target.write_text(source, encoding='utf-8')
+            (project / 'unselected.py').write_text('cursor.execute(input())\n', encoding='utf-8')
+            for meta in (False, True):
+                for output in ('json', 'sarif'):
+                    with self.subTest(case=name, meta=meta, output=output):
+                        report = self.zip_public_report(target, project / f'{meta}-{output}', meta=meta,
+                            output=output, expected=expected, partial=partial, partial_label='opaque operand')
+                        if output == 'json':
+                            self.assertEqual((report['totals'] if meta else report)['critical'], len(expected), report)
+
+    def test_native_text_source_cache_edits_suppression_and_partial_nonreuse(self):
+        artifacts = ROOT / 'test-suite/artifacts/python-native-text-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='cache-', dir=artifacts))
+        target = scratch / 'view.py'
+        prefix = ('import os\ntext = os.getenv("UBS_QUERY", "")\n'
+                  'any(line for line in text.splitlines())\n')
+        unsafe = prefix + 'cursor.execute(text)\n'
+        clean = prefix + 'cursor.execute("SELECT 1")\n'
+        suppressed = prefix + 'cursor.execute(text)  # ubs:ignore[python.taint.sql]\n'
+        for index, (source, expected, hits) in enumerate((
+                (unsafe, [(4, 1)], 0), (unsafe, [(4, 1)], 1), (clean, [], 0),
+                (suppressed, [], 0), (unsafe, [(4, 1)], 1))):
+            with self.subTest(index=index):
+                target.write_text(source, encoding='utf-8')
+                report = self.zip_public_report(target, scratch / f'cache-{index}', meta=True, output='json',
+                                               expected=expected, cache=True)
+                self.assertEqual(report['profile']['cache_hits'], hits, report)
+        entries = set((scratch / 'cache').glob('*/files/**/*.json'))
+        self.assertTrue(entries, 'Completed native text source scans must be reusable')
+        target.write_text('import os\ncursor.execute(input())\n'
+                          'text = os.getenv("UBS_QUERY", opaque)\n'
+                          'any(line for line in text.splitlines())\n', encoding='utf-8')
+        for index in range(2):
+            with self.subTest(partial=index):
+                self.zip_public_report(target, scratch / f'partial-{index}', meta=True, output='json',
+                    expected=[(2, 1)], partial=True, cache=True, partial_label='opaque operand')
+                self.assertEqual(set((scratch / 'cache').glob('*/files/**/*.json')), entries,
+                                 'Incomplete native source analysis must not enter the complete-result cache')
+
     def test_zip_module_and_runner_json_sarif_keep_sites_status_and_selection(self):
         prefix = 'import sys\nfor label, query in zip(["SELECT 1"], sys.stdin):\n'
         cases = (

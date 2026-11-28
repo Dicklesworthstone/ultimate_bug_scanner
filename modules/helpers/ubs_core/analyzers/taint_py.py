@@ -85,6 +85,8 @@ _STDIN_PARSER_CARRIERS = (_STDIN_EAGER_PARSERS | _STDIN_CSV_PARSERS | _STDIN_STR
                              'enumerate', 'builtins.enumerate', 'filter', 'builtins.filter',
                              'map', 'builtins.map'})
 _STDIN_OPAQUE_ARGUMENTS = '@stdin:opaque-arguments'
+_TEXT_SOURCE_CALLS = frozenset({'os.getenv', 'os.environ.get', 'os.environ.__getitem__'})
+_TEXT_SOURCE_CARRIERS = _TEXT_SOURCE_CALLS | frozenset({'os', 'os.environ', 'os.environb', 'os._Environ'})
 _SOURCE_MEMBERS = {'os': frozenset({'getenv', 'getenvb', 'environ', 'environb'}),
                    'sys': frozenset({'argv', 'stdin', '__stdin__'}),
                    'builtins': frozenset({'iter', 'list', 'tuple', 'next', 'zip', 'enumerate', 'filter', 'map', 'len', 'bytearray'}),
@@ -992,6 +994,88 @@ def _readonly_builtin_modules(nodes, parents):
         if valid:
             result.add(name)
     return frozenset(result)
+
+
+def _native_text_source_escapes(nodes, parents):
+    """Find exposed stdlib source namespaces before granting result types.
+
+    A saved getter still depends on the live environ/stream implementation.
+    Follow finite direct aliases, but refuse transport through containers,
+    opaque calls, returned namespaces and private environment machinery.
+    This is an authority proof only; ordinary source taint is unchanged.
+    """
+    carriers = set(_TEXT_SOURCE_CARRIERS | _STDIN_STREAMS | _STDIN_API_NAMES | {'sys', 'codecs'})
+    carriers.update(f'{stream}.reconfigure' for stream in ('sys.stdin', 'sys.__stdin__'))
+    aliases = defaultdict(set, {name: {name} for name in carriers & _IMPLICIT_IDENTITIES})
+    for node in nodes:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                qualified = ('.' * node.level + (node.module + '.' if node.module else '') + alias.name
+                             if isinstance(node, ast.ImportFrom) else
+                             alias.name if alias.asname else alias.name.split('.', 1)[0])
+                if qualified.startswith('codecs.'):
+                    carriers.add(qualified)
+                if qualified in carriers:
+                    aliases[alias.asname or alias.name.split('.')[0]].add(qualified)
+
+    def parts(expression):
+        attributes = []
+        while isinstance(expression, ast.Attribute):
+            attributes.append(expression.attr)
+            expression = expression.value
+        suffix = ''.join('.' + attribute for attribute in reversed(attributes))
+        return (expression.id, suffix) if isinstance(expression, ast.Name) else (None, '')
+
+    dependents = defaultdict(list)
+    for node in nodes:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            base, suffix = parts(node.value)
+            if base is None:
+                continue
+            targets = node.targets if isinstance(node, ast.Assign) else (node.target,)
+            dependents[base].extend((target.id, suffix) for target in targets if isinstance(target, ast.Name))
+    # Each finite (alias, native identity) pair is propagated once. Long
+    # reversed alias chains must not turn syntax setup into a quadratic walk.
+    pending = deque((alias, name) for alias, names in aliases.items() for name in names)
+    while pending:
+        alias, name = pending.popleft()
+        for target, suffix in dependents.get(alias, ()):
+            qualified = name + suffix
+            if qualified in carriers and qualified not in aliases[target]:
+                aliases[target].add(qualified)
+                pending.append((target, qualified))
+    escaped = set()
+    for node in nodes:
+        if not (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in aliases):
+            continue
+        expression = node
+        parent = parents.get(expression)
+        while isinstance(parent, ast.Attribute) and parent.value is expression:
+            expression, parent = parent, parents.get(parent)
+        base, suffix = parts(expression)
+        names = {name + suffix for name in aliases.get(base, ())}
+        if any(name == 'codecs' or name.startswith('codecs.') for name in names):
+            # Registry/error-handler changes can execute callbacks during a
+            # native read or getenv's filesystem decoding. No codec protocol
+            # is modeled by the exact text-result contract.
+            escaped.update(('os', 'sys'))
+        if names & {'sys.stdin.reconfigure', 'sys.__stdin__.reconfigure'}:
+            escaped.add('sys')
+        if any(name.startswith(('os.environ.', 'os.environb.'))
+               and name.rsplit('.', 1)[-1] in {'_data', 'encodekey', 'encodevalue', 'decodekey', 'decodevalue'}
+               for name in names):
+            escaped.add('os')
+        protected = names & carriers
+        if not protected:
+            continue
+        if isinstance(parent, ast.Call) and parent.func is expression:
+            continue
+        if isinstance(parent, (ast.Assign, ast.AnnAssign)) and parent.value is expression:
+            targets = parent.targets if isinstance(parent, ast.Assign) else (parent.target,)
+            if all(isinstance(target, ast.Name) for target in targets):
+                continue
+        escaped.update(name.split('.', 1)[0] for name in protected)
+    return frozenset(escaped)
 
 
 def _terminal_generator(function):
@@ -3614,6 +3698,71 @@ class _Flow:
             or isinstance(value, ast.Constant) and type(value.value) is str for value in choices)
 
     @staticmethod
+    def text_source_binding(node, name, argument_binding, *, producer_unproved=False):
+        """Return only the native types guaranteed by a supported call shape."""
+        if (not isinstance(node, ast.Call) or any(isinstance(value, ast.Starred) for value in node.args)
+                or any(keyword.arg is None for keyword in node.keywords)):
+            return None
+        if name in _TEXT_SOURCE_CALLS:
+            parameters = ('key',) if name.endswith('__getitem__') else ('key', 'default')
+            if len(node.args) > len(parameters) or len(parameters) == 1 and node.keywords:
+                return None
+            supplied = dict(zip(parameters, node.args))
+            for keyword in node.keywords:
+                if keyword.arg not in parameters or keyword.arg in supplied:
+                    return None
+                supplied[keyword.arg] = keyword.value
+            if 'key' not in supplied or len(parameters) == 2 and 'default' not in supplied:
+                # getenv/get can return None or an arbitrary default unchanged.
+                # The guaranteed-string slice requires an explicit native str.
+                return None
+            bindings = tuple(argument_binding(expression) for expression in supplied.values())
+            if not all(_Flow.native_string_binding(binding) for binding in bindings):
+                return None
+            safe = not producer_unproved and not any(_Flow.unproved_producer(value) for value in bindings)
+            return _GeneratorString(format_safe=safe)
+        stream = _STDIN_READERS.get(name)
+        if stream not in {'sys.stdin', 'sys.__stdin__'} or node.keywords:
+            return None  # Binary readers and arbitrary read() methods are not text.
+        method = name.rsplit('.', 1)[-1]
+        if len(node.args) > (0 if method == '__next__' else 1):
+            return None
+        values = _binding_choices(argument_binding(node.args[0])) if node.args else frozenset()
+        if node.args and (not values or not all(isinstance(value, ast.Constant)
+                and (type(value.value) in {int, bool}
+                     or value.value is None and method in {'read', 'readlines'}) for value in values)):
+            return None  # A custom __index__ can execute arbitrary code.
+        safe = not producer_unproved
+        if method in {'read', 'readline'} and values and all(value.value == 0 for value in values):
+            return _LiteralString('', format_safe=safe)
+        element = _GeneratorString(format_safe=safe)
+        return _NativeSequence(element, safe) if method == 'readlines' else element
+
+    def text_source_stable(self, node, name):
+        """Prove source namespaces and their native conversion hooks intact."""
+        root = name.split('.', 1)[0]
+        if any(root in engine.native_text_source_escapes for engine in self.engine.generator_peers):
+            return False
+        members = ({'getenv', 'environ', 'environb', '_Environ', 'get', '__getitem__',
+                    'encodekey', 'encodevalue', 'decodekey', 'decodevalue', '_data',
+                    'encode', 'decode', '__code__', '__defaults__', '__kwdefaults__'} if root == 'os' else
+                   {'stdin', '__stdin__', 'read', 'readline', 'readlines', '__next__',
+                    '__index__', '__code__', '__defaults__', '__kwdefaults__'})
+        return self.stdin_parser_stable(node, members=members)
+
+    def native_text_source(self, node, target, state):
+        name = (target if isinstance(target, str) else target.name
+                if isinstance(target, _BoundCallable) and target.namespace_proven else None)
+        if name not in _TEXT_SOURCE_CALLS and _STDIN_READERS.get(name) not in {'sys.stdin', 'sys.__stdin__'}:
+            return None
+        for expression in (*node.args, *(keyword.value for keyword in node.keywords)):
+            self.require_value(self.expression_bindings.get(expression))
+        if not self.text_source_stable(node, name):
+            return None
+        return self.text_source_binding(node, name, self.expression_bindings.get,
+            producer_unproved=isinstance(target, _BoundCallable) and target.producer_unproved)
+
+    @staticmethod
     def unproved_producer(binding):
         return any(isinstance(value, _UnprovedProducer)
                    or isinstance(value, (_LiteralString, _GeneratorString, _NativeSequence, _NativeRange, _LiteralJoinInstance,
@@ -3696,12 +3845,12 @@ class _Flow:
                 value = _StdinCallableIterator(value.reader, value.eof_terminated, False)
             elif isinstance(value, _ByteBuffer):
                 value = _ByteBuffer(value.empty, False)
-            elif isinstance(value, str) and value in _STDIN_PARSER_CARRIERS | {'range', 'builtins.range'}:
+            elif isinstance(value, str) and value in _STDIN_PARSER_CARRIERS | _TEXT_SOURCE_CARRIERS | {'range', 'builtins.range'}:
                 value = _BoundCallable(value, NO_REFERENCES, namespace_proven=True,
                                        producer_unproved=True)
             elif isinstance(value, _BoundCallable) and (
                     value.receiver_binding is not None
-                    or value.name in _STDIN_PARSER_CARRIERS | {'range', 'builtins.range'}):
+                    or value.name in _STDIN_PARSER_CARRIERS | _TEXT_SOURCE_CARRIERS | {'range', 'builtins.range'}):
                 value = _BoundCallable(value.name, value.references, value.receiver, value.namespace_proven,
                                        True, self.without_format_authority(value.receiver_binding)
                                        if value.receiver_binding is not None else None)
@@ -3850,6 +3999,9 @@ class _Flow:
         if target in ('input', 'builtins.input'):
             return (self.generator_builtins_stable() and len(node.args) <= 1 and not node.keywords
                     and all(self.formatted_string_operand(argument, state) for argument in node.args))
+        native_text = self.native_text_source(node, target, state)
+        if native_text is not None:
+            return not self.unproved_producer(native_text)
         if (target in {'builtins.Exception', 'builtins.ValueError', 'builtins.TypeError', 'builtins.RuntimeError'}
                 and not node.args and not node.keywords):
             # These native zero-argument constructors own no user values and
@@ -3993,6 +4145,23 @@ class _Flow:
                            or isinstance(argument, ast.Name) and isinstance(lookup(argument.id), ast.Constant)
                            and type(lookup(argument.id).value) in {int, bool}
                            for argument in expression.args)
+            if isinstance(expression, ast.Call):
+                def source_binding(operand):
+                    if isinstance(operand, ast.Name):
+                        return lookup(operand.id)
+                    if isinstance(operand, ast.Attribute):
+                        base = source_binding(operand.value)
+                        return base + '.' + operand.attr if isinstance(base, str) else None
+                    return operand if isinstance(operand, ast.Constant) else None
+                binding = source_binding(expression.func)
+                name = (binding if isinstance(binding, str) else binding.name
+                        if isinstance(binding, _BoundCallable) and binding.namespace_proven else None)
+                if (name in _TEXT_SOURCE_CALLS or _STDIN_READERS.get(name) in {'sys.stdin', 'sys.__stdin__'}) and (
+                        self.text_source_stable(expression, name)):
+                    result = self.text_source_binding(expression, name, source_binding,
+                        producer_unproved=isinstance(binding, _BoundCallable) and binding.producer_unproved)
+                    if result is not None and not self.unproved_producer(result):
+                        return True
             return literal_call(expression) is not None
 
         def prompt(expression):
@@ -6853,6 +7022,10 @@ class _Flow:
                 # a later refinement cannot retract an already emitted fact.
                 raise AnalysisLimit('stdin read size through variadic arguments is unresolved; '
                                     'analysis is incomplete')
+            result_binding = self.native_text_source(node, target, state)
+            if result_binding is not None:
+                self.expression_bindings[node] = result_binding
+                self.expression_references[node] = frozenset({node})
             if (name.rsplit('.', 1)[-1] in {'read', 'read1', 'readline'}
                     and isinstance(value, ast.Constant) and type(value.value) in {int, bool}
                     and value.value == 0):
@@ -9408,10 +9581,10 @@ class _Flow:
                 isinstance(value, (_LiteralString, _GeneratorString, _LiteralJoinInstance, _LiteralMethodInstance,
                                    _ArgumentVector, _LiteralMapping, _NativeSequence, _NativeRange, _CsvReader, _StdinCallableIterator, _ZipIterator, _ByteBuffer,
                                    _SymbolicValue, ast.Constant))
-                or isinstance(value, str) and value in _STDIN_PARSER_CARRIERS | {'range', 'builtins.range'}
+                or isinstance(value, str) and value in _STDIN_PARSER_CARRIERS | _TEXT_SOURCE_CARRIERS | {'range', 'builtins.range'}
                 or isinstance(value, _BoundCallable) and (
                     value.receiver_binding is not None
-                    or value.name in _STDIN_PARSER_CARRIERS | {'range', 'builtins.range'})
+                    or value.name in _STDIN_PARSER_CARRIERS | _TEXT_SOURCE_CARRIERS | {'range', 'builtins.range'})
                 for value in _binding_choices(summary.returned_binding) if not _http_contract(value)))
             if not format_frame_inert and isinstance(node, ast.Call):
                 format_frame_inert = (self.generator_predicate_frame(
@@ -9743,6 +9916,11 @@ class _Flow:
         )
         if name in SANITIZERS and not configurable_html:
             fact = _sanitize(fact, SANITIZERS[name])
+        if name in _TEXT_SOURCE_CALLS:
+            result_binding = self.native_text_source(node, target, state)
+            if result_binding is not None:
+                self.expression_bindings[node] = result_binding
+                self.expression_references[node] = frozenset({node})
         if callee.binding in {'input', 'builtins.input'} and self.generator_builtins_stable():
             # Retain this type proof with the evaluated value. Looking up an
             # old call AST later could instead observe a rebound input name.
@@ -11397,6 +11575,7 @@ class _Analysis:
         nodes = tuple(ast.walk(tree))
         self.parents = {child: parent for parent in nodes for child in ast.iter_child_nodes(parent)}
         self.generator_readonly_builtins = _readonly_builtin_modules(nodes, self.parents)
+        self.native_text_source_escapes = _native_text_source_escapes(nodes, self.parents)
         literal_authority, literal_authority_limited = _literal_execution_authority(nodes)
         self.framework_annotation_metadata = any(
             isinstance(node, ast.Attribute) and node.attr in {

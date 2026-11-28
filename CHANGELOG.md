@@ -10,6 +10,12 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Keep native Python text stdin and environment getter results typed through
+  line splitting, generator checks, aliases and selected helpers, preserving
+  downstream SQL, command and eval findings. Exact zero-size reads and bound
+  SQL values remain clean. Custom decoding callbacks, arbitrary defaults and
+  modified source namespaces retain explicit incomplete-analysis results.
+
 - Audit exact PyPI versions from Poetry lockfiles, including disjoint versions and development groups. Unverified package origins leave coverage partial while public pins still contribute advisories.
 
 - Use expanded argument positions for native JavaScript array bounds, including borrowed fill calls. Preserve findings on written elements and keep untouched elements distinct.

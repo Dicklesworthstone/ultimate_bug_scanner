@@ -195,6 +195,37 @@ class RoutingTests(unittest.TestCase):
                                (self.b, ['b.exact', 'ubs.incomplete-display'])):
             self.assertEqual([d['code'] for d in self.render(report, path)], expected)
 
+    def test_merged_ast_evidence_routes_to_its_document_in_complete_and_partial_scans(self):
+        counted = self.finding(self.a, 'counted', col=3, lang='java', fingerprint='counted-ordinal')
+        # The runner fingerprints the counted sink and the AST pack in order,
+        # so two reports of a promoted match can have different ordinals.
+        packed = dict(counted, fingerprint='pack-ordinal')
+        report = self.report([counted], extras={'ast_findings': [self.finding(self.a, 'root.ast')]},
+                             scanners=[{'language': 'java', 'warning': 1, 'extras': {'ast_findings': [
+                                 packed, self.finding(self.b, 'scanner.ast'), dict(packed, col=4),
+                                 self.finding(self.b, 'suppressed', suppressed=True)]}}])
+        for status in ('ok', 'partial'):
+            report['status'] = status
+            for path, expected in ((self.a, ['counted', 'root.ast', 'counted']),
+                                   (self.b, ['scanner.ast'])):
+                with self.subTest(status=status, path=path):
+                    diagnostics = self.render(report, path)
+                    self.assertEqual([d['code'] for d in diagnostics],
+                                     (['ubs.incomplete-analysis'] if status == 'partial' else []) + expected)
+                    if status == 'partial':
+                        self.assertTrue(all(d['data']['ubsAnalysisStatus'] == 'partial' for d in diagnostics))
+
+    def test_invalid_ast_channels_and_unaccounted_scanner_counts_are_refused(self):
+        advisory = self.finding(self.a, 'advisory')
+        for extras in ({'ast_findings': None}, {'ast_findings': [dict(advisory, line=False)]}):
+            for location in ({'extras': extras}, {'scanners': [{'extras': extras}]}):
+                with self.subTest(location=location), self.assertRaises(lsp.ProtocolError):
+                    self.render(self.report([], **location), self.a)
+        report = self.report([], scanners=[{'language': 'go', 'warning': 1,
+                                            'extras': {'ast_findings': [advisory]}}])
+        with self.assertRaises(lsp.ProtocolError):
+            self.render(report, self.a)
+
     def test_display_limit_counts_omissions_per_document_without_losing_shared_records(self):
         records = [self.finding(self.a, f'a.{i}') for i in range(5)]
         records += [self.finding(self.b, 'b.only'), self.finding('', 'shared', scope='project', count=1)]

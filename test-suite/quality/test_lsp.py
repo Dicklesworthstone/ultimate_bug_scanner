@@ -440,6 +440,25 @@ class StdioTests(Fixture):
 
 @unittest.skipUnless(os.environ.get('UBS_LSP_E2E') == '1', 'set UBS_LSP_E2E=1 for actual UBS integration')
 class RealScannerTests(Fixture):
+    def test_advisory_only_java_report_publishes_and_clears_diagnostic(self):
+        self.server.scanner = ROOT / 'ubs'
+        self.server.timeout = 120
+        self.source = self.root / 'Demo.java'
+        self.uri = self.source.as_uri()
+        source = 'class Demo {\n  void show() {\n    System.out\n        .println("hello");\n  }\n}\n'
+        self.source.write_text(source)
+        self.open_document()
+        self.wait(timeout=150)
+        diagnostics = self.reports()[-1]['diagnostics']
+        self.assertEqual([d['code'] for d in diagnostics], ['java.system-println'])
+        self.assertEqual(diagnostics[0]['range']['start'], {'line': 2, 'character': 0})
+        clean = 'class Demo {}\n'
+        self.change(clean)
+        self.source.write_text(clean)
+        self.save()
+        self.wait(timeout=150)
+        self.assertEqual(self.reports()[-1]['diagnostics'], [])
+
     def test_real_ubs_findings_on_open_and_after_saved_edit(self):
         self.server.scanner = ROOT / 'ubs'
         self.server.timeout = 120

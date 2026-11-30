@@ -8,7 +8,7 @@ UBS runner; this adapter is neither a second detector nor an execution sandbox.
 from __future__ import annotations
 
 import argparse
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import heapq
@@ -294,9 +294,18 @@ class ReportIndex:
                 type(totals.get(severity)) is int and totals[severity] == 0
                 for severity in ('critical', 'warning', 'info')):
             records = []
-        ast_records = report.get('ast_findings', [])
-        if not isinstance(records, list) or not isinstance(ast_records, list):
+        if not isinstance(records, list):
             raise ProtocolError('Scanner report has no valid findings ledger')
+        # The runner baseline-filters the AST arrays under extras. The
+        # optional scanner.findings arrays are pre-filter summary previews.
+        advisory_channels = [report.get('ast_findings', [])]
+        for summary in (report, *scanners):
+            extras = summary.get('extras', {})
+            if isinstance(extras, dict) and 'ast_findings' in extras:
+                advisory_channels.append(extras['ast_findings'])
+        if any(not isinstance(channel, list) for channel in advisory_channels):
+            raise ProtocolError('Scanner report has an invalid AST findings ledger')
+        counted_sites = Counter() if any(advisory_channels) else None
         self.by_path = {path: [] for path in paths}
         self.shared = []
         self.omitted = 0
@@ -312,7 +321,8 @@ class ReportIndex:
                 bases.add(candidate.parent if candidate in self.by_path else candidate)
         accounted = {'critical': 0, 'warning': 0, 'info': 0}
         ordinal = 0
-        for counted, channel in ((True, records), (False, ast_records)):
+        for channel_index, channel in enumerate((records, *advisory_channels)):
+            counted = channel_index == 0
             for finding in channel:
                 self.check()
                 ordinal += 1
@@ -337,6 +347,18 @@ class ReportIndex:
                 source, line = finding.get('file'), finding.get('line')
                 if not isinstance(source, str) or not source or type(line) is not int or line < 1:
                     raise ProtocolError('Finding has invalid source coordinates')
+                if counted_sites is not None:
+                    # Java and Ruby can also count a pack match. Its
+                    # fingerprint includes a new ordinal in the AST channel.
+                    column = finding.get('col', 1)
+                    if type(column) is not int or column < 1:
+                        raise ProtocolError('Finding has invalid source coordinates')
+                    site = (source, line, column, rule, message, severity)
+                    if counted:
+                        counted_sites[site] += 1
+                    elif counted_sites[site]:
+                        counted_sites[site] -= 1
+                        continue
                 owners = {Path(os.path.normpath(base / source)) for base in bases} & self.by_path.keys()
                 if len(owners) != 1:
                     # A basename matching two selected roots is ambiguous, not

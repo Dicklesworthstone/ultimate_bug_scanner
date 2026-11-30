@@ -921,6 +921,261 @@ class StdinSourceTests(SourceTest):
         self.assert_rules('import sys, html\neval(html.escape(sys.stdin.read()))\n', 'eval')
 
 
+class ChainedAndSlicedIteratorTests(SourceTest):
+    def test_native_adapters_preserve_stdin_for_each_sink_domain(self):
+        for stream, convert in (('sys.stdin', ''), ('sys.stdin.buffer', '.decode()')):
+            for adapter in (f'itertools.chain({stream})', f'itertools.islice({stream}, 1)'):
+                for sink, rule in (("eval(value)", 'eval'), ("os.system(value)", 'command'),
+                                   ("cursor.execute(value)", 'sql'), ("HttpResponse(value)", 'xss'),
+                                   ("requests.get(value)", 'ssrf')):
+                    with self.subTest(adapter=adapter, sink=sink):
+                        findings = self.assert_rules('import itertools, sys, os, requests\n'
+                            f'value = next({adapter}){convert}\n{sink}\n', rule)
+                        self.assertEqual([finding['line'] for finding in findings], [3])
+                        self.assertIn(stream, findings[0]['message'])
+
+    def test_native_imports_saved_constructors_and_cursor_aliases(self):
+        for setup in (
+                'import itertools as native\nrows = native.chain(sys.stdin)',
+                'from itertools import chain as concatenate\nrows = concatenate(sys.stdin)',
+                'from itertools import islice as take\nrows = take(sys.stdin, 1)',
+                'make = itertools.chain\nitertools = None\nrows = make(sys.stdin)',
+                'make = itertools.islice\nitertools = None\nrows = make(sys.stdin, 1)',
+                'rows = itertools.chain(sys.stdin)\nrows = iter(rows)',
+                'rows = itertools.islice(sys.stdin, 1).__iter__()'):
+            with self.subTest(setup=setup):
+                self.assert_rules('import itertools, sys\n' + setup + '\n'
+                                  'alias = rows\neval(next(alias))\n', 'eval')
+        for adapter in ('itertools.chain(sys.stdin)', 'itertools.islice(sys.stdin, 1)'):
+            with self.subTest(saved_next=adapter):
+                self.assert_rules('import itertools, sys\nrows = ' + adapter + '\n'
+                                  'advance = rows.__next__\neval(advance())\n', 'eval')
+
+    def test_chain_finite_prefixes_and_suffixes_keep_position(self):
+        self.assert_rules('import itertools, sys\nrows = itertools.chain(["fixed"], sys.stdin)\n'
+                          'eval(next(rows))\n')
+        self.assert_rules('import itertools, sys\nrows = itertools.chain(["fixed"], sys.stdin)\n'
+                          'next(rows)\neval(next(rows))\n', 'eval')
+        self.assert_rules('import itertools\nrows = itertools.chain([], ["fixed"], [input()])\n'
+                          'next(rows)\neval(next(rows))\n', 'eval')
+        self.assert_rules('import itertools\nrows = itertools.chain([input()], ["fixed"])\n'
+                          'next(rows)\neval(next(rows))\n')
+        self.assert_rules('import itertools, sys\neval(list(itertools.chain(["fixed"], sys.stdin))[0])\n')
+
+    def test_islice_respects_literal_start_stop_and_step(self):
+        for expression, expected in (
+                ('itertools.islice([input(), "fixed"], 1)', ('eval',)),
+                ('itertools.islice(["fixed", input()], 1)', ()),
+                ('itertools.islice(["fixed", input(), "fixed"], 1, 2)', ('eval',)),
+                ('itertools.islice([input(), "fixed"], 1, None)', ()),
+                ('itertools.islice(["fixed", input()], None, None, 2)', ()),
+                ('itertools.islice([input()], 0)', ()),
+                ('itertools.islice([input()], 2, 1)', ()),
+                ('itertools.islice(sys.stdin, 0)', ())):
+            with self.subTest(expression=expression):
+                self.assert_rules('import itertools, sys\nrows = ' + expression + '\n'
+                                  'for value in rows:\n    eval(value)\n', *expected)
+
+    def test_shared_adapter_aliases_advance_once(self):
+        for adapter in ('itertools.chain([input(), "fixed"])',
+                        'itertools.islice([input(), "fixed"], 2)'):
+            with self.subTest(adapter=adapter):
+                self.assert_rules('import itertools\nrows = ' + adapter + '\nalias = rows\n'
+                                  'next(rows)\neval(next(alias))\n')
+        for adapter in ('itertools.chain(["fixed", input()])',
+                        'itertools.islice(["fixed", input()], 2)'):
+            with self.subTest(adapter=adapter):
+                self.assert_rules('import itertools\nrows = ' + adapter + '\nalias = rows\n'
+                                  'next(rows)\neval(next(alias))\n', 'eval')
+
+    def test_islice_advances_its_shared_input_and_stays_lazy(self):
+        self.assert_rules('import itertools\nitems = itertools.chain(["fixed", input(), "fixed"])\n'
+                          'rows = itertools.islice(items, 1, 2)\n'
+                          'eval(next(items))\n')
+        self.assert_rules('import itertools\nitems = itertools.chain(["fixed", input(), "fixed"])\n'
+                          'rows = itertools.islice(items, 1, 2)\nnext(items)\n'
+                          'eval(next(rows))\n')
+        self.assert_rules('import itertools\nitems = itertools.chain(["fixed", "fixed", input()])\n'
+                          'rows = itertools.islice(items, 0, 2, 2)\nlist(rows)\n'
+                          'eval(next(items))\n', 'eval')
+        self.assert_rules('import itertools\nitems = itertools.chain(["fixed", input()])\n'
+                          'rows = itertools.islice(items, 0)\nlist(rows)\nnext(items)\n'
+                          'eval(next(items))\n', 'eval')
+
+    def test_selected_helpers_preserve_native_constructor_and_input(self):
+        for expression in ('itertools.chain(stream)', 'itertools.islice(stream, 1)'):
+            with self.subTest(expression=expression):
+                self.assert_rules('import itertools, sys\ndef make(stream):\n'
+                                  '    return ' + expression + '\n'
+                                  'eval(next(make(sys.stdin)))\n', 'eval')
+                self.assert_rules('import itertools, sys\ndef consume(stream):\n'
+                                  '    for value in ' + expression + ':\n        eval(value)\n'
+                                  'consume(sys.stdin)\n', 'eval')
+
+    def test_native_materialization_preserves_contents(self):
+        for adapter in ('itertools.chain(sys.stdin)', 'itertools.islice(sys.stdin, 1)'):
+            for consumer in ('list', 'tuple'):
+                with self.subTest(adapter=adapter, consumer=consumer):
+                    self.assert_rules('import itertools, sys\nrows = ' + consumer + '(' + adapter + ')\n'
+                                      'eval(rows[0])\n', 'eval')
+            with self.subTest(adapter=adapter, consumer='for'):
+                self.assert_rules('import itertools, sys\nfor value in ' + adapter + ':\n'
+                                  '    eval(value)\n', 'eval')
+
+    def test_native_iterator_handles_and_bound_parameters_are_not_code(self):
+        for adapter in ('itertools.chain(sys.stdin)', 'itertools.islice(sys.stdin, 1)'):
+            with self.subTest(adapter=adapter):
+                self.assert_rules('import itertools, sys\nrows = ' + adapter + '\neval("fixed")\n')
+                self.assert_rules('import itertools, sys\nrows = ' + adapter + '\n'
+                                  'cursor.execute("SELECT ?", (next(rows),))\n')
+                self.assert_rules('import itertools, sys, html\nrows = ' + adapter + '\n'
+                                  'HttpResponse(html.escape(next(rows)))\n')
+                self.assert_rules('import itertools, sys, html\nrows = ' + adapter + '\n'
+                                  'eval(html.escape(next(rows)))\n', 'eval')
+        self.assert_rules('import itertools, sys\n'
+                          'eval(next(itertools.chain([sys.stdin.read(0)])))\n')
+
+    def test_finite_exhaustion_does_not_repeat_payload(self):
+        for adapter in ('itertools.chain([input()])', 'itertools.islice([input()], 1)'):
+            with self.subTest(adapter=adapter):
+                self.assert_rules('import itertools\nrows = ' + adapter + '\nlist(rows)\n'
+                                  'eval(next(rows, "fixed"))\n')
+        self.assert_rules('import itertools\neval(next(itertools.chain(), "fixed"))\n')
+        self.assert_rules('import itertools, sys\n'
+                          'eval(next(itertools.islice(sys.stdin, 0), "fixed"))\n')
+        for adapter in ('itertools.chain(sys.stdin)', 'itertools.islice(sys.stdin, 10)'):
+            with self.subTest(native_eof=adapter):
+                self.assert_rules('import itertools, sys\nrows = ' + adapter + '\nlist(rows)\n'
+                                  'sys.stdin.seek(0)\neval(next(rows, "fixed"))\n')
+
+    def test_stdin_read_failure_does_not_certify_adapter_cursor(self):
+        for adapter in ('itertools.chain(sys.stdin)', 'itertools.islice(sys.stdin, 10)'):
+            with self.subTest(adapter=adapter), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan('import itertools, sys\nrows = ' + adapter + '\n'
+                          'try:\n    next(rows)\nexcept OSError:\n'
+                          '    eval(next(rows, "fixed"))\n')
+
+    def test_opaque_inputs_bounds_and_flattening_are_explicit(self):
+        for expression in ('itertools.chain(opaque, sys.stdin)',
+                           'itertools.chain(*arguments)',
+                           'itertools.islice(sys.stdin, stop)',
+                           'itertools.islice(sys.stdin, 0, 2, step)',
+                           'itertools.chain.from_iterable([["fixed"], sys.stdin])'):
+            with self.subTest(expression=expression), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan('import itertools, sys\nrows = ' + expression + '\neval(next(rows))\n')
+
+    def test_native_member_replacement_cannot_keep_native_proof(self):
+        for member in ('chain', 'islice'):
+            args = 'sys.stdin' if member == 'chain' else 'sys.stdin, 1'
+            with self.subTest(member=member), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan('import itertools, sys\nitertools.' + member + ' = replacement\n'
+                          'eval(next(itertools.' + member + '(' + args + ')))\n')
+
+    def test_partial_adapters_retain_independent_findings(self):
+        engine = taint_py._Analysis(ast.parse('import itertools, sys\neval(input())\n'
+            'rows = itertools.islice(sys.stdin, limit)\n'))
+        with self.assertRaises(taint_py.AnalysisLimit) as caught:
+            engine.analyze()
+        self.assertEqual({(kind, line) for kind, line, _column, _label in caught.exception.effects},
+                         {('eval', 2)})
+
+    def test_invalid_scalar_bounds_preserve_all_operand_ownership(self):
+        for expression in ('itertools.islice(sys.stdin, "bad", Owner())',
+                           'itertools.islice(sys.stdin, 0, "bad", Owner())'):
+            source = ('import itertools, sys\nquery = "safe"\nclass Owner:\n'
+                      '    def __del__(self):\n        global query\n        query = input()\n'
+                      'try:\n    ' + expression + '\n'
+                      'except ValueError:\n    cursor.execute(query)\n')
+            with self.subTest(expression=expression), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan(source)
+
+    def test_nested_chain_prefixes_keep_shared_cursor_positions(self):
+        self.assert_rules('import itertools, sys\n'
+                          'eval(list(itertools.chain(itertools.chain(["safe"]), sys.stdin))[0])\n')
+        self.assert_rules('import itertools, sys\ninner = itertools.chain(["safe"])\n'
+                          'values = list(itertools.chain(inner, inner, sys.stdin))\n'
+                          'eval(values[1])\n', 'eval')
+        self.assert_rules('import itertools, sys\ninner = itertools.chain(["safe", input()])\n'
+                          'next(inner)\nvalues = list(itertools.chain(inner, inner, sys.stdin))\n'
+                          'eval(values[0])\n', 'eval')
+
+    def test_islice_prefixes_before_unknown_chain_tails_keep_exact_first_value(self):
+        for prefix, expected in (
+                ('itertools.islice(["fixed", input()], 1)', ()),
+                ('itertools.islice(["fixed", input()], 1, 2)', ('eval',)),
+                ('itertools.islice(["fixed", input()], 0)', ('eval',))):
+            with self.subTest(prefix=prefix):
+                self.assert_rules('import itertools, sys\n'
+                    'eval(list(itertools.chain(' + prefix + ', sys.stdin))[0])\n', *expected)
+
+    def test_guaranteed_chain_prefix_executes_loop_body_before_widening(self):
+        for prefix in ('["fixed"]', 'itertools.chain(["fixed"])',
+                       'itertools.islice(["fixed", input()], 1)'):
+            for terminal in ('', '    break\n', '    continue\n'):
+                with self.subTest(prefix=prefix, terminal=terminal):
+                    self.assert_rules('import itertools, sys\nquery = input()\n'
+                        'for row in itertools.chain(' + prefix + ', sys.stdin):\n'
+                        '    query = "fixed"\n' + terminal + 'cursor.execute(query)\n')
+        self.assert_rules('import itertools, sys\nquery = input()\n'
+            'for row in itertools.chain(["fixed"], sys.stdin):\n'
+            '    if flag:\n        break\n    query = "fixed"\n'
+            'cursor.execute(query)\n', 'sql')
+
+    def test_loop_body_advances_shared_chain_without_replaying_prefix(self):
+        for consume in ('next(rows, "fixed")', 'next(alias, "fixed")', 'list(alias)'):
+            for terminal in ('', '    break\n'):
+                with self.subTest(consume=consume, terminal=terminal):
+                    self.assert_rules('import itertools, sys\n'
+                        'rows = itertools.chain(["fixed", input()], sys.stdin)\nalias = rows\n'
+                        'query = input()\nfor row in rows:\n    ' + consume + '\n'
+                        '    query = "fixed"\n' + terminal + 'cursor.execute(query)\n')
+        self.assert_rules('import itertools, sys\n'
+            'rows = itertools.chain(["fixed", input()], sys.stdin)\nalias = rows\n'
+            'query = "fixed"\nfor row in rows:\n    query = next(alias, "fixed")\n'
+            '    break\ncursor.execute(query)\n', 'sql')
+
+    def test_native_python_witnesses_for_laziness_shared_cursors_and_eof(self):
+        source = '''
+import io
+import itertools
+import json
+
+stream = io.StringIO('first\\nsecond\\n')
+rows = itertools.chain(['fixed'], stream)
+alias = rows
+prefix = [next(rows), stream.readline(), next(alias), next(rows, 'done')]
+stream.seek(0)
+assert next(rows, 'done') == 'done'
+
+items = iter(['first', 'second', 'third', 'fourth'])
+rows = itertools.islice(items, 1, 2)
+lazy = [next(items), next(rows), next(rows, 'done'), next(items)]
+
+items = iter(['first', 'second', 'third'])
+rows = itertools.islice(items, 0, 2, 2)
+stepped = [list(rows), next(items)]
+
+items = iter(['first', 'second'])
+assert list(itertools.islice(items, 0)) == []
+assert next(items) == 'first'
+assert list(itertools.islice([1], 2, 1)) == []
+
+stream = io.StringIO('payload')
+rows = itertools.islice(stream, 10)
+exhausted = list(rows)
+stream.seek(0)
+assert next(rows, 'done') == 'done'
+print(json.dumps([prefix, lazy, stepped, exhausted]))
+'''
+        result = subprocess.run([sys.executable, '-c', textwrap.dedent(source)],
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [
+            ['fixed', 'first\n', 'second\n', 'done'],
+            ['first', 'third', 'done', 'fourth'],
+            [['first'], 'third'], ['payload']])
+
+
 class ZipIteratorTests(SourceTest):
     def test_native_zip_stream_rows_reach_each_sink(self):
         sinks = (("eval(code)", 'eval'), ("os.system(code)", 'command'),
@@ -2826,6 +3081,65 @@ class RunnerIntegrationTests(unittest.TestCase):
                 self.assertIn(partial_label, json.dumps(invocation))
         self.assertEqual(sites, expected, report)
         return report
+
+    def test_chain_islice_module_and_runner_preserve_sites_selection_and_partial_findings(self):
+        cases = (
+            ('unsafe', 'import itertools, sys\ndef make(stream):\n'
+             '    return itertools.chain(["SELECT 1"], stream)\nrows = make(sys.stdin)\n'
+             'next(rows)\ncursor.execute(next(rows))\n'
+             'cursor.execute(next(itertools.islice(sys.stdin, 1)))\n', [(6, 1), (7, 1)], False),
+            ('clean', 'import itertools, sys\n'
+             'cursor.execute(next(itertools.chain(["SELECT 1"], sys.stdin)))\n'
+             'cursor.execute(next(itertools.islice(sys.stdin, 0), "SELECT 1"))\n'
+             'cursor.execute("SELECT ?", (next(itertools.chain(sys.stdin)),))\n', [], False),
+            ('partial', 'import itertools, sys\ncursor.execute(input())\n'
+             'rows = itertools.islice(sys.stdin, limit)\n', [(2, 1)], True),
+        )
+        artifacts = ROOT / 'test-suite/artifacts/python-chain-islice-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='formats-', dir=artifacts))
+        for name, source, expected, partial in cases:
+            project = scratch / name
+            project.mkdir()
+            target = project / 'view.py'
+            target.write_text(source, encoding='utf-8')
+            (project / 'unselected.py').write_text('cursor.execute(input())\n', encoding='utf-8')
+            for meta in (False, True):
+                for output in ('json', 'sarif'):
+                    with self.subTest(case=name, meta=meta, output=output):
+                        report = self.zip_public_report(target, project / f'{meta}-{output}', meta=meta,
+                            output=output, expected=expected, partial=partial, partial_label='islice')
+                        if output == 'json':
+                            self.assertEqual((report['totals'] if meta else report)['critical'], len(expected), report)
+
+    def test_chain_islice_cache_edits_suppression_and_partial_nonreuse(self):
+        artifacts = ROOT / 'test-suite/artifacts/python-chain-islice-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='cache-', dir=artifacts))
+        target = scratch / 'view.py'
+        prefix = ('import itertools, sys\n'
+                  'rows = itertools.islice(itertools.chain(sys.stdin), 1)\n')
+        unsafe = prefix + 'cursor.execute(next(rows))\n'
+        clean = prefix + 'cursor.execute("SELECT ?", (next(rows),))\n'
+        suppressed = prefix + 'cursor.execute(next(rows))  # ubs:ignore[python.taint.sql]\n'
+        for index, (source, expected, hits) in enumerate((
+                (unsafe, [(3, 1)], 0), (unsafe, [(3, 1)], 1), (clean, [], 0),
+                (suppressed, [], 0), (unsafe, [(3, 1)], 1))):
+            with self.subTest(index=index):
+                target.write_text(source, encoding='utf-8')
+                report = self.zip_public_report(target, scratch / f'cache-{index}', meta=True, output='json',
+                                               expected=expected, cache=True)
+                self.assertEqual(report['profile']['cache_hits'], hits, report)
+        entries = set((scratch / 'cache').glob('*/files/**/*.json'))
+        self.assertTrue(entries, 'Completed iterator-adapter scans must create reusable cache entries')
+        target.write_text('import itertools, sys\ncursor.execute(input())\n'
+                          'rows = itertools.islice(sys.stdin, limit)\n', encoding='utf-8')
+        for index in range(2):
+            with self.subTest(partial=index):
+                self.zip_public_report(target, scratch / f'partial-{index}', meta=True, output='json',
+                    expected=[(2, 1)], partial=True, cache=True, partial_label='islice')
+                self.assertEqual(set((scratch / 'cache').glob('*/files/**/*.json')), entries,
+                                 'An incomplete iterator-adapter scan must not enter the completed cache')
 
     def test_native_text_sources_module_and_runner_keep_sites_and_completion(self):
         cases = (

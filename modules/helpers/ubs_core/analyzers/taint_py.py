@@ -79,7 +79,9 @@ _STDIN_API_NAMES = (frozenset(_STDIN_READERS) | frozenset(_STDIN_ITERATORS)
                     | frozenset(_STDIN_BUFFER_WRITERS) | _STDIN_UNMODELED)
 _STDIN_EAGER_PARSERS = frozenset({'json.load', 'tomllib.load'})
 _STDIN_CSV_PARSERS = frozenset({'csv.reader', 'csv.DictReader'})
+_ITERTOOLS_ADAPTERS = frozenset({'itertools.chain', 'itertools.islice'})
 _STDIN_PARSER_CARRIERS = (_STDIN_EAGER_PARSERS | _STDIN_CSV_PARSERS | _STDIN_STREAMS
+                          | _ITERTOOLS_ADAPTERS | {'itertools'}
                           | frozenset(_STDIN_READERS)
                           | {'json', 'tomllib', 'csv', 'sys', 'iter', 'builtins.iter', 'zip', 'builtins.zip',
                              'enumerate', 'builtins.enumerate', 'filter', 'builtins.filter',
@@ -92,6 +94,7 @@ _SOURCE_MEMBERS = {'os': frozenset({'getenv', 'getenvb', 'environ', 'environb'})
                    'builtins': frozenset({'iter', 'list', 'tuple', 'next', 'zip', 'enumerate', 'filter', 'map', 'len', 'bytearray'}),
                    'json': frozenset({'load', 'loads', 'JSONDecoder', '_default_decoder'}),
                    'tomllib': frozenset({'load', 'loads'}),
+                   'itertools': frozenset({'chain', 'islice'}),
                    **{stream: methods | {'__iter__', 'buffer', 'raw', 'readinto', 'readinto1'}
                       for stream, methods in _STDIN_METHODS.items()}}
 # Keep a precise prefix plus an aggregate unknown-length suffix in summaries.
@@ -653,6 +656,10 @@ class _ZipIterator:
     # Its selected body/defaults/cells must survive ordinary name rebinding.
     mapper: object = None
     mapper_call: ast.Call | None = None
+    # Lazy adapters retain the actual input cursors, including aliases shared
+    # with their caller. Their rows bound work; inputs supply values at resume.
+    inputs: tuple = ()
+    slice_bounds: tuple = ()
 
 
 def _literal_choices(binding):
@@ -1235,6 +1242,8 @@ def _analysis_comparison_steps(a, b, evidence):
                 and a.fallible == b.fallible and a.fallible_at_end == b.fallible_at_end
                 and a.native_kind == b.native_kind and a.exhaustible == b.exhaustible
                 and a.native_streams == b.native_streams and a.mapper_call is b.mapper_call
+                and a.slice_bounds == b.slice_bounds
+                and (yield (a.inputs, b.inputs, evidence))
                 and (yield (a.mapper, b.mapper, evidence))
                 and (yield (a.rows, b.rows, evidence)))
     return a == b
@@ -4806,6 +4815,8 @@ class _Flow:
             elif isinstance(value, _ZipIterator):
                 value = replace(value, rows=tuple(self.map_cell_bindings(
                     row, map_ref, memo, map_objects=map_objects) for row in value.rows),
+                    inputs=tuple(self.map_cell_bindings(child, map_ref, memo, map_objects=map_objects)
+                                 for child in value.inputs),
                     cursor=map_ref(value.cursor),
                     mapper=self.map_cell_bindings(value.mapper, map_ref, memo, map_objects=map_objects),
                     references=map_objects(value.references) if map_objects else value.references)
@@ -5545,7 +5556,7 @@ class _Flow:
                     if (value.native_kind == 'filter' and not value.repeating
                             and isinstance(value.mapper, _ClosureValue) and value.mapper.cells):
                         return True
-                    pending.extend((*value.rows, value.mapper))
+                    pending.extend((*value.rows, *value.inputs, value.mapper))
                 elif isinstance(value, _BoundCallable):
                     pending.append(value.receiver_binding)
                 elif isinstance(value, _BoundClassMethod):
@@ -5923,12 +5934,22 @@ class _Flow:
             if not iterator.exhaustible:
                 raise AnalysisLimit('native map exhaustion is unproved; analysis is incomplete')
             if iterator.repeating:
+                prefix, current, tail_facts = [], state.copy(), []
+                while self.native_prefix(iterator, current):
+                    yielded, exhausted = self.zip_step(current, iterator)
+                    if exhausted is not None or len(yielded) != 1:
+                        raise AnalysisLimit('native chain prefix identity is unresolved; analysis is incomplete')
+                    current, fact, binding = yielded[0]
+                    validate(binding)
+                    prefix.append((binding, fact))
                 def iteration(branch, fact, binding):
                     validate(binding)
                     facts.append(fact)
+                    tail_facts.append(fact)
                     return branch
-                branches.append(self.zip_walk(state, iterator, iteration))
-                outputs.append(None)
+                branches.append(self.zip_walk(current, iterator, iteration))
+                outputs.append(_ArgumentVector((*prefix, (_ArgumentExpansion(), join_facts(*tail_facts))))
+                               if prefix else None)
                 continue
             pending = [(state.copy(), ())]
             while pending:
@@ -5951,8 +5972,230 @@ class _Flow:
         return join_facts(*facts, *(fact for output in outputs if output is not None
                                    for _binding, fact in output.operands))
 
-    def install_zip_iterator(self, node, state, iterator):
-        """Share native row/cursor ownership across zip, enumerate and filter."""
+    def native_prefix(self, iterator, state):
+        """Prove the next adapter pull yields without executing a callback.
+
+        The private cursor map follows aliases through nested adapters. A
+        shared input consumed by one segment cannot be counted a second time.
+        The real transfer still performs every read and preserves its effects.
+        """
+        if iterator.native_kind not in {'chain', 'islice'} or state.cells is None:
+            return False
+        positions = {}
+
+        def pull(value, depth=0):
+            self.engine.budget.spend()
+            if depth >= _MAX_CAPTURE_DEPTH:
+                raise AnalysisLimit('native itertools nesting exceeds the bounded model; analysis is incomplete')
+            contents = state.cells.contents.get(value.cursor)
+            if (contents is None or contents.bound is not True
+                    or not isinstance(contents.binding, _ZipCursor)
+                    or value.cursor in state.cells.multiple or value.references & state.mutated):
+                return None
+            index = positions.get(value.cursor, contents.binding.index)
+            if index < 0:
+                return False
+            if value.native_kind == 'chain':
+                while index < len(value.inputs):
+                    outcome = pull(value.inputs[index], depth + 1)
+                    if outcome is None:
+                        return None
+                    if outcome:
+                        positions[value.cursor] = index
+                        return True
+                    index += 1
+                positions[value.cursor] = -1
+                return False
+            if value.native_kind == 'islice':
+                start, stop, step = value.slice_bounds
+                while True:
+                    target = start if index <= start else start + ((index - start + step - 1) // step) * step
+                    finishing = stop is not None and target >= stop
+                    target = max(start, stop) if finishing else target
+                    if index >= target and finishing:
+                        positions[value.cursor] = -1
+                        return False
+                    outcome = pull(value.inputs[0], depth + 1)
+                    if outcome is None:
+                        return None
+                    if not outcome:
+                        positions[value.cursor] = -1
+                        return False
+                    consumed = index + 1
+                    if index == target and not finishing:
+                        positions[value.cursor] = start + 1 if stop is None else consumed
+                        return True
+                    index = consumed
+            if value.native_kind != 'items' or value.optional or value.repeating or value.fallible:
+                return None
+            if index >= len(value.rows):
+                positions[value.cursor] = -1
+                return False
+            positions[value.cursor] = index + 1
+            return True
+
+        return pull(iterator) is True
+
+    def itertools_input(self, state, position):
+        """Capture a native iterable without advancing its shared cursor."""
+        expression, fact, binding, references = position
+        choices = _binding_choices(binding)
+        if len(choices) == 1 and isinstance(next(iter(choices)), _ZipIterator):
+            iterator = next(iter(choices))
+            if references & state.mutated or iterator.references & state.mutated:
+                raise AnalysisLimit('native itertools backing mutation is unresolved; analysis is incomplete')
+            pending = [(iterator, 0)]
+            while pending:
+                child, depth = pending.pop()
+                self.engine.budget.spend()
+                if depth >= _MAX_CAPTURE_DEPTH:
+                    raise AnalysisLimit('native itertools nesting exceeds the bounded model; analysis is incomplete')
+                pending.extend((value, depth + 1) for value in child.inputs)
+            return iterator
+        elements, length, backing, fallible = self.zip_input(expression, fact, binding, references, state)
+        rows = tuple(_ArgumentVector(((value, incoming),)) for value, incoming, _refs in elements)
+        iterator = _ZipIterator(rows, None, backing, optional=length is None,
+                                repeating=length is None, fallible=fallible, fallible_at_end=fallible,
+                                native_kind='items', exhaustible=all(
+                                    not isinstance(value, _StdinCallableIterator) or value.eof_terminated
+                                    for value in choices))
+        # The argument's AST is a distinct allocation site, but its evaluated
+        # binding remains a stream/vector rather than being replaced by this
+        # private cursor. A nested adapter instead keeps the original cursor.
+        return self.capture_zip_iterator(expression, state, iterator)
+
+    def itertools_value(self, node, state, target, name, inputs):
+        """Bounded native chain/islice, preserving lazy input ownership."""
+        if (isinstance(target, _BoundCallable) and target.producer_unproved
+                or not self.stdin_parser_stable(node, members={'chain', 'islice', '__iter__', '__next__', '__index__'})):
+            raise AnalysisLimit('native itertools callable identity is unresolved; analysis is incomplete')
+        positions = self.call_positions(node, inputs.arguments, state)
+        if (None in inputs.keywords or any(isinstance(expression, (ast.Starred, _ArgumentExpansion))
+                                          for expression, _fact, _binding, _refs in positions)):
+            raise AnalysisLimit('native itertools argument expansion is unresolved; analysis is incomplete')
+        if inputs.keywords or name == 'itertools.islice' and not 2 <= len(positions) <= 4:
+            # Releasing rejected operands can run their finalizers. Without
+            # proving that ownership, an arity error is not an inert edge.
+            raise AnalysisLimit('native itertools call shape is unresolved; analysis is incomplete')
+        if len(positions) > _MAX_VECTOR_CONTEXT:
+            raise AnalysisLimit('native itertools argument count exceeds the bounded model; analysis is incomplete')
+        symbolic = set()
+        for _expression, _fact, binding, _references in positions:
+            self.require_value(binding)
+            choices = _binding_choices(binding)
+            if not choices:
+                return CLEAN
+            symbolic.update(value.parameter for value in choices if isinstance(value, _SymbolicValue))
+        if symbolic:
+            self.zip_parameters.update(symbolic)
+            return join_facts(*inputs.arguments)
+        if name == 'itertools.chain':
+            children = tuple(self.itertools_input(state, position) for position in positions)
+            count = sum(len(child.rows) for child in children)
+            self.engine.budget.spend(count)
+            if count > self.comprehension_budget:
+                raise AnalysisLimit('native chain rows exceed the bounded model; analysis is incomplete')
+            rows = tuple(row for child in children for row in child.rows)
+            return self.install_zip_iterator(node, state, _ZipIterator(
+                rows, None, frozenset().union(*(child.references for child in children)),
+                repeating=any(child.repeating for child in children), native_kind='chain', inputs=children,
+                exhaustible=all(child.exhaustible for child in children)))
+        # Prove the input's ownership even when a bad bound raises before
+        # iteration. This captures native metadata only, consuming no value.
+        child = self.itertools_input(state, positions[0])
+        bounds, invalid_bound = [], False
+        for expression, _fact, binding, references in positions[1:]:
+            if (isinstance(expression, ast.UnaryOp) and isinstance(expression.op, (ast.UAdd, ast.USub))
+                    and isinstance(expression.operand, ast.Constant)
+                    and type(expression.operand.value) in {int, bool}):
+                integer = int(expression.operand.value)
+                bound = -integer if isinstance(expression.op, ast.USub) else integer
+            elif isinstance(binding, ast.Constant) and type(binding.value) in {int, bool, type(None)}:
+                bound = int(binding.value) if binding.value is not None else None
+            elif isinstance(binding, (_LiteralString, _GeneratorString, ast.Constant)):
+                if isinstance(binding, (_LiteralString, _GeneratorString)) and not binding.format_safe:
+                    raise AnalysisLimit('native islice bound producer effects are unresolved; analysis is incomplete')
+                # All operands were evaluated before this type error. Prove
+                # later operands inert before discarding their owned objects.
+                invalid_bound, bound = True, None
+            else:
+                raise AnalysisLimit('native islice bound protocol or producer is unresolved; analysis is incomplete')
+            if references & state.mutated:
+                raise AnalysisLimit('native islice bound identity is unresolved; analysis is incomplete')
+            bounds.append(bound)
+        if invalid_bound:
+            self.pending.append(_Completion('raise', state.copy(), exception_type='ValueError'))
+            state.reachable = False
+            return CLEAN
+        start, stop, step = ((0, bounds[0], 1) if len(bounds) == 1 else
+                            (bounds[0], bounds[1], 1) if len(bounds) == 2 else tuple(bounds))
+        start = 0 if start is None else start
+        step = 1 if step is None else step
+        if start < 0 or stop is not None and stop < 0 or step <= 0 or any(
+                value is not None and value > sys.maxsize for value in (start, stop, step)):
+            self.pending.append(_Completion('raise', state.copy(), exception_type='ValueError'))
+            state.reachable = False
+            return CLEAN
+        if max(start, stop or 0, step) > self.comprehension_budget:
+            raise AnalysisLimit('native islice bounds exceed the bounded model; analysis is incomplete')
+        count = (max(0, (stop - start + step - 1) // step) if stop is not None
+                 else len(child.rows))
+        self.engine.budget.spend(count)
+        return self.install_zip_iterator(node, state, _ZipIterator(
+            (None,) * count, None, child.references,
+            repeating=stop is None and child.repeating, native_kind='islice', inputs=(child,),
+            slice_bounds=(start, stop, step), exhaustible=stop is not None or child.exhaustible))
+
+    def itertools_step(self, state, iterator, phases):
+        """Resume one value; exhaustion belongs to the adapter permanently."""
+        yielded, exhausted = [], []
+        pending = [(state.copy(), phase.index) for phase in phases]
+        while pending:
+            current, index = pending.pop()
+            self.engine.budget.spend()
+            if index < 0 or iterator.native_kind == 'chain' and index >= len(iterator.inputs):
+                current.put_cell(iterator.cursor, _CellContents(binding=_ZipCursor(-1)), written=True)
+                exhausted.append(current)
+                continue
+            if iterator.native_kind == 'chain':
+                # A later input is acquired only after the preceding one
+                # reports EOF. In particular, a definite clean prefix cannot
+                # be skipped because a subsequent stream might be empty.
+                current.put_cell(iterator.cursor, _CellContents(binding=_ZipCursor(index)), written=True)
+                rows, ended = self.zip_step(current, iterator.inputs[index])
+                yielded.extend(rows)
+                if ended is not None:
+                    pending.append((ended, index + 1))
+                continue
+            start, stop, step = iterator.slice_bounds
+            target = start if index <= start else start + ((index - start + step - 1) // step) * step
+            finishing = stop is not None and target >= stop
+            target = max(start, stop) if finishing else target
+            if index >= target and finishing:
+                current.put_cell(iterator.cursor, _CellContents(binding=_ZipCursor(-1)), written=True)
+                exhausted.append(current)
+                continue
+            rows, ended = self.zip_step(current, iterator.inputs[0])
+            if ended is not None:
+                ended.put_cell(iterator.cursor, _CellContents(binding=_ZipCursor(-1)), written=True)
+                exhausted.append(ended)
+            for branch, fact, binding in rows:
+                consumed = index + 1
+                if index == target and not finishing:
+                    # With no finite stop, only the first skip and the step
+                    # phase matter. Saturate after yielding so an unbounded
+                    # stream reaches the existing loop fixed point.
+                    if stop is None:
+                        consumed = start + 1
+                    branch.put_cell(iterator.cursor, _CellContents(binding=_ZipCursor(consumed)), written=True)
+                    yielded.append((branch, fact, binding))
+                else:
+                    branch.put_cell(iterator.cursor, _CellContents(binding=_ZipCursor(consumed)), written=True)
+                    pending.append((branch, consumed))
+        return yielded, _join_states(*exhausted)
+
+    def capture_zip_iterator(self, node, state, iterator):
+        """Allocate a shared cursor without changing the expression binding."""
         cursor = _CellRef(self.scope, '@zip:cursor', (node,))
         cells = state.cell_state()
         child = self.engine.original_calls.get(node, node)
@@ -5974,7 +6217,11 @@ class _Flow:
         if cursor in cells.contents:
             cells.multiple.add(cursor)
         state.put_cell(cursor, _CellContents(binding=_ZipCursor(0)), written=True)
-        self.expression_bindings[node] = replace(iterator, cursor=cursor)
+        return replace(iterator, cursor=cursor)
+
+    def install_zip_iterator(self, node, state, iterator):
+        """Share native row/cursor ownership across native lazy iterators."""
+        self.expression_bindings[node] = self.capture_zip_iterator(node, state, iterator)
         self.expression_references[node] = frozenset({node})
         self.possible_exception(state)
         return CLEAN
@@ -5989,6 +6236,8 @@ class _Flow:
         phases = _binding_choices(contents.binding)
         if contents.bound is not True or not phases or not all(isinstance(phase, _ZipCursor) for phase in phases):
             raise AnalysisLimit('native zip cursor state is unresolved; analysis is incomplete')
+        if iterator.native_kind in {'chain', 'islice'}:
+            return self.itertools_step(state, iterator, phases)
         yielded, exhausted = [], []
         for phase in phases:
             self.engine.budget.spend()
@@ -6010,8 +6259,11 @@ class _Flow:
                 # can resume after seek (or a later read), while earlier
                 # columns may already have advanced on the failed row. Only
                 # fixed-input exhaustion proves this handle stays exhausted.
+                # Private itertools inputs belong to one adapter traversal;
+                # their owner permanently abandons them after observing EOF.
                 ended.put_cell(iterator.cursor, _CellContents(
-                    binding=None if may_read_stream else _ZipCursor(-1)), written=True)
+                    binding=None if may_read_stream and iterator.native_kind != 'items'
+                    else _ZipCursor(-1)), written=True)
                 exhausted.append(ended)
             if phase.index < 0 or phase.index >= len(iterator.rows):
                 continue
@@ -6024,7 +6276,7 @@ class _Flow:
                 yielded.extend(mapped)
                 exhausted.append(stopped)
                 continue
-            value = row.operands[0][0] if iterator.native_kind == 'filter' else row
+            value = row.operands[0][0] if iterator.native_kind in {'filter', 'items'} else row
             yielded.append((branch, join_facts(*(fact for _value, fact in row.operands)), value))
         return yielded, _join_states(*exhausted)
 
@@ -6051,9 +6303,9 @@ class _Flow:
         return join_facts(*facts)
 
     def zip_materialize(self, node, state, iterators):
-        if any(iterator.native_kind == 'map' or iterator.native_kind == 'filter' and not iterator.repeating
+        if any(iterator.native_kind in {'map', 'chain', 'islice'} or iterator.native_kind == 'filter' and not iterator.repeating
                for iterator in iterators):
-            if not all(iterator.native_kind == 'map' or iterator.native_kind == 'filter' and not iterator.repeating
+            if not all(iterator.native_kind in {'map', 'chain', 'islice'} or iterator.native_kind == 'filter' and not iterator.repeating
                        for iterator in iterators):
                 raise AnalysisLimit('native map materialization alternatives are unresolved; analysis is incomplete')
             return self.map_materialize(node, state, iterators)
@@ -6217,6 +6469,10 @@ class _Flow:
 
     def zip_call(self, node, state, target, name, inputs):
         native = isinstance(target, str) or isinstance(target, _BoundCallable) and target.namespace_proven
+        if native and name in _ITERTOOLS_ADAPTERS:
+            return self.itertools_value(node, state, target, name, inputs)
+        if native and name == 'itertools.chain.from_iterable':
+            raise AnalysisLimit('native chain outer iterable ownership is unresolved; analysis is incomplete')
         if native and name in {'map', 'builtins.map'}:
             if isinstance(target, _BoundCallable) and target.producer_unproved:
                 raise AnalysisLimit('native map callable producer effects are unresolved; analysis is incomplete')
@@ -6306,6 +6562,12 @@ class _Flow:
         if not iterator.exhaustible:
             raise AnalysisLimit('native iterator exhaustion is unproved; analysis is incomplete')
         head, finished = state.copy(), None
+        while head is not None and iterator.repeating and self.native_prefix(iterator, head):
+            yielded, exhausted = self.zip_step(head, iterator)
+            finished = _join_states(finished, exhausted)
+            head = _join_states(*(iteration(branch, fact, row) for branch, fact, row in yielded))
+            # The body can advance the same cursor through another alias.
+            # Recompute its guarantee instead of replaying a stale prefix.
         remaining = len(iterator.rows) + 1
         while head is not None:
             yielded, exhausted = self.zip_step(head, iterator)
@@ -6807,11 +7069,11 @@ class _Flow:
         def native(binding):
             return all((self.stdin_identity(value) in _STDIN_STREAMS
                         or self.stdin_identity(value) in _STDIN_READERS
-                        or isinstance(value, str) and value in _STDIN_CSV_PARSERS | {
+                        or isinstance(value, str) and value in _STDIN_CSV_PARSERS | _ITERTOOLS_ADAPTERS | {
                             'iter', 'builtins.iter', 'zip', 'builtins.zip', 'enumerate', 'builtins.enumerate',
                             'filter', 'builtins.filter', 'map', 'builtins.map', 'str', 'builtins.str'}
                         or isinstance(value, _BoundCallable) and value.namespace_proven
-                        and value.name in _STDIN_CSV_PARSERS | {
+                        and value.name in _STDIN_CSV_PARSERS | _ITERTOOLS_ADAPTERS | {
                             'iter', 'builtins.iter', 'zip', 'builtins.zip', 'enumerate', 'builtins.enumerate',
                             'filter', 'builtins.filter', 'map', 'builtins.map', 'str', 'builtins.str'})
                        and not (isinstance(value, _BoundCallable) and value.producer_unproved)
@@ -6850,7 +7112,7 @@ class _Flow:
             return False
         returned = body[0].value
         if isinstance(returned, ast.Call):
-            return (identity(returned.func) in _STDIN_CSV_PARSERS | {
+            return (identity(returned.func) in _STDIN_CSV_PARSERS | _ITERTOOLS_ADAPTERS | {
                         'iter', 'builtins.iter', 'zip', 'builtins.zip', 'enumerate', 'builtins.enumerate',
                         'filter', 'builtins.filter', 'map', 'builtins.map'}
                     and all(inert(value) for value in returned.args)
@@ -7891,6 +8153,9 @@ class _Flow:
                 choices.append(replace(target, rows=tuple(self.substitute_binding(
                     row, bound, references, node, call_name, values, substitute=substitute, cells=cells)
                     for row in target.rows), cursor=(cells or {}).get(target.cursor, target.cursor),
+                    inputs=tuple(self.substitute_binding(child, bound, references, node, call_name, values,
+                                                         substitute=substitute, cells=cells)
+                                 for child in target.inputs),
                     mapper=self.substitute_binding(target.mapper, bound, references, node, call_name, values,
                                                    substitute=substitute, cells=cells),
                     references=actual))

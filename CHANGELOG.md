@@ -10,6 +10,12 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Trace native Python `itertools.chain` and `itertools.islice` through shared
+  cursors, selected helpers, loops and list/tuple consumers. Preserve stdin
+  text and byte provenance without contaminating definite clean prefixes,
+  respect lazy slicing and permanent adapter exhaustion, and keep opaque
+  producer effects and uncertain read recovery explicitly incomplete.
+
 - Evaluate Ruby indexed-assignment receivers and keys before the right-hand
   side, preserving captured objects through aliases, selected helpers, blocks
   and parallel assignments. Keep writes made before exceptions while preventing

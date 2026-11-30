@@ -2092,6 +2092,10 @@ class SwiftNarrowingOperators(unittest.TestCase):
             ('if ready { return } else { throw Missing() }', False),
             ('if ready { log() }; return', False),
             ('if ready { return } else { Swift.fatalError("missing") }', False),
+            ('logger.fatalError("reported")', True),
+            ('let report = preconditionFailure', True),
+            ('RETURN()', True),
+            ('warn(); Swift.preconditionFailure("missing")', False),
         )
         for body, unsafe in cases:
             for prefix, rule, site in (
@@ -2102,6 +2106,26 @@ class SwiftNarrowingOperators(unittest.TestCase):
                     rows = scan_text(Path('Branches.swift'), source)
                     self.assertEqual([(row[0], row[2:4]) for row in rows],
                                      [(rule, site)] if unsafe else [])
+
+    def test_nil_must_entail_entry_to_the_exiting_branch(self):
+        from ubs_core.analyzers.narrowing_swift import scan_text
+        for condition, unsafe in (
+            ('value == nil && enabled', True),
+            ('value == nil, enabled', True),
+            ('(value == nil || retry), enabled', True),
+            ('(value == nil || retry) && enabled', True),
+            ('value == nil || retry ? enabled : fallback', True),
+            ('value == nil', False),
+            ('(value == nil)', False),
+            ('(value == nil) || retry', False),
+            ('(value == nil || retry(first, second))', False),
+            ('value == nil || retry && enabled', False),
+        ):
+            with self.subTest(condition=condition):
+                source = f'if {condition} {{ return }}\nuse(value!)'
+                rows = scan_text(Path('Conditions.swift'), source)
+                self.assertEqual([(row[0], row[2:4]) for row in rows],
+                                 [('negative_nil_guard', (2, 5))] if unsafe else [])
 
     def test_public_json_and_sarif_distinguish_comparisons_from_unwraps(self):
         import hashlib
@@ -2122,6 +2146,8 @@ class SwiftNarrowingOperators(unittest.TestCase):
                    for name, tail, lines in cases]
         sources.extend((
             ('conditional-exit', 'if value == nil { if ready { return } }\nuse(value!)', [2]),
+            ('conditional-nil', 'if value == nil, ready { return }\nuse(value!)', [2]),
+            ('function-reference', 'if value == nil { let report = preconditionFailure }\nuse(value!)', [2]),
             ('exhaustive-exit', 'if value == nil { if ready { return } else { throw Missing() } }\nuse(value!)', []),
         ))
         for name, source, lines in sources:

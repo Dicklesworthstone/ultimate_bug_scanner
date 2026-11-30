@@ -20,7 +20,6 @@ POSITIVE_NIL_GUARD = re.compile(r"\bif\b\s*\(?\s*([A-Za-z_]\w*)\s*!=\s*nil\b[^{}
 OPTIONAL_CHAIN_GUARD = re.compile(r"\bif\b\s*\(?\s*([A-Za-z_]\w*)\s*\?\.[^{};]*\{")
 EXIT_PATTERN = re.compile(
     r"\b(?:return|throw|break|continue)\b|\b(?:fatalError|preconditionFailure)\b",
-    re.IGNORECASE,
 )
 
 # (kind, pattern, message template, skip_on_exit) — messages must stay byte-identical
@@ -76,21 +75,39 @@ def unwrap_after_guard(code: str, start: int, end: int, name: str) -> int | None
     return None
 
 
+def nil_enters_guard(condition: str, name: str) -> bool:
+    """Prove that nil alone selects the exiting arm of a leading nil check."""
+    from ubs_core.analyzers.taint_swift_traversal import (
+        swift_parts, swift_ungroup, swift_validated_tokens,
+    )
+
+    try:
+        tokens = swift_ungroup(swift_validated_tokens(condition))
+        # A condition list or ternary can reject nil even when the first
+        # comparison is true. Calls and subscripts hide their own separators.
+        if len(swift_parts(tokens, {",", "?"})) != 1:
+            return False
+        first = swift_ungroup(swift_parts(tokens, {"||"})[0])
+    except ValueError:
+        return False
+    return tuple(token.value for token in first) == (name, "==", "nil")
+
+
 def guard_body_exits(text: str, code: str, start: int, end: int) -> bool:
     """A return from a callback or only one branch leaves a fall-through path."""
     if not EXIT_PATTERN.search(code, start, end):
         return False
-    if code.find("{", start, end) == -1:
+    if code[start:end].strip() in {"return", "break", "continue"}:
         return True
-    # Only guards with nested bodies and an exit token need statement parsing.
-    # Retain the existing lexical treatment for unsupported Swift syntax.
+    # Even a flat body can mention an exit function as a value or member.
+    # Use the same statement check for both flat and nested guard bodies.
     from ubs_core.analyzers.taint_swift_traversal import SwiftParser
 
     body = text[start:end]
     try:
         statements = SwiftParser(body, recover=True).functions[-1].body
     except ValueError:
-        return True
+        return False
 
     def exits(block):
         for statement in block:
@@ -125,9 +142,10 @@ def scan_text(path: Path, text: str) -> list[tuple[str, Path, int, int, str]]:
     for kind, pattern, template, skip_on_exit in _GUARD_SPECS:
         for match in pattern.finditer(code):
             brace = match.end() - 1
-            if skip_on_exit and guard_body_exits(text, code, brace + 1, ends[brace]):
-                continue
             name = match.group(1)
+            if (skip_on_exit and guard_body_exits(text, code, brace + 1, ends[brace])
+                    and nil_enters_guard(text[match.start() + len("if"):brace], name)):
+                continue
             pos = unwrap_after_guard(code, ends[brace] + 1, ends[parents[brace]], name)
             if pos is not None:
                 line, col = line_col(text, pos)

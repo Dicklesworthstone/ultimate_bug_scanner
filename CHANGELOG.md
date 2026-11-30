@@ -10,6 +10,9 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Report Swift forced unwraps when a conditional nil check can fall through
+  or its body only references an exit function.
+
 - Reduce Python project analysis memory by sharing each import component’s peer
   table and releasing completed flow states after attribute-source lookup.
 

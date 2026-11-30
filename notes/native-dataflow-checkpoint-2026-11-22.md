@@ -653,3 +653,123 @@ recursive-summary and cost cohorts, plus cache/edit/selection/suppression
 checks and the prescribed wider gates. Preserve failed/incomplete results and
 all original budgets. Refresh canonical pins and the development version only
 for the qualified production change.
+
+## 2026-11-29: Ruby captured arguments (inactive implementation)
+
+Bead: `ultimate_bug_scanner-ruby-captured-mutations`. Investigation and patch
+base: `d3c1d479d38d37d40a1d1e69598fdb024df5a624`.
+Native Hash#store is already implemented on this base. The unimplemented
+earlier-argument half of the captured-mutation bead has independently
+reproduced unsafe and clean failures.
+
+The direct `flow_findings_from_text(path, source, "path")` helper completed
+with no findings when a later argument changed an earlier filename before
+`File.read(path, replace_path(path))`, and when a selected helper received
+`inspect_path(path, path.replace(params[:path]))`. The expected path sites
+were line 6 and helper line 2 respectively. Conversely, starting with a
+request-derived path and replacing it with `"fixed.txt"` in the later argument
+still produced a finding at helper line 2. These are direct helper results;
+no native Ruby, module or meta-runner observation is claimed.
+
+The complete candidate is preserved, unapplied, in
+`test-suite/patches/ruby-captured-arguments-candidate.patch`
+(Git blob `a7fdf58df763d354f39633ca53e14c3e01a06b86`).
+Its immutable source blobs are analyzer
+`404f6e43a435f895c5853c625da57e8121a3406c` and tests
+`e8b3059745bd1d7fbe4f3c391a5c46a2126c0a35`.
+Applying it in memory reproduces candidate analyzer blob
+`719e08dd42ddc5354d510e484b15ac83bb98330f` and test blob
+`b4df20588765eeb61dcb52c1a0aaac02c1b5c6fe` exactly.
+Root independently applied and reversed all 22 hunks and compared both full
+candidate files to their GitHub blob readbacks.
+
+Each earlier argument is retained under a private alias until later operands
+finish. Mutable content follows that reference, while rebinding does not
+substitute a different object. Keyword labels are kept outside mutable facts
+and restored afterward. Literal splats preserve position and lifetime;
+index-method calls use the same argument handling.
+
+A small internal argument collection retains initial snapshots alongside final
+values, including slices used by send/public_send forwarding and resolved
+argument reconstruction. Ordinary calls use final values. Native process
+classification keeps its original ordered snapshots but compares each operand
+with its own final reference and includes both in incomplete-analysis evidence.
+Review rejected using originals alone (a source can survive only in the
+captured argument) and comparing every later argument to every earlier one
+(unrelated joined values are not proof of mutation).
+
+The source regression for the last-reference case is:
+
+```ruby
+slots = {command: 'printf'}
+system(slots[:command], slots.delete(:command).replace(params[:command]))
+```
+
+The Hash entry disappears before replacement, but the first argument still
+refers to that String. Companion cases cover forwarded calls, literal splats,
+interpreter operands and keyword stdin. These cases retain the existing
+explicit process-mutation boundary; the patch does not declare arbitrary
+process layouts understood.
+
+Prepared coverage adds 16 ordinary argument-flow cases, five process-boundary
+cases with native Ruby witnesses, and one clean joined-argument process
+control. Existing native and public test methods gain the relevant unsafe and
+clean cases. Native witness stubs replace only terminal file/network/process
+boundaries; they leave Ruby's operand evaluation and mutation intact. Existing
+expectations and expected-failure allowances are unchanged.
+
+Root and a second independent reviewer inspected the exact candidate, including
+keyword preservation, nested splats, forwarding, per-position process evidence
+and the five replaced test lines. No concrete source blocker remained. This is
+static review, not candidate execution. Disk exhaustion and executor loss
+prevented Python syntax, helper/native/public tests and DSR qualification.
+The existing cross-helper clean-overwrite follow-up remains open.
+
+Before activation, run the new and existing argument/process cases against
+unchanged and candidate source through DSR, with real Ruby installed. Execute
+the expanded native witnesses and module/runner JSON/SARIF tests without
+counting skips as proof, including selected-file and retained-finding behavior.
+Then run the affected Ruby/security cohorts, self-scan and prescribed full
+gates, and refresh canonical pins/version for the qualified production change.
+This checkpoint changes no active analyzer, active test, version or checksum;
+the original bead acceptance and release blockers remain open.
+
+### Python iterator provenance: reproduced, implementation still pending
+
+The same unchanged base also loses native stdin contents through two
+`itertools` adapters:
+
+```python
+import itertools, sys
+eval(next(itertools.chain(sys.stdin)))
+```
+
+```python
+import itertools, sys
+eval(next(itertools.islice(sys.stdin, 1)))
+```
+
+Both completed the direct `taint_py._Analysis(ast.parse(source)).analyze()`
+probe with no findings and no incomplete-analysis exception before the
+executor failed. This is helper evidence, not an aggregate UBS CLI verdict.
+The earlier environment/stdin/map work is already active; these are distinct
+remaining adapters under `ultimate_bug_scanner-stdin-provenance`.
+
+No Python implementation patch was written. The attempted regression insertion
+failed before reading its target file after the executor disconnected. A
+future implementation should reuse verified native imports, iterator ownership
+and shared cursors, preserve laziness, and distinguish source contents from
+inert stream/iterator handles. CPython exploration confirmed that `chain` and
+`islice` stay exhausted after EOF even if the underlying StringIO is rewound;
+the existing zip cursor cannot be reused without that distinction.
+
+Keep these independent clean controls: `islice(sys.stdin, 0)` consumes nothing;
+a bound SQL parameter is not an interpolated query; and
+`list(chain.from_iterable([["fixed"], sys.stdin]))[0]` is definitely the literal
+prefix, not request input. The unsafe first-element counterpart puts stdin
+before the literal suffix. Finite prefixes, stream segments and suffixes need
+separate cursor progress; a single optional-row flag must not let a consumer
+skip guaranteed prefix values. Unknown bounds, replaced native identities,
+custom iterators and callback-bearing adapters need explicit incomplete
+analysis until their effects are modeled. The original umbrella acceptance
+and release blockers remain open.

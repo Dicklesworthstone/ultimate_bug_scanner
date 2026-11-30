@@ -1,0 +1,561 @@
+diff --git a/modules/helpers/ubs_core/analyzers/taint_ruby_traversal.py b/modules/helpers/ubs_core/analyzers/taint_ruby_traversal.py
+--- a/modules/helpers/ubs_core/analyzers/taint_ruby_traversal.py
++++ b/modules/helpers/ubs_core/analyzers/taint_ruby_traversal.py
+@@ -857,6 +857,18 @@
+     """A known hash argument must wait for its selected callee's store effects."""
+ 
+ 
++class RubyCallArguments(list):
++    """Live operands plus initial snapshots for native process grammar checks."""
++
++    def __init__(self, values, snapshots):
++        super().__init__(values)
++        self.snapshots = tuple(snapshots)
++
++    def __getitem__(self, index):
++        values = super().__getitem__(index)
++        return RubyCallArguments(values, self.snapshots[index]) if isinstance(index, slice) else values
++
++
+ def tainted(fact):
+     return frozenset(trace for trace in fact if trace.kind in {'source', 'parameter'})
+ 
+@@ -1911,21 +1923,40 @@
+     def call_arguments(self, tokens, state, depth):
+         if depth > 64:
+             raise AnalysisLimit('Ruby argument expansion depth limit exceeded; analysis is incomplete')
+-        arguments = []
+-        for part in split_tokens(tokens, {','}):
+-            if not part:
+-                continue
+-            self.budget.spend()
+-            if part[0].value == '*':
+-                expanded = ungroup(part[1:])
+-                if expanded and expanded[0].value == '[' and closing_token(expanded, 0) == len(expanded) - 1:
+-                    # Literal array splats have a known order and arity. Keep
+-                    # each element in its actual parameter position instead
+-                    # of collapsing the collection into a single argument.
+-                    arguments.extend(self.call_arguments(expanded[1:-1], state, depth + 1))
++        captures, snapshots = [], []
++
++        def capture(value, snapshot=None):
++            # An argument retains an object reference while later arguments
++            # run. A separate holder follows mutations, including helper and
++            # Hash storage effects, without rereading a rebound local name.
++            binding = f'@call-argument:{depth}:{tokens[0].start}:{len(captures)}'
++            labels = frozenset(trace for trace in value if trace.kind == 'keyword')
++            state[binding] = frozenset(trace for trace in value if trace.kind != 'keyword')
++            captures.append((binding, labels))
++            snapshots.append(value if snapshot is None else snapshot)
++
++        try:
++            for part in split_tokens(tokens, {','}):
++                if not part:
+                     continue
+-            arguments.append(self.argument(part, state, depth))
+-        return arguments
++                self.budget.spend()
++                if part[0].value == '*':
++                    expanded = ungroup(part[1:])
++                    if expanded and expanded[0].value == '[' and closing_token(expanded, 0) == len(expanded) - 1:
++                        # Each expanded operand remains captured while both
++                        # the rest of this splat and later arguments execute.
++                        values = self.call_arguments(expanded[1:-1], state, depth + 1)
++                        for value, snapshot in zip(values, values.snapshots):
++                            capture(value, snapshot)
++                        continue
++                capture(self.argument(part, state, depth))
++            # Keyword labels describe parameter slots, not mutable objects.
++            # Reattach them after writes that can replace the holder's facts.
++            return RubyCallArguments(
++                [join(state[binding], labels) for binding, labels in captures], snapshots)
++        finally:
++            for binding, _labels in captures:
++                state.pop(binding, None)
+ 
+     def bind_arguments(self, function, arguments, state):
+         if 'rest' in function.parameter_kinds:
+@@ -2062,13 +2093,14 @@
+                 break
+         return bool(self.process_mixin_scopes & {(), ('Kernel',)})
+ 
+-    def captured_process_change(self, value, state):
++    def captured_process_change(self, value, state, current=None):
+         """Check earlier captured references after all call arguments ran.
+ 
+         An argument keeps its old object through a variable rebinding, but a
+         later argument can mutate that object. Compare the captured object and
+-        ordered member snapshots with live aliases; never evaluate syntax twice.
+-        Unknown changed layouts remain partial rather than borrowing stale proof.
++        ordered member snapshots with live aliases and this operand's final
++        reference; never evaluate syntax twice or borrow a sibling operand's
++        joined contents as proof that the captured operand changed.
+         """
+         snapshots = {}
+ 
+@@ -2082,29 +2114,31 @@
+                     collect(element)
+ 
+         collect(value)
++        # Private expression holders may contain unrelated alternatives. They
++        # are not independent mutation evidence. The paired final operand is
++        # supplied explicitly, so its last reference survives holder cleanup.
++        observations = [fact for binding, fact in state.items() if not binding.startswith((
++            '@call-receiver:', '@index-receiver:', '@shift-receiver:', '@call-argument:'))]
++        if current is not None:
++            observations.append(current)
+         changed = CLEAN
+-        for binding, current in state.items():
+-            # Private expression holders preserve a captured reference. They
+-            # may join unrelated alternatives and are not independent evidence
+-            # that a process operand's contents changed during evaluation.
+-            if binding.startswith(('@call-receiver:', '@index-receiver:', '@shift-receiver:')):
+-                continue
++        for observation in observations:
+             self.budget.spend()
+-            for identity in object_ids(current):
++            for identity in object_ids(observation):
+                 # A joined capture can contain more possible values than an
+                 # older alias such as @result. Compare this object's identity
+                 # proof and new request content, not unrelated joined values.
+                 # mutate() invalidates proof on the object root even when its
+                 # replacement is a clean literal.
+-                roots = frozenset(trace for trace in current if (trace.kind, trace.key) == identity)
++                roots = frozenset(trace for trace in observation if (trace.kind, trace.key) == identity)
+                 if any(roots != frozenset(trace for trace in previous
+                                          if (trace.kind, trace.key) == identity)
+-                       or not tainted(current) <= tainted(previous)
++                       or not tainted(observation) <= tainted(previous)
+                        for previous in snapshots.get(identity, ())):
+-                    changed = join(changed, current)
++                    changed = join(changed, observation)
+         return changed
+ 
+-    def process_call(self, name, arguments, token, state):
++    def process_call(self, name, arguments, token, state, current_arguments=None):
+         """Select Ruby process operands after local method resolution.
+ 
+         Kernel and Open3 take an optional environment hash, then an executable
+@@ -2124,7 +2158,8 @@
+         # through to Kernel. Matching bodies were already summarized by call().
+         if self.candidates(name, None):
+             return shape('process-result', token.start)
+-        all_values = join(*arguments)
++        current_arguments = arguments if current_arguments is None else current_arguments
++        all_values = join(*arguments, *current_arguments)
+ 
+         def incomplete(reason):
+             if tainted(all_values) or has_shape(all_values, 'unresolved-uri-field'):
+@@ -2136,36 +2171,42 @@
+             incomplete('method lookup through include/prepend/extend needs mixin dispatch analysis')
+             return self.fresh(retag(all_values, remove=VALUE_TAGS), 'unknown', token.start)
+ 
+-        keywords = {}
+-        positional = []
+-        for argument in arguments:
++        keywords, current_keywords = {}, {}
++        positional, current_positional = [], []
++        for argument, current in zip(arguments, current_arguments):
+             labels = [trace.key[0] for trace in argument if trace.kind == 'keyword']
+             if labels:
+                 for label in labels:
+                     keywords[label] = join(keywords.get(label, CLEAN), frozenset(
+                         trace for trace in argument if trace.kind != 'keyword'))
++                    current_keywords[label] = join(current_keywords.get(label, CLEAN), frozenset(
++                        trace for trace in current if trace.kind != 'keyword'))
+             else:
+                 positional.append(argument)
++                current_positional.append(current)
+         if positional and (has_shape(positional[0], 'ruby-hash') or any(
+                 has_shape(positional[0], kind) for kind in REQUEST_MAP_SHAPES)):
+             positional.pop(0)
++            current_positional.pop(0)
+         options = CLEAN
+         if positional and has_shape(positional[-1], 'ruby-hash'):
+-            options = positional.pop()
++            options = join(positional.pop(), current_positional.pop())
+         if not positional:
+             return shape('process-result', token.start)
+         command = positional[0]
+-        changed = self.captured_process_change(command, state)
++        changed = self.captured_process_change(command, state, current_positional[0])
+         if changed:
+             all_values = join(all_values, changed)
+             incomplete('captured command was changed by a later argument')
+             return self.fresh(retag(all_values, remove=VALUE_TAGS), 'unknown', token.start)
+         argv = positional[1:]
++        current_argv = current_positional[1:]
+         array_command = any(trace.kind == 'object' and trace.key[0] == 'array' for trace in command)
+         if name == 'IO.popen':
+             if len(argv) > 1:
+                 incomplete('IO.popen signature needs a single optional mode')
+             argv = []
++            current_argv = []
+             if array_command:
+                 vector = self.process_vector(command)
+                 if vector is None:
+@@ -2179,6 +2220,9 @@
+                 if not vector:
+                     return shape('process-result', token.start)
+                 command, argv = vector[0], vector[1:]
++                # The paired outer-array comparison already rejected changed
++                # storage or members, so its ordered element facts are stable.
++                current_argv = argv
+                 array_command = any(trace.kind == 'object' and trace.key[0] == 'array' for trace in command)
+         explicit_executable = bool(argv) or name == 'IO.popen' and self.process_vector(positional[0]) is not None
+         if array_command:
+@@ -2212,7 +2256,8 @@
+             posix = executable in {'sh', 'bash', 'dash', 'zsh', 'ksh', 'ash'}
+             windows = executable in {'cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe'}
+             if posix or windows:
+-                changed = join(*(self.captured_process_change(argument, state) for argument in argv))
++                changed = join(*(self.captured_process_change(argument, state, current)
++                                 for argument, current in zip(argv, current_argv)))
+                 if changed:
+                     all_values = join(all_values, changed)
+                     incomplete('captured interpreter operands were changed by a later argument')
+@@ -2253,7 +2298,8 @@
+                     read_stdin = True
+                 if read_stdin:
+                     stdin_data = keywords.get('stdin_data', CLEAN)
+-                    changed = self.captured_process_change(stdin_data, state)
++                    changed = self.captured_process_change(
++                        stdin_data, state, current_keywords.get('stdin_data', CLEAN))
+                     if changed:
+                         all_values = join(all_values, changed)
+                         incomplete('captured interpreter stdin was changed by a later argument')
+@@ -2815,6 +2861,7 @@
+ 
+     def call(self, name, receiver, arguments, token, state):
+         self.budget.spend()
++        process_arguments = arguments.snapshots if isinstance(arguments, RubyCallArguments) else arguments
+         if '.' not in name and self.function.singleton and self.function.owner in NATIVE_INPUT_CONSTANTS:
+             receiver = state.get('self', receiver)
+         original_name = name
+@@ -2923,10 +2970,13 @@
+                     f'{self.path}:{self.step(token.start, "call", name).line}: '
+                     'Ruby process input handle passed to an unresolved reader; analysis is incomplete')
+             resolved_arguments.append(argument)
+-        arguments = resolved_arguments
++        arguments = RubyCallArguments(resolved_arguments, process_arguments)
+         value = join(receiver, *arguments)
+         self.pending_raises = join(self.pending_raises, self.exception_value(value, '*'))
+-        process_result = self.process_call(name, arguments, token, state)
++        # Native process grammar keeps its initial ordered snapshots, while
++        # paired final references prove later mutations even if no public
++        # alias survives. Ordinary calls and helpers use the live operands.
++        process_result = self.process_call(name, process_arguments, token, state, arguments)
+         if process_result is not None:
+             return process_result
+         if name == 'Hash.new' and not arguments and ('Hash',) not in self.constant_definitions:
+@@ -3336,8 +3386,7 @@
+                     capture = f'@index-receiver:{depth}:{tokens[cursor].start}'
+                     state[capture] = atom
+                     try:
+-                        arguments = [self.expression(part, state, depth + 1)
+-                                     for part in split_tokens(tokens[cursor + 1:end], {','})]
++                        arguments = self.call_arguments(tokens[cursor + 1:end], state, depth + 1)
+                         atom = state[capture]
+                     finally:
+                         state.pop(capture, None)
+diff --git a/test-suite/quality/test_ruby_taint_dataflow.py b/test-suite/quality/test_ruby_taint_dataflow.py
+--- a/test-suite/quality/test_ruby_taint_dataflow.py
++++ b/test-suite/quality/test_ruby_taint_dataflow.py
+@@ -140,6 +140,121 @@
+     File.read(path)''', ())
+ 
+ 
++# Ruby evaluates operands before dispatch but retains the referenced objects.
++# Later operands can change an earlier object's contents without replacing its
++# captured reference. These expectations follow the actual File/HTTP arguments,
++# independently of the analyzer's alias and summary representation.
++CAPTURED_ARGUMENT_CASES = (
++    Case('captured_argument_native_path', PATH, '''
++        def replace_path(value)
++          value.replace(params[:path])
++          0
++        end
++        path = 'fixed.txt'
++        File.read(path, replace_path(path))''', (6,)),
++    Case('captured_argument_helper_path', PATH, '''
++        def inspect_path(value, unused)
++          File.read(value)
++        end
++        path = 'fixed.txt'
++        inspect_path(path, path.replace(params[:path]))''', (2,)),
++    Case('captured_argument_clean_overwrite', PATH, '''
++        def inspect_path(value, unused)
++          File.read(value)
++        end
++        path = params[:path]
++        inspect_path(path, path.replace('fixed.txt'))''', ()),
++    Case('captured_argument_keyword_path', PATH, '''
++        def inspect_path(value:, unused:)
++          File.read(value)
++        end
++        path = 'fixed.txt'
++        inspect_path(value: path, unused: path.replace(params[:path]))''', (2,)),
++    Case('captured_argument_keyword_clean_overwrite', PATH, '''
++        def inspect_path(unused:, value:)
++          File.read(value)
++        end
++        path = params[:path]
++        inspect_path(value: path, unused: path.replace('fixed.txt'))''', ()),
++    Case('captured_argument_alias', PATH, '''
++        def inspect_path(value, unused)
++          File.read(value)
++        end
++        path = 'fixed.txt'
++        original = path
++        inspect_path(original, path.replace(params[:path]))''', (2,)),
++    Case('captured_argument_literal_splat', PATH, '''
++        def inspect_path(value, unused)
++          File.read(value)
++        end
++        path = 'fixed.txt'
++        inspect_path(*[path, path.replace(params[:path])])''', (2,)),
++    Case('captured_argument_after_literal_splat', PATH, '''
++        def inspect_path(value, unused)
++          File.read(value)
++        end
++        path = 'fixed.txt'
++        inspect_path(*[path], path.replace(params[:path]))''', (2,)),
++    Case('captured_argument_keyword_after_splat', PATH, '''
++        def inspect_path(value, unused:)
++          File.read(value)
++        end
++        path = 'fixed.txt'
++        inspect_path(*[path], unused: path.replace(params[:path]))''', (2,)),
++    Case('captured_argument_index_method', PATH, '''
++        class Reader
++          def [](value, unused)
++            File.read(value)
++          end
++        end
++        reader = Reader.new
++        path = 'fixed.txt'
++        reader[path, path.replace(params[:path])]''', (3,)),
++    Case('captured_argument_contained_value', PATH, '''
++        def inspect_paths(values, unused)
++          File.read(values.first)
++        end
++        path = 'fixed.txt'
++        paths = [path]
++        inspect_paths(paths, path.replace(params[:path]))''', (2,)),
++    Case('captured_argument_hash_storage', PATH, '''
++        def inspect_slot(slots, unused)
++          File.read(slots[:target])
++        end
++        slots = {target: 'fixed.txt'}
++        inspect_slot(slots, slots.store(:target, params[:path]))''', (2,)),
++    Case('captured_argument_returned_reference', URL, '''
++        def choose(value, unused)
++          value
++        end
++        target = 'https://api.example.com/'
++        Net::HTTP.get(URI.parse(choose(target, target.replace(params[:url]))))''', (5,)),
++    Case('captured_argument_rebound_parameter', PATH, '''
++        def replace_binding(value)
++          value = params[:path]
++          0
++        end
++        path = 'fixed.txt'
++        File.read(path, replace_binding(path))''', ()),
++    Case('captured_argument_independent_copy', PATH, '''
++        def inspect_path(value, unused)
++          File.read(value)
++        end
++        path = 'fixed.txt'
++        copy = path.dup
++        inspect_path(copy, path.replace(params[:path]))''', ()),
++    Case('captured_argument_contained_sibling_control', PATH, '''
++        def inspect_path(value, unused)
++          File.read(value)
++        end
++        path = 'fixed.txt'
++        other = 'other.txt'
++        paths = [path, other]
++        inspect_path(path, other.replace(params[:path]))''', ()),
++)
++CAPTURED_ARGUMENT_BY_NAME = {case.name: case for case in CAPTURED_ARGUMENT_CASES}
++
++
+ # Hash#store returns its value and changes only the addressed entry. These
+ # source oracles also run through native Ruby below; no analyzer value or heap
+ # representation is used to determine the expected findings.
+@@ -2985,6 +3100,40 @@
+         Open3.capture3(program, flag, 'true', stdin_data: code, binmode: code.replace(params[:value]))''', ()),
+ )
+ 
++PROCESS_CASES += (
++    Case('process_later_join_does_not_mutate_captured_program', SHELL_COMMAND, '''
++        def choose(flag, left, right)
++          if flag
++            left
++          else
++            right
++          end
++        end
++        program = 'printf'
++        system(program, choose(params[:choose], program, params[:value]))''', ()),
++)
++
++# Deleting the Hash entry removes the sole public alias before replacement.
++# Native Ruby retains the earlier argument reference; the final argument pair
++# must preserve that evidence after the analyzer drops its private holders.
++CAPTURED_PROCESS_BOUNDARIES = (
++    ('captured_process_deleted_alias',
++     "slots = {command: 'printf'}\nsystem(slots[:command], slots.delete(:command).replace(params[:command]))",
++     [['untrusted-command', 'untrusted-command'], {}]),
++    ('captured_process_forwarded_deleted_alias',
++     "slots = {command: 'printf'}\nKernel.public_send(:system, slots[:command], slots.delete(:command).replace(params[:command]))",
++     [['untrusted-command', 'untrusted-command'], {}]),
++    ('captured_process_splat_deleted_alias',
++     "slots = {command: 'printf'}\nsystem(*[slots[:command], slots.delete(:command).replace(params[:command])])",
++     [['untrusted-command', 'untrusted-command'], {}]),
++    ('captured_process_interpreter_deleted_alias',
++     "slots = {code: 'true'}\nsystem('sh', '-c', slots[:code], slots.delete(:code).replace(params[:command]))",
++     [['sh', '-c', 'untrusted-command', 'untrusted-command'], {}]),
++    ('captured_process_keyword_deleted_alias',
++     "slots = {code: 'true'}\nOpen3.capture3('sh', stdin_data: slots[:code], binmode: slots.delete(:code).replace(params[:command]))",
++     [['sh'], {'stdin_data': 'untrusted-command', 'binmode': 'untrusted-command'}]),
++)
++
+ PROCESS_BOUNDARIES = (
+     ('mutated_argv', "arguments = ['printf', '%s', params[:value]]\narguments[0] = 'sh'\nIO.popen(arguments)"),
+     ('mutated_member', "program = 'printf'\narguments = [program, '%s', params[:value]]\nprogram.replace('sh')\nIO.popen(arguments)"),
+@@ -3048,6 +3197,9 @@
+ )
+ 
+ 
++PROCESS_BOUNDARIES += tuple((name, source) for name, source, _expected in CAPTURED_PROCESS_BOUNDARIES)
++
++
+ NATIVE_INPUT_CASES = (
+     Case('native_argv_index_path', PATH, 'File.read(ARGV[0])', (1,)),
+     Case('native_argv_fetch_url', URL, 'Net::HTTP.get(URI.parse(ARGV.fetch(0)))', (1,)),
+@@ -3296,6 +3448,49 @@
+                 self.assertEqual(sorted((row['rule'], row['line']) for row in records),
+                                  [(case.rule, line) for line in case.lines], case.source)
+ 
++    def test_captured_process_native_ruby_value_witnesses(self):
++        executable = os.environ.get('UBS_RUBY_BIN') or shutil.which('ruby')
++        if not executable:
++            self.skipTest('native Ruby is required for captured process argument witnesses')
++        # Only the execution boundary is replaced. Ruby itself evaluates,
++        # captures, deletes, mutates, splats and forwards the actual operands.
++        driver = r'''require 'json'
++$observed = []
++def params; {command: 'untrusted-command'}; end
++module Kernel
++  def system(*arguments, **options)
++    $observed << [arguments, options]
++    true
++  end
++  module_function :system
++end
++module Open3
++  def self.capture3(*arguments, **options)
++    $observed << [arguments, options]
++    ['', '', nil]
++  end
++end
++load ARGV[0]
++STDOUT.write(JSON.generate($observed))
++'''
++        for name, source, expected in CAPTURED_PROCESS_BOUNDARIES:
++            with self.subTest(case=name):
++                directory = self.artifact / ('native-' + name)
++                directory.mkdir()
++                target = directory / 'source.rb'
++                target.write_text(source + '\n')
++                command = [executable, '--disable-gems', '-e', driver, str(target)]
++                result = subprocess.run(command, cwd=directory, text=True, capture_output=True,
++                                        timeout=30, preexec_fn=prevent_child_deletion)
++                (directory / 'stdout.log').write_text(result.stdout)
++                (directory / 'stderr.log').write_text(result.stderr)
++                (directory / 'identity.json').write_text(json.dumps({
++                    'command': command, 'source_sha256': hashlib.sha256(target.read_bytes()).hexdigest(),
++                    'exit': result.returncode, 'expected': [expected],
++                }, indent=2) + '\n')
++                self.assertEqual(result.returncode, 0, (source, result.stdout, result.stderr))
++                self.assertEqual(json.loads(result.stdout), [expected], (name, result.stdout, result.stderr))
++
+     def test_process_boundaries_are_explicitly_incomplete(self):
+         for name, source in PROCESS_BOUNDARIES:
+             with self.subTest(case=name):
+@@ -3308,6 +3503,7 @@
+                  'later_argument_mutates_executable', 'later_argument_mutates_array',
+                  'later_argument_mutates_array_member', 'later_argument_mutates_interpreter_code',
+                  'later_option_mutates_interpreter_stdin'}
++        names.update(name for name, _source, _expected in CAPTURED_PROCESS_BOUNDARIES)
+         for name, source in PROCESS_BOUNDARIES:
+             if name not in names:
+                 continue
+@@ -4536,7 +4732,7 @@
+     def test_argument_mutation_native_ruby_value_witnesses(self):
+         executable = os.environ.get('UBS_RUBY_BIN') or shutil.which('ruby')
+         if not executable:
+-            self.skipTest('native Ruby is required for captured-receiver mutation witnesses')
++            self.skipTest('native Ruby is required for captured-reference mutation witnesses')
+         driver = r'''require 'json'
+ require 'uri'
+ $observed = []
+@@ -4544,7 +4740,7 @@
+   {path: '../outside.txt', url: 'https://evil.example/', choose: ARGV[1] == 'true'}
+ end
+ class File
+-  def self.read(value); $observed << value.dup; end
++  def self.read(value, *_arguments); $observed << value.dup; end
+ end
+ module Net
+   module HTTP
+@@ -4564,8 +4760,25 @@
+             'argument_mutation_index_receiver': ['../outside.txt'],
+             'argument_mutation_direct_argument_cleans_receiver': ['fixed.txtfixed.txt'],
+             'argument_mutation_argument_cleans_receiver': ['fixed.txt'],
++            'captured_argument_native_path': ['../outside.txt'],
++            'captured_argument_helper_path': ['../outside.txt'],
++            'captured_argument_clean_overwrite': ['fixed.txt'],
++            'captured_argument_keyword_path': ['../outside.txt'],
++            'captured_argument_keyword_clean_overwrite': ['fixed.txt'],
++            'captured_argument_alias': ['../outside.txt'],
++            'captured_argument_literal_splat': ['../outside.txt'],
++            'captured_argument_after_literal_splat': ['../outside.txt'],
++            'captured_argument_keyword_after_splat': ['../outside.txt'],
++            'captured_argument_index_method': ['../outside.txt'],
++            'captured_argument_contained_value': ['../outside.txt'],
++            'captured_argument_hash_storage': ['../outside.txt'],
++            'captured_argument_returned_reference': ['https://evil.example/'],
++            'captured_argument_rebound_parameter': ['fixed.txt'],
++            'captured_argument_independent_copy': ['fixed.txt'],
++            'captured_argument_contained_sibling_control': ['fixed.txt'],
+         }
+-        for case in (*ARGUMENT_MUTATION_CASES, ARGUMENT_MUTATION_CLEAN_HELPER_FOLLOWUP):
++        for case in (*ARGUMENT_MUTATION_CASES, *CAPTURED_ARGUMENT_CASES,
++                     ARGUMENT_MUTATION_CLEAN_HELPER_FOLLOWUP):
+             choices = (False, True) if case.name == 'argument_mutation_rootless_exception_alternative' else (False,)
+             for choice in choices:
+                 with self.subTest(case=case.name, choose=choice):
+@@ -4710,7 +4923,7 @@
+     return test
+ 
+ 
+-for _case in CASES:
++for _case in CASES + CAPTURED_ARGUMENT_CASES:
+     setattr(RubySemanticTests, 'test_' + _case.name, semantic_test(_case))
+ 
+ for _case in HASH_STORE_CASES:
+@@ -4832,7 +5045,11 @@
+                               'module' if module else 'runner', fmt, flush=True)
+ 
+     def test_argument_mutation_reaches_public_json_and_sarif(self):
+-        for case in ARGUMENT_MUTATION_CASES:
++        captured = tuple(CAPTURED_ARGUMENT_BY_NAME[name] for name in (
++            'captured_argument_native_path', 'captured_argument_helper_path',
++            'captured_argument_clean_overwrite', 'captured_argument_keyword_path',
++            'captured_argument_keyword_clean_overwrite', 'captured_argument_returned_reference'))
++        for case in ARGUMENT_MUTATION_CASES + captured:
+             directory = self.artifact / case.name
+             directory.mkdir()
+             selected = directory / 'selected.rb'

@@ -222,10 +222,8 @@ SESSION_SUMMARY_FILE=""
 declare -a SESSION_FACT_KEYS=()
 declare -A SESSION_FACTS=()
 
-# Temporary files tracking for cleanup
-TEMP_FILES=()
-# Temporary working directory for this run (isolates artifacts; pruned on EXIT)
-WORKDIR_CAN_DELETE=1
+# Assign only after this process exclusively creates its working directory.
+WORKDIR=""
 # Lock file for concurrent execution prevention (MUST be fixed name, not $$)
 LOCK_FILE="/tmp/ubs-install.lock"
 # Track if we own the lock (only remove it if we created it)
@@ -454,53 +452,21 @@ report_swift_guard_readiness() {
   return 0
 }
 
-register_temp_path() {
-  local path="$1"
-  TEMP_FILES+=("$path")
-}
-
 mktemp_in_workdir() {
   local template="${1:-ubs.XXXXXX}"
-  local path
-  path="$(mktemp -p "$WORKDIR" "$template" 2>/dev/null || mktemp "${WORKDIR}/${template}")"
-  register_temp_path "$path"
-  echo "$path"
+  mktemp -p "$WORKDIR" "$template" 2>/dev/null || mktemp "${WORKDIR}/${template}"
 }
 
 mktemp_dir_in_workdir() {
   local template="${1:-ubs.XXXXXX}"
-  local path
-  path="$(mktemp -d -p "$WORKDIR" "$template" 2>/dev/null || mktemp -d "${WORKDIR}/${template}")"
-  register_temp_path "$path"
-  echo "$path"
-}
-
-safe_remove_temp() {
-  local target="$1"
-  [[ -z "$target" ]] && return 0
-  case "$target" in
-    "/") warn "Refusing to remove /"; return 0 ;;
-    ".") warn "Refusing to remove current directory"; return 0 ;;
-    *)
-      # Only allow removal of files we created under WORKDIR.
-      if [[ "$target" != "$WORKDIR" && "$target" != "$WORKDIR"/* ]]; then
-        return 0
-      fi
-      ;;
-  esac
-  rm -rf "$target" 2>/dev/null || true
+  mktemp -d -p "$WORKDIR" "$template" 2>/dev/null || mktemp -d "${WORKDIR}/${template}"
 }
 
 cleanup_on_exit() {
-  # Clean up temporary files
-  if [ ${#TEMP_FILES[@]} -gt 0 ]; then
-    for temp_file in "${TEMP_FILES[@]}"; do
-      safe_remove_temp "$temp_file"
-    done
-  fi
-  if [ -n "${WORKDIR:-}" ] && [ "$WORKDIR_CAN_DELETE" -eq 1 ]; then
-    # Allow cleanup for installer-managed workdir
-    rm -rf "$WORKDIR" 2>/dev/null || true
+  if [ -n "$WORKDIR" ]; then
+    local owned_workdir="$WORKDIR"
+    WORKDIR=""
+    rm -rf -- "$owned_workdir" 2>/dev/null || true
   fi
   release_lock
 }
@@ -701,31 +667,34 @@ verify_download_checksum() {
 }
 
 # Set up cleanup traps
-trap 'cleanup_on_exit; exit 130' INT   # 130 = 128 + SIGINT (2)
-trap 'cleanup_on_exit; exit 143' TERM  # 143 = 128 + SIGTERM (15)
+trap 'exit 130' INT   # EXIT performs cleanup for signals too.
+trap 'exit 143' TERM
 trap cleanup_on_exit EXIT
 
 if [ -n "${UBS_INSTALLER_WORKDIR:-}" ]; then
   if [[ "${UBS_INSTALLER_WORKDIR}" = /* ]]; then
-    WORKDIR="${UBS_INSTALLER_WORKDIR}"
+    requested_workdir="${UBS_INSTALLER_WORKDIR}"
   else
-    WORKDIR="$PWD/${UBS_INSTALLER_WORKDIR}"
+    requested_workdir="$PWD/${UBS_INSTALLER_WORKDIR}"
   fi
-  if [ -e "$WORKDIR" ]; then
-    error "UBS_INSTALLER_WORKDIR path already exists: $WORKDIR"
+  if [[ -e "$requested_workdir" || -L "$requested_workdir" ]]; then
+    error "UBS_INSTALLER_WORKDIR path already exists: $requested_workdir"
     error "Provide a non-existent directory so the installer can manage its lifecycle safely."
     exit 1
   fi
-  if ! mkdir -p "$WORKDIR" 2>/dev/null; then
-    error "Unable to create installer work directory: $WORKDIR"
+  # Preserve missing-parent support. Only an exclusive mkdir of the leaf
+  # establishes ownership if two installers request the same directory.
+  if ! mkdir -p -- "$(dirname -- "$requested_workdir")" ||
+      ! mkdir -m 700 -- "$requested_workdir"; then
+    error "Unable to create installer work directory: $requested_workdir"
     exit 1
   fi
+  WORKDIR="$requested_workdir"
 else
   # GNU mktemp requires X placeholders when using -t; macOS adds them automatically.
   # Provide explicit template so both implementations succeed.
   WORKDIR="$(mktemp -d 2>/dev/null || mktemp -d -t ubs-install.XXXXXX)"
 fi
-TEMP_FILES+=("$WORKDIR")
 
 log_network_failure() {
   local context="$1"
@@ -1271,7 +1240,9 @@ check_for_updates() {
       warn "New version available: $latest_version (you have $current_version)"
       if ask "Update to latest version now?"; then
         log "Re-running installer with latest version..."
-        release_lock
+        # exec skips EXIT traps. Release the workdir before the replacement
+        # installer attempts to claim the same configured path.
+        cleanup_on_exit
         export UBS_INSTALLER_SELF_UPDATED=1
         if [ "${#ORIGINAL_ARGS[@]}" -gt 0 ]; then
           exec bash <(curl -fsSL "$REPO_URL/install.sh") "${ORIGINAL_ARGS[@]}"
@@ -1730,7 +1701,6 @@ verify_installation() {
   log "Running smoke test..."
   local test_dir test_file
   test_dir="$(mktemp -d -p "$WORKDIR" "ubs-smoke.XXXXXX" 2>/dev/null || mktemp -d "${WORKDIR}/ubs-smoke.XXXXXX")"
-  register_temp_path "$test_dir"
   test_file="$test_dir/smoke.js"
   cat > "$test_file" << 'SMOKE'
 // Intentional bugs for smoke test

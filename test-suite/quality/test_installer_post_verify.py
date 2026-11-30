@@ -9,9 +9,11 @@ the middle of a signed install.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import unittest
 
 import test_verified_release as verified_release
@@ -20,6 +22,62 @@ STALE_UBS = r'''#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$STALE_UBS_LOG"
 exit 0
 '''
+
+
+class InstallerWorkdirTests(unittest.TestCase):
+    """Exercise startup and EXIT cleanup without network or installation."""
+
+    installer = Path(__file__).resolve().parents[2] / "install.sh"
+
+    def invoke(self, cwd, work, **env):
+        return subprocess.run(
+            ["bash", str(self.installer), "--info"], cwd=cwd,
+            env={**os.environ, "HOME": str(cwd), "UBS_INSTALLER_WORKDIR": work, **env},
+            capture_output=True, text=True, timeout=15,
+        )
+
+    def test_rejected_paths_survive_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            occupied = root / "occupied"
+            occupied.mkdir()
+            marker = occupied / "keep"
+            marker.write_text("existing contents")
+            (root / "dangling").symlink_to(root / "missing")
+            for path in (occupied, marker, root / "dangling"):
+                with self.subTest(path=path):
+                    result = self.invoke(root, str(path.relative_to(root)))
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("path already exists", result.stderr)
+                    self.assertEqual(marker.read_text(), "existing contents")
+                    self.assertTrue((root / "dangling").is_symlink())
+
+    def test_only_exclusive_creator_can_clean_workdir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "nested" / "private work"
+            tools = root / "bin"
+            tools.mkdir()
+            # Interleave a competing creator after the existence check and
+            # immediately before the real mkdir for the requested leaf.
+            mkdir = tools / "mkdir"
+            mkdir.write_text(
+                '#!/usr/bin/env bash\n'
+                'if [[ "${!#}" == "$UBS_INSTALLER_WORKDIR" ]]; then\n'
+                '  command -p mkdir -- "$UBS_INSTALLER_WORKDIR" || exit 1\n'
+                '  echo owner > "$UBS_INSTALLER_WORKDIR/marker"\n'
+                'fi\n'
+                'command -p mkdir "$@"\n'
+            )
+            mkdir.chmod(0o755)
+            result = self.invoke(root, str(work), PATH=str(tools) + os.pathsep + os.environ["PATH"])
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual((work / "marker").read_text(), "owner\n")
+            fresh = Path("other parent") / "private work"
+            result = self.invoke(root, str(fresh))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((root / fresh.parent).is_dir())
+            self.assertFalse((root / fresh).exists())
 
 
 class InstallerPostVerifyTests(unittest.TestCase):

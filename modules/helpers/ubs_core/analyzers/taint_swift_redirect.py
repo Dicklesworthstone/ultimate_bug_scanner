@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Iterable
 
 from ubs_core.registry import Analyzer, RunContext, register
-from .taint_swift_traversal import flow_findings, iter_swift_files, rel, source_line
+from .taint_swift_traversal import flow_findings, iter_swift_files, rel, selected_flow_findings, source_line
 
 
 def scan_text(path: Path, text: str, base: Path) -> list[tuple[str, int, str]]:
@@ -46,11 +46,8 @@ _MESSAGE = "Unvalidated redirect from request data"
 
 
 def run(ctx: RunContext) -> Iterable[dict]:
-    for path in ctx.files:
-        if path.suffix != '.swift':
-            continue
-        text = path.read_text(encoding='utf-8', errors='replace')
-        yield from flow_findings(path, text, 'redirect', recover=True)
+    for _path, _lines, finding in selected_flow_findings(ctx.files, 'redirect', decoding='replace'):
+        yield finding
 
 
 def _selftest_detects_query_redirect() -> None:

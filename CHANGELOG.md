@@ -10,6 +10,9 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Swift scans keep findings reached before a dataflow limit and continue with
+  other selected files. The scan still reports incomplete coverage.
+
 - Preserve JavaScript array taint when a receiver may instead be a scalar or
   absent value. Keep conditional native writes, callback effects and exceptional
   pre-argument state, and dispatch postfix `splice`/`copyWithin` through the

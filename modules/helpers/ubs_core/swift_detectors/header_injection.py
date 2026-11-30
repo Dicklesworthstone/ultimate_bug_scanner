@@ -18,33 +18,24 @@ SEVERITY = "critical"
 
 
 def scan(ctx):
-    from ubs_core.analyzers.taint_swift_traversal import flow_findings
+    from ubs_core.analyzers.taint_swift_traversal import selected_flow_findings
 
     project = ctx.project_dir
     root = project.resolve()
     base = root if root.is_dir() else root.parent
-    for candidate in ctx.files:
-        path = Path(candidate).resolve()
-        if path.suffix != '.swift':
-            continue
-        if path != root and should_skip(path, base, SKIP_DIRS):
-            continue
-        try:
-            text = path.read_text(encoding='utf-8', errors='ignore')
-        except OSError:
-            continue
-        lines = text.splitlines()
-        for finding in flow_findings(path, text, 'header', recover=True):
-            line_no = finding['line']
-            vulnerability = finding['rule'] == RULE_ID
-            yield {
-                **finding,
-                "category": CATEGORY,
-                "count": 1,
-                "title": TITLE if vulnerability else finding.get('title', finding['message']),
-                "description": (
-                    "Reject both CR and LF, strip both characters, or percent-encode with a proven safe character set before writing response headers."
-                    if vulnerability else finding.get('description', finding['message'])
-                ),
-                "samples": [{"path": str(path), "line": line_no, "code": source_line(lines, line_no)}],
-            }
+    paths = (Path(candidate).resolve() for candidate in ctx.files)
+    selected = (path for path in paths if path == root or not should_skip(path, base, SKIP_DIRS))
+    for path, lines, finding in selected_flow_findings(selected, 'header', decoding='ignore'):
+        line_no = finding['line']
+        vulnerability = finding['rule'] == RULE_ID
+        yield {
+            **finding,
+            "category": CATEGORY,
+            "count": 1,
+            "title": TITLE if vulnerability else finding.get('title', finding['message']),
+            "description": (
+                "Reject both CR and LF, strip both characters, or percent-encode with a proven safe character set before writing response headers."
+                if vulnerability else finding.get('description', finding['message'])
+            ),
+            "samples": [{"path": str(path), "line": line_no, "code": source_line(lines, line_no)}],
+        }

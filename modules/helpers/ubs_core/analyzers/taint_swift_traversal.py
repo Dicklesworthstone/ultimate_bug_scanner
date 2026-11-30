@@ -5529,9 +5529,13 @@ class SwiftEngine:
         for reads in context_reads.values():
             for offset, value in reads.items():
                 self.url_reads[offset] = join(self.url_reads.get(offset, CLEAN), value)
+        return self.observed_effects()
+
+    def observed_effects(self):
+        """Collect reached sinks, including the current unfinished context."""
         effects = {}
-        for summary in self.summaries.values():
-            for offset, value in summary.effects.items():
+        for observed in (self.effects, *(summary.effects for summary in self.summaries.values())):
+            for offset, value in observed.items():
                 sink = self.step(offset, 'sink', self.sink_label)
                 effects[offset] = join(effects.get(offset, CLEAN), advance(swift_tainted(value), sink))
         return effects
@@ -5550,7 +5554,12 @@ def file_url_read_offsets(path, text):
 
 
 def flow_findings(path, text, policy='path', *, recover=False):
-    """Run scoped flow, optionally reporting local conservative limitations.
+    """Return a complete list or raise when the analysis cannot finish."""
+    return list(iter_flow_findings(path, text, policy, recover=recover))
+
+
+def iter_flow_findings(path, text, policy='path', *, recover=False):
+    """Emit reached sinks before propagating an interrupted analysis.
 
     Strict proof consumers must not authorize an exemption from an opaque
     summary. Ordinary scanner adapters opt into local warnings; lexical
@@ -5560,7 +5569,7 @@ def flow_findings(path, text, policy='path', *, recover=False):
     suppressed, _drops, _warnings = swift_taint_source_drops(path, text, tokens)
     obligation_fn = swift_outbound_obligation if policy == 'outbound' else swift_flow_obligation
     if not swift_request_source_tokens(tokens, suppressed) or not obligation_fn(tokens):
-        return []
+        return
     parser = SwiftParser(text, tokens, suppressed, obligation_fn, recover=recover)
     engine = SwiftEngine(path, text, policy, parser, recover=recover)
     rule, message = {
@@ -5571,8 +5580,16 @@ def flow_findings(path, text, policy='path', *, recover=False):
     }[policy]
     suppression = SourceSuppressions('swift')
     suppression.index(path, text)
-    findings, seen = [], set()
-    for offset, value in sorted(engine.analyze().items()):
+    failure = None
+    try:
+        effects = engine.analyze()
+    except AnalysisLimit as error:
+        if not recover:
+            raise
+        failure = error
+        effects = engine.observed_effects()
+    seen = set()
+    for offset, value in sorted(effects.items()):
         traces = sorted(value, key=lambda trace: (len(trace.evidence), trace.evidence, trace.key))
         if not traces:
             continue
@@ -5580,12 +5597,30 @@ def flow_findings(path, text, policy='path', *, recover=False):
         if sink.line in seen or suppression.is_suppressed(path, sink.line, rule):
             continue
         seen.add(sink.line)
-        findings.append(dict(rule=rule, path=str(path.resolve()), line=sink.line, col=sink.column,
+        yield dict(rule=rule, path=str(path.resolve()), line=sink.line, col=sink.column,
             lang='swift', layer='taint', severity='critical', message=message,
             extras={'taint_path': [step.record() for step in traces[0].evidence],
-                    'source_count': len({trace.key for trace in traces})}))
-    findings.extend(engine.diagnostics[key] for key in sorted(engine.diagnostics))
-    return findings
+                    'source_count': len({trace.key for trace in traces})})
+    yield from (engine.diagnostics[key] for key in sorted(engine.diagnostics))
+    if failure is not None:
+        raise failure
+
+
+def selected_flow_findings(files, policy, *, decoding='strict'):
+    """Finish independent files before propagating their coverage failures."""
+    errors = []
+    for path in files:
+        if path.suffix != '.swift':
+            continue
+        try:
+            text = path.read_text(encoding='utf-8', errors=decoding)
+            lines = text.splitlines()
+            for finding in iter_flow_findings(path, text, policy, recover=True):
+                yield path, lines, finding
+        except (ValueError, OSError) as error:
+            errors.append(f'{path}: {type(error).__name__}: {error}')
+    if errors:
+        raise AnalysisLimit('; '.join(errors))
 
 
 SKIP_DIRS = {'.git', '.hg', '.svn', '.venv', 'DerivedData', 'build', 'dist', 'vendor', '.build', '.swiftpm'}
@@ -5654,11 +5689,8 @@ _MESSAGE = "Request-derived path reaches file read/write/serve sink"
 
 
 def run(ctx: RunContext) -> Iterable[dict]:
-    for path in ctx.files:
-        if path.suffix != '.swift':
-            continue
-        text = path.read_text(encoding='utf-8', errors='replace')
-        yield from flow_findings(path, text, recover=True)
+    for _path, _lines, finding in selected_flow_findings(ctx.files, 'path', decoding='replace'):
+        yield finding
 
 
 def _selftest_detects_tainted_file_sink() -> None:

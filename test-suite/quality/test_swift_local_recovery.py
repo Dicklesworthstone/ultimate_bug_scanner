@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import sys
 import textwrap
+from types import SimpleNamespace
 import unittest
 import uuid
 
@@ -616,6 +617,41 @@ class SwiftLocalRecoveryTests(unittest.TestCase):
                 with self.assertRaises(AnalysisLimit):
                     engine.analyze()
                 self.assertEqual(engine.diagnostics, {})
+
+    def test_all_policies_keep_completed_active_and_later_file_sinks_on_limit(self):
+        from ubs_core.analyzers import taint_swift_redirect, taint_swift_traversal
+        from ubs_core.swift_detectors import header_injection, outbound_url
+
+        sinks = '''    let input = req.query["q"]!
+    _ = String(contentsOfFile: input)
+    req.redirect(to: input)
+    HTTPHeaders([("X-Trace", input)])
+    URLSession.shared.data(from: URL(string: input)!)'''
+        first = 'func first(req: Request) {\n' + sinks + '\n}\n'
+        last = 'func last(req: Request) {\n' + sinks
+        # The valid prefix is visited before this real expression-depth limit.
+        deep = '    consume(' + 'identity(' * 68 + 'input' + ')' * 68 + ')'
+        prefix, _ = self.fixture(first + last + '\n' + deep + '\n}', '-limited')
+        other, _ = self.fixture(first, '-independent')
+        clean, _ = self.fixture(first.replace('req.query["q"]!', '"/fixed"'), '-literal')
+        ctx = SimpleNamespace(files=[prefix, other, clean], project_dir=self.artifacts)
+        for scan, rule, line in (
+                (taint_swift_traversal.run, PATH_RULE, 3),
+                (taint_swift_redirect.run, 'swift.taint.request_open_redirect', 4),
+                (header_injection.scan, 'swift.taint.header-injection', 5),
+                (outbound_url.scan, 'swift.taint.outbound-url', 6)):
+            with self.subTest(rule=rule):
+                records = []
+                with self.assertRaisesRegex(AnalysisLimit, 'expression nesting limit') as refused:
+                    records.extend(scan(ctx))
+                self.assertIn(str(prefix), str(refused.exception))
+                self.assertEqual([(r['path'], r['line']) for r in records if r['rule'] == rule],
+                                 [(str(prefix), line), (str(prefix), line + 7), (str(other), line)])
+                for record in records:
+                    if record['rule'] == rule:
+                        sink = record['extras']['taint_path'][-1]
+                        self.assertEqual((sink['kind'], sink['line'], record['severity']),
+                                         ('sink', record['line'], 'critical'))
 
 
 if __name__ == '__main__':

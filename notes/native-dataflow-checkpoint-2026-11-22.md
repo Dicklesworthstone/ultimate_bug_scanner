@@ -580,3 +580,76 @@ skips must not be counted as native evidence. Refresh canonical helper pins and
 the development version for the qualified production edit. Until then the
 production detector, timeout engine, version and integrity pins remain unchanged,
 and the detector-quality and release umbrellas remain open.
+
+## 2026-11-29: Mixed JavaScript array receivers (inactive implementation)
+
+Bead: `ultimate_bug_scanner-js-mixed-heap-updates`. Immutable investigation
+base: `d3c1d479d38d37d40a1d1e69598fdb024df5a624` (5.5.178).
+
+The earlier delete/length repair is active, but native method dispatch still
+has a separate false-clean path. Before executor loss, the ordinary JavaScript
+helper completed with an empty finding list for:
+
+```javascript
+const a = [req.query.html];
+try { (flag ? a : 0).fill("safe"); } catch (e) {}
+res.send(a[0]);
+```
+
+The probe used `list(taint_js.run(RunContext(lang="javascript", files=[path])))`
+on the unchanged source. When the scalar branch is selected, the call throws
+and the original array still contains request input. This is a reproduced
+helper-level miss; no module or meta-runner result was obtained for it.
+
+The complete, unapplied implementation and regressions are preserved at
+`test-suite/patches/javascript-mixed-array-receivers-candidate.patch`
+(Git blob `474b238641596008aa05a8833a5155d908c520a3`).
+Its base analyzer blob is `60717c2ffa9de19ff05ae91ec9c616cf9e631a62`;
+its base test blob is `906022145856ef19a1ee2ae863d37d4f2a3a4f71`.
+The patch was reconstructed from these intact GitHub files, not the partially
+written local test file.
+
+The candidate runs the known-array transfer on a separate state, joins its
+writes with the unchanged scalar/absent branch, and reports uncertain native
+dispatch as incomplete. It retains both prior taint and new writes/callback
+effects. An exceptional state before argument evaluation preserves the path on
+which nullish member lookup prevents a cleanup argument from running. The
+abstract scalar flag does not distinguish every primitive from nullish values,
+so that path is deliberately conservative and explicitly partial. Exact array
+calls keep their existing transfers and limits. Both postfix recognizers also
+admit `splice` and `copyWithin`, preserving their established return aliases.
+
+The patch adds 11 methods to the existing `HeapTaintTests`: 80 helper subcases,
+143 native JavaScript witness calls, and 16 real module/runner JSON/SARIF calls.
+They cover scalar alternatives, absent fields, aliases, selected helpers,
+callback effects, pre-argument throws, clean replacements, sink-specific
+sanitizers, returned aliases, selected files, exact finding sites/totals and
+partial status. Public catch blocks use `void error;` to avoid an unrelated
+empty-catch warning; no suppression or existing assertion was changed.
+
+Completed verification is limited and explicit:
+
+- The original helper miss above executed before the host failed.
+- Root independently ran all 143 corresponding native branch/control outcomes
+  in the functions JavaScript/V8 isolate; all matched their expected results.
+  This was not Node and did not execute the Python analyzer. A peer also
+  checked the eight final postfix/alias controls independently.
+- Root applied and reversed all six unified hunks in memory against the
+  immutable source, recovering both original files byte for byte.
+- Source review checked conditional updates and exception ordering and caught
+  the initially missing postfix dispatch before this checkpoint.
+
+The shared disk filled during test editing, and the execution host then
+disconnected. A later execution retry reported no usable environment.
+Candidate Python syntax, helper regression, Node, public CLI, DSR, lint,
+self-scan and full-suite gates have not run. No passing candidate scan, release,
+tag, or active behavior change is claimed. Production files, version and all
+integrity pins are unchanged by this checkpoint; the bead and D6 stay open.
+
+Before activation, run the new mixed-array and exact-array methods against both
+the base and candidate through DSR with Node and ast-grep available; execute
+the authored public method without skips. Run the adjacent heap, callback,
+recursive-summary and cost cohorts, plus cache/edit/selection/suppression
+checks and the prescribed wider gates. Preserve failed/incomplete results and
+all original budgets. Refresh canonical pins and the development version only
+for the qualified production change.

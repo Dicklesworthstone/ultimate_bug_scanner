@@ -857,6 +857,18 @@ class PendingHashSummary(Exception):
     """A known hash argument must wait for its selected callee's store effects."""
 
 
+class RubyCallArguments(list):
+    """Live operands plus initial snapshots for native process grammar checks."""
+
+    def __init__(self, values, snapshots):
+        super().__init__(values)
+        self.snapshots = tuple(snapshots)
+
+    def __getitem__(self, index):
+        values = super().__getitem__(index)
+        return RubyCallArguments(values, self.snapshots[index]) if isinstance(index, slice) else values
+
+
 def tainted(fact):
     return frozenset(trace for trace in fact if trace.kind in {'source', 'parameter'})
 
@@ -1911,21 +1923,40 @@ class RubyEngine:
     def call_arguments(self, tokens, state, depth):
         if depth > 64:
             raise AnalysisLimit('Ruby argument expansion depth limit exceeded; analysis is incomplete')
-        arguments = []
-        for part in split_tokens(tokens, {','}):
-            if not part:
-                continue
-            self.budget.spend()
-            if part[0].value == '*':
-                expanded = ungroup(part[1:])
-                if expanded and expanded[0].value == '[' and closing_token(expanded, 0) == len(expanded) - 1:
-                    # Literal array splats have a known order and arity. Keep
-                    # each element in its actual parameter position instead
-                    # of collapsing the collection into a single argument.
-                    arguments.extend(self.call_arguments(expanded[1:-1], state, depth + 1))
+        captures, snapshots = [], []
+
+        def capture(value, snapshot=None):
+            # An argument retains an object reference while later arguments
+            # run. A separate holder follows mutations, including helper and
+            # Hash storage effects, without rereading a rebound local name.
+            binding = f'@call-argument:{depth}:{tokens[0].start}:{len(captures)}'
+            labels = frozenset(trace for trace in value if trace.kind == 'keyword')
+            state[binding] = frozenset(trace for trace in value if trace.kind != 'keyword')
+            captures.append((binding, labels))
+            snapshots.append(value if snapshot is None else snapshot)
+
+        try:
+            for part in split_tokens(tokens, {','}):
+                if not part:
                     continue
-            arguments.append(self.argument(part, state, depth))
-        return arguments
+                self.budget.spend()
+                if part[0].value == '*':
+                    expanded = ungroup(part[1:])
+                    if expanded and expanded[0].value == '[' and closing_token(expanded, 0) == len(expanded) - 1:
+                        # Each expanded operand remains captured while both
+                        # the rest of this splat and later arguments execute.
+                        values = self.call_arguments(expanded[1:-1], state, depth + 1)
+                        for value, snapshot in zip(values, values.snapshots):
+                            capture(value, snapshot)
+                        continue
+                capture(self.argument(part, state, depth))
+            # Keyword labels describe parameter slots, not mutable objects.
+            # Reattach them after writes that can replace the holder's facts.
+            return RubyCallArguments(
+                [join(state[binding], labels) for binding, labels in captures], snapshots)
+        finally:
+            for binding, _labels in captures:
+                state.pop(binding, None)
 
     def bind_arguments(self, function, arguments, state):
         if 'rest' in function.parameter_kinds:
@@ -2062,13 +2093,14 @@ class RubyEngine:
                 break
         return bool(self.process_mixin_scopes & {(), ('Kernel',)})
 
-    def captured_process_change(self, value, state):
+    def captured_process_change(self, value, state, current=None):
         """Check earlier captured references after all call arguments ran.
 
         An argument keeps its old object through a variable rebinding, but a
         later argument can mutate that object. Compare the captured object and
-        ordered member snapshots with live aliases; never evaluate syntax twice.
-        Unknown changed layouts remain partial rather than borrowing stale proof.
+        ordered member snapshots with live aliases and this operand's final
+        reference; never evaluate syntax twice or borrow a sibling operand's
+        joined contents as proof that the captured operand changed.
         """
         snapshots = {}
 
@@ -2082,29 +2114,31 @@ class RubyEngine:
                     collect(element)
 
         collect(value)
+        # Private expression holders may contain unrelated alternatives. They
+        # are not independent mutation evidence. The paired final operand is
+        # supplied explicitly, so its last reference survives holder cleanup.
+        observations = [fact for binding, fact in state.items() if not binding.startswith((
+            '@call-receiver:', '@index-receiver:', '@shift-receiver:', '@call-argument:'))]
+        if current is not None:
+            observations.append(current)
         changed = CLEAN
-        for binding, current in state.items():
-            # Private expression holders preserve a captured reference. They
-            # may join unrelated alternatives and are not independent evidence
-            # that a process operand's contents changed during evaluation.
-            if binding.startswith(('@call-receiver:', '@index-receiver:', '@shift-receiver:')):
-                continue
+        for observation in observations:
             self.budget.spend()
-            for identity in object_ids(current):
+            for identity in object_ids(observation):
                 # A joined capture can contain more possible values than an
                 # older alias such as @result. Compare this object's identity
                 # proof and new request content, not unrelated joined values.
                 # mutate() invalidates proof on the object root even when its
                 # replacement is a clean literal.
-                roots = frozenset(trace for trace in current if (trace.kind, trace.key) == identity)
+                roots = frozenset(trace for trace in observation if (trace.kind, trace.key) == identity)
                 if any(roots != frozenset(trace for trace in previous
                                          if (trace.kind, trace.key) == identity)
-                       or not tainted(current) <= tainted(previous)
+                       or not tainted(observation) <= tainted(previous)
                        for previous in snapshots.get(identity, ())):
-                    changed = join(changed, current)
+                    changed = join(changed, observation)
         return changed
 
-    def process_call(self, name, arguments, token, state):
+    def process_call(self, name, arguments, token, state, current_arguments=None):
         """Select Ruby process operands after local method resolution.
 
         Kernel and Open3 take an optional environment hash, then an executable
@@ -2124,7 +2158,8 @@ class RubyEngine:
         # through to Kernel. Matching bodies were already summarized by call().
         if self.candidates(name, None):
             return shape('process-result', token.start)
-        all_values = join(*arguments)
+        current_arguments = arguments if current_arguments is None else current_arguments
+        all_values = join(*arguments, *current_arguments)
 
         def incomplete(reason):
             if tainted(all_values) or has_shape(all_values, 'unresolved-uri-field'):
@@ -2136,36 +2171,42 @@ class RubyEngine:
             incomplete('method lookup through include/prepend/extend needs mixin dispatch analysis')
             return self.fresh(retag(all_values, remove=VALUE_TAGS), 'unknown', token.start)
 
-        keywords = {}
-        positional = []
-        for argument in arguments:
+        keywords, current_keywords = {}, {}
+        positional, current_positional = [], []
+        for argument, current in zip(arguments, current_arguments):
             labels = [trace.key[0] for trace in argument if trace.kind == 'keyword']
             if labels:
                 for label in labels:
                     keywords[label] = join(keywords.get(label, CLEAN), frozenset(
                         trace for trace in argument if trace.kind != 'keyword'))
+                    current_keywords[label] = join(current_keywords.get(label, CLEAN), frozenset(
+                        trace for trace in current if trace.kind != 'keyword'))
             else:
                 positional.append(argument)
+                current_positional.append(current)
         if positional and (has_shape(positional[0], 'ruby-hash') or any(
                 has_shape(positional[0], kind) for kind in REQUEST_MAP_SHAPES)):
             positional.pop(0)
+            current_positional.pop(0)
         options = CLEAN
         if positional and has_shape(positional[-1], 'ruby-hash'):
-            options = positional.pop()
+            options = join(positional.pop(), current_positional.pop())
         if not positional:
             return shape('process-result', token.start)
         command = positional[0]
-        changed = self.captured_process_change(command, state)
+        changed = self.captured_process_change(command, state, current_positional[0])
         if changed:
             all_values = join(all_values, changed)
             incomplete('captured command was changed by a later argument')
             return self.fresh(retag(all_values, remove=VALUE_TAGS), 'unknown', token.start)
         argv = positional[1:]
+        current_argv = current_positional[1:]
         array_command = any(trace.kind == 'object' and trace.key[0] == 'array' for trace in command)
         if name == 'IO.popen':
             if len(argv) > 1:
                 incomplete('IO.popen signature needs a single optional mode')
             argv = []
+            current_argv = []
             if array_command:
                 vector = self.process_vector(command)
                 if vector is None:
@@ -2179,6 +2220,9 @@ class RubyEngine:
                 if not vector:
                     return shape('process-result', token.start)
                 command, argv = vector[0], vector[1:]
+                # The paired outer-array comparison already rejected changed
+                # storage or members, so its ordered element facts are stable.
+                current_argv = argv
                 array_command = any(trace.kind == 'object' and trace.key[0] == 'array' for trace in command)
         explicit_executable = bool(argv) or name == 'IO.popen' and self.process_vector(positional[0]) is not None
         if array_command:
@@ -2212,7 +2256,8 @@ class RubyEngine:
             posix = executable in {'sh', 'bash', 'dash', 'zsh', 'ksh', 'ash'}
             windows = executable in {'cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe'}
             if posix or windows:
-                changed = join(*(self.captured_process_change(argument, state) for argument in argv))
+                changed = join(*(self.captured_process_change(argument, state, current)
+                                 for argument, current in zip(argv, current_argv)))
                 if changed:
                     all_values = join(all_values, changed)
                     incomplete('captured interpreter operands were changed by a later argument')
@@ -2253,7 +2298,8 @@ class RubyEngine:
                     read_stdin = True
                 if read_stdin:
                     stdin_data = keywords.get('stdin_data', CLEAN)
-                    changed = self.captured_process_change(stdin_data, state)
+                    changed = self.captured_process_change(
+                        stdin_data, state, current_keywords.get('stdin_data', CLEAN))
                     if changed:
                         all_values = join(all_values, changed)
                         incomplete('captured interpreter stdin was changed by a later argument')
@@ -2815,6 +2861,7 @@ class RubyEngine:
 
     def call(self, name, receiver, arguments, token, state):
         self.budget.spend()
+        process_arguments = arguments.snapshots if isinstance(arguments, RubyCallArguments) else arguments
         if '.' not in name and self.function.singleton and self.function.owner in NATIVE_INPUT_CONSTANTS:
             receiver = state.get('self', receiver)
         original_name = name
@@ -2923,10 +2970,13 @@ class RubyEngine:
                     f'{self.path}:{self.step(token.start, "call", name).line}: '
                     'Ruby process input handle passed to an unresolved reader; analysis is incomplete')
             resolved_arguments.append(argument)
-        arguments = resolved_arguments
+        arguments = RubyCallArguments(resolved_arguments, process_arguments)
         value = join(receiver, *arguments)
         self.pending_raises = join(self.pending_raises, self.exception_value(value, '*'))
-        process_result = self.process_call(name, arguments, token, state)
+        # Native process grammar keeps its initial ordered snapshots, while
+        # paired final references prove later mutations even if no public
+        # alias survives. Ordinary calls and helpers use the live operands.
+        process_result = self.process_call(name, process_arguments, token, state, arguments)
         if process_result is not None:
             return process_result
         if name == 'Hash.new' and not arguments and ('Hash',) not in self.constant_definitions:
@@ -3336,8 +3386,7 @@ class RubyEngine:
                     capture = f'@index-receiver:{depth}:{tokens[cursor].start}'
                     state[capture] = atom
                     try:
-                        arguments = [self.expression(part, state, depth + 1)
-                                     for part in split_tokens(tokens[cursor + 1:end], {','})]
+                        arguments = self.call_arguments(tokens[cursor + 1:end], state, depth + 1)
                         atom = state[capture]
                     finally:
                         state.pop(capture, None)

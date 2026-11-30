@@ -10,6 +10,12 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Preserve mutable Ruby argument contents while later arguments execute, including
+  keywords, literal splats, Hash-held values and selected helpers. Detect paths
+  and URLs after those writes, keep genuine clean replacements precise, and
+  refuse unresolved native process-operand mutations instead of certifying a
+  stale executable, interpreter argument or stdin snapshot.
+
 - Swift scans keep findings reached before a dataflow limit and continue with
   other selected files. The scan still reports incomplete coverage.
 

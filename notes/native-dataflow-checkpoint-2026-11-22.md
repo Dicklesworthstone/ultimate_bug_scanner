@@ -808,3 +808,61 @@ is idempotent. This is a structural/digest check, not execution of the
 canonical verifier scripts or a full refresh of unchanged helper evidence.
 No release tag or assets were published; the signed-release installation and
 strict self-scan blockers remain open.
+
+
+## 2026-11-29 continuation: Ruby captured arguments active
+
+Development version 5.5.181 activates the exact previously archived argument
+capture implementation and regressions. Earlier operands retain live object
+references during later argument evaluation, including keyword labels, literal
+splats, index calls, Hash storage, selected helpers and returned aliases. Native
+process checks pair the original grammar snapshot with each operand's final
+reference, retaining mutation evidence after its last public alias disappears.
+A clean sibling join is not mistaken for a write to the captured operand.
+
+DSR baseline tests reproduced 13 failures among 16 ordinary capture cases and
+five additional false-complete process boundaries. All 16 capture cases and
+both process suites pass with the candidate. The broader Ruby source cohort
+completed 480 tests: 476 passes, three missing-native-Ruby skips and one unchanged
+expected failure for cross-helper clean-overwrite precision. The actual
+module/runner JSON and SARIF matrix passed all 56 invocations, preserving exact
+findings, locations, totals, exits and selected-file isolation. Both canonical
+checksum verifiers, runner syntax and whitespace checks passed on the integrated
+50033f36 parent. No test deadline, assertion or analysis budget was weakened.
+
+Observed log SHA-256 receipts:
+- Source cohort: 70503e9b8955c2f391833b3dbe0e6fff1e3a6caec7bd4b6fb5036b4ab783beea.
+- Public matrix: 3537f6284cdf604550488b2e906b871de3120596c0b9d64e867d8035846b4269.
+- Integrity: 9b43acc7cf03d59c1ef676b1249aab2df02c47fde3ebfa5b393a51cf8c1fdc61.
+
+Recovered production/test Git blobs are 719e08dd42ddc5354d510e484b15ac83bb98330f
+and b4df20588765eeb61dcb52c1a0aaac02c1b5c6fe. Their SHA-256 values exactly match
+the executed files, b54fa90cabcb53f127b3051d9a13d308eb0de3386cc12e9f61ccf29226ac7e2c
+and 60ab7f81b9b4cf3d59eac175b168e07291b9b4a3611484fe3ebf54774e17cead.
+
+A subsequent native Ruby 3.3.13 replay passed all four witness methods and
+71 runtime observations with zero skips or errors. This resolves the three
+native-runtime skips above: 26 argument-mutation observations, 28 constant
+receiver controls and 12 literal-constant controls passed, as did five new
+captured-process observations. Source, assertions and per-process deadlines
+were unchanged. DSR log SHA-256:
+78f0b07fc68a7d8006cfee785f867c6ecf732c2bacc566443890b9f759e04af0.
+
+The prescribed aggregate ShellCheck invocation was killed with exit 137
+(log SHA-256 5605a26d9ee725fd230c8e0f4b834fe8ef84de1e2adfdb84f4faa577bddf78cf).
+The changed-source UBS scan did not produce a completed receipt before the
+execution host disconnected. The unchanged expected failure, whole-suite
+and strict self-scan qualification remain open. This
+bounded activation does not close its bead or the release blockers; no release
+tag or signed assets are published.
+
+The incoming JavaScript mixed-receiver change 50033f36 was independently replayed
+during this session without modifying its production helper. All 42 focused and
+neighboring methods passed, including 80 scanner cases, 143 native Node outcomes,
+16 public module/runner JSON/SARIF invocations and existing selection/cache/
+suppression checks. Identical native witnesses were batched into nine Node
+processes; sources, expectations and per-case deadlines were unchanged. DSR
+log SHA-256 values are f9db1ec14f3d33f6788caedbd27e74c26b8992390cf33b4657adc3b16ba3e665
+and 02d39a13f2fbea9ce602794de18176c2d62ea0c739c15a4b9c365b0454ae8b29.
+This supersedes the earlier missing focused-runtime evidence, without asserting
+whole-suite or release qualification.

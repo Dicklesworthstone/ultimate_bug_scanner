@@ -140,6 +140,121 @@ ARGUMENT_MUTATION_CLEAN_HELPER_FOLLOWUP = Case('argument_mutation_argument_clean
     File.read(path)''', ())
 
 
+# Ruby evaluates operands before dispatch but retains the referenced objects.
+# Later operands can change an earlier object's contents without replacing its
+# captured reference. These expectations follow the actual File/HTTP arguments,
+# independently of the analyzer's alias and summary representation.
+CAPTURED_ARGUMENT_CASES = (
+    Case('captured_argument_native_path', PATH, '''
+        def replace_path(value)
+          value.replace(params[:path])
+          0
+        end
+        path = 'fixed.txt'
+        File.read(path, replace_path(path))''', (6,)),
+    Case('captured_argument_helper_path', PATH, '''
+        def inspect_path(value, unused)
+          File.read(value)
+        end
+        path = 'fixed.txt'
+        inspect_path(path, path.replace(params[:path]))''', (2,)),
+    Case('captured_argument_clean_overwrite', PATH, '''
+        def inspect_path(value, unused)
+          File.read(value)
+        end
+        path = params[:path]
+        inspect_path(path, path.replace('fixed.txt'))''', ()),
+    Case('captured_argument_keyword_path', PATH, '''
+        def inspect_path(value:, unused:)
+          File.read(value)
+        end
+        path = 'fixed.txt'
+        inspect_path(value: path, unused: path.replace(params[:path]))''', (2,)),
+    Case('captured_argument_keyword_clean_overwrite', PATH, '''
+        def inspect_path(unused:, value:)
+          File.read(value)
+        end
+        path = params[:path]
+        inspect_path(value: path, unused: path.replace('fixed.txt'))''', ()),
+    Case('captured_argument_alias', PATH, '''
+        def inspect_path(value, unused)
+          File.read(value)
+        end
+        path = 'fixed.txt'
+        original = path
+        inspect_path(original, path.replace(params[:path]))''', (2,)),
+    Case('captured_argument_literal_splat', PATH, '''
+        def inspect_path(value, unused)
+          File.read(value)
+        end
+        path = 'fixed.txt'
+        inspect_path(*[path, path.replace(params[:path])])''', (2,)),
+    Case('captured_argument_after_literal_splat', PATH, '''
+        def inspect_path(value, unused)
+          File.read(value)
+        end
+        path = 'fixed.txt'
+        inspect_path(*[path], path.replace(params[:path]))''', (2,)),
+    Case('captured_argument_keyword_after_splat', PATH, '''
+        def inspect_path(value, unused:)
+          File.read(value)
+        end
+        path = 'fixed.txt'
+        inspect_path(*[path], unused: path.replace(params[:path]))''', (2,)),
+    Case('captured_argument_index_method', PATH, '''
+        class Reader
+          def [](value, unused)
+            File.read(value)
+          end
+        end
+        reader = Reader.new
+        path = 'fixed.txt'
+        reader[path, path.replace(params[:path])]''', (3,)),
+    Case('captured_argument_contained_value', PATH, '''
+        def inspect_paths(values, unused)
+          File.read(values.first)
+        end
+        path = 'fixed.txt'
+        paths = [path]
+        inspect_paths(paths, path.replace(params[:path]))''', (2,)),
+    Case('captured_argument_hash_storage', PATH, '''
+        def inspect_slot(slots, unused)
+          File.read(slots[:target])
+        end
+        slots = {target: 'fixed.txt'}
+        inspect_slot(slots, slots.store(:target, params[:path]))''', (2,)),
+    Case('captured_argument_returned_reference', URL, '''
+        def choose(value, unused)
+          value
+        end
+        target = 'https://api.example.com/'
+        Net::HTTP.get(URI.parse(choose(target, target.replace(params[:url]))))''', (5,)),
+    Case('captured_argument_rebound_parameter', PATH, '''
+        def replace_binding(value)
+          value = params[:path]
+          0
+        end
+        path = 'fixed.txt'
+        File.read(path, replace_binding(path))''', ()),
+    Case('captured_argument_independent_copy', PATH, '''
+        def inspect_path(value, unused)
+          File.read(value)
+        end
+        path = 'fixed.txt'
+        copy = path.dup
+        inspect_path(copy, path.replace(params[:path]))''', ()),
+    Case('captured_argument_contained_sibling_control', PATH, '''
+        def inspect_path(value, unused)
+          File.read(value)
+        end
+        path = 'fixed.txt'
+        other = 'other.txt'
+        paths = [path, other]
+        inspect_path(path, other.replace(params[:path]))''', ()),
+)
+CAPTURED_ARGUMENT_BY_NAME = {case.name: case for case in CAPTURED_ARGUMENT_CASES}
+
+
 # Hash#store returns its value and changes only the addressed entry. These
 # source oracles also run through native Ruby below; no analyzer value or heap
 # representation is used to determine the expected findings.
@@ -2985,6 +3100,40 @@ PROCESS_CASES = (
         Open3.capture3(program, flag, 'true', stdin_data: code, binmode: code.replace(params[:value]))''', ()),
 )
 
+PROCESS_CASES += (
+    Case('process_later_join_does_not_mutate_captured_program', SHELL_COMMAND, '''
+        def choose(flag, left, right)
+          if flag
+            left
+          else
+            right
+          end
+        end
+        program = 'printf'
+        system(program, choose(params[:choose], program, params[:value]))''', ()),
+)
+
+# Deleting the Hash entry removes the sole public alias before replacement.
+# Native Ruby retains the earlier argument reference; the final argument pair
+# must preserve that evidence after the analyzer drops its private holders.
+CAPTURED_PROCESS_BOUNDARIES = (
+    ('captured_process_deleted_alias',
+     "slots = {command: 'printf'}\nsystem(slots[:command], slots.delete(:command).replace(params[:command]))",
+     [['untrusted-command', 'untrusted-command'], {}]),
+    ('captured_process_forwarded_deleted_alias',
+     "slots = {command: 'printf'}\nKernel.public_send(:system, slots[:command], slots.delete(:command).replace(params[:command]))",
+     [['untrusted-command', 'untrusted-command'], {}]),
+    ('captured_process_splat_deleted_alias',
+     "slots = {command: 'printf'}\nsystem(*[slots[:command], slots.delete(:command).replace(params[:command])])",
+     [['untrusted-command', 'untrusted-command'], {}]),
+    ('captured_process_interpreter_deleted_alias',
+     "slots = {code: 'true'}\nsystem('sh', '-c', slots[:code], slots.delete(:code).replace(params[:command]))",
+     [['sh', '-c', 'untrusted-command', 'untrusted-command'], {}]),
+    ('captured_process_keyword_deleted_alias',
+     "slots = {code: 'true'}\nOpen3.capture3('sh', stdin_data: slots[:code], binmode: slots.delete(:code).replace(params[:command]))",
+     [['sh'], {'stdin_data': 'untrusted-command', 'binmode': 'untrusted-command'}]),
+)
+
 PROCESS_BOUNDARIES = (
     ('mutated_argv', "arguments = ['printf', '%s', params[:value]]\narguments[0] = 'sh'\nIO.popen(arguments)"),
     ('mutated_member', "program = 'printf'\narguments = [program, '%s', params[:value]]\nprogram.replace('sh')\nIO.popen(arguments)"),
@@ -3046,6 +3195,9 @@ PROCESS_BOUNDARIES = (
     ('later_option_mutates_interpreter_stdin',
      "code = 'true'\nOpen3.capture3('sh', stdin_data: code, binmode: code.replace(params[:command]))"),
 )
+
+
+PROCESS_BOUNDARIES += tuple((name, source) for name, source, _expected in CAPTURED_PROCESS_BOUNDARIES)
 
 
 NATIVE_INPUT_CASES = (
@@ -3296,6 +3448,49 @@ class RubyRequestSourceTests(LoggedCase):
                 self.assertEqual(sorted((row['rule'], row['line']) for row in records),
                                  [(case.rule, line) for line in case.lines], case.source)
 
+    def test_captured_process_native_ruby_value_witnesses(self):
+        executable = os.environ.get('UBS_RUBY_BIN') or shutil.which('ruby')
+        if not executable:
+            self.skipTest('native Ruby is required for captured process argument witnesses')
+        # Only the execution boundary is replaced. Ruby itself evaluates,
+        # captures, deletes, mutates, splats and forwards the actual operands.
+        driver = r'''require 'json'
+$observed = []
+def params; {command: 'untrusted-command'}; end
+module Kernel
+  def system(*arguments, **options)
+    $observed << [arguments, options]
+    true
+  end
+  module_function :system
+end
+module Open3
+  def self.capture3(*arguments, **options)
+    $observed << [arguments, options]
+    ['', '', nil]
+  end
+end
+load ARGV[0]
+STDOUT.write(JSON.generate($observed))
+'''
+        for name, source, expected in CAPTURED_PROCESS_BOUNDARIES:
+            with self.subTest(case=name):
+                directory = self.artifact / ('native-' + name)
+                directory.mkdir()
+                target = directory / 'source.rb'
+                target.write_text(source + '\n')
+                command = [executable, '--disable-gems', '-e', driver, str(target)]
+                result = subprocess.run(command, cwd=directory, text=True, capture_output=True,
+                                        timeout=30, preexec_fn=prevent_child_deletion)
+                (directory / 'stdout.log').write_text(result.stdout)
+                (directory / 'stderr.log').write_text(result.stderr)
+                (directory / 'identity.json').write_text(json.dumps({
+                    'command': command, 'source_sha256': hashlib.sha256(target.read_bytes()).hexdigest(),
+                    'exit': result.returncode, 'expected': [expected],
+                }, indent=2) + '\n')
+                self.assertEqual(result.returncode, 0, (source, result.stdout, result.stderr))
+                self.assertEqual(json.loads(result.stdout), [expected], (name, result.stdout, result.stderr))
+
     def test_process_boundaries_are_explicitly_incomplete(self):
         for name, source in PROCESS_BOUNDARIES:
             with self.subTest(case=name):
@@ -3308,6 +3503,7 @@ class RubyRequestSourceTests(LoggedCase):
                  'later_argument_mutates_executable', 'later_argument_mutates_array',
                  'later_argument_mutates_array_member', 'later_argument_mutates_interpreter_code',
                  'later_option_mutates_interpreter_stdin'}
+        names.update(name for name, _source, _expected in CAPTURED_PROCESS_BOUNDARIES)
         for name, source in PROCESS_BOUNDARIES:
             if name not in names:
                 continue
@@ -4536,7 +4732,7 @@ puts $observed
     def test_argument_mutation_native_ruby_value_witnesses(self):
         executable = os.environ.get('UBS_RUBY_BIN') or shutil.which('ruby')
         if not executable:
-            self.skipTest('native Ruby is required for captured-receiver mutation witnesses')
+            self.skipTest('native Ruby is required for captured-reference mutation witnesses')
         driver = r'''require 'json'
 require 'uri'
 $observed = []
@@ -4544,7 +4740,7 @@ def params
   {path: '../outside.txt', url: 'https://evil.example/', choose: ARGV[1] == 'true'}
 end
 class File
-  def self.read(value); $observed << value.dup; end
+  def self.read(value, *_arguments); $observed << value.dup; end
 end
 module Net
   module HTTP
@@ -4564,8 +4760,25 @@ STDOUT.write(JSON.generate($observed))
             'argument_mutation_index_receiver': ['../outside.txt'],
             'argument_mutation_direct_argument_cleans_receiver': ['fixed.txtfixed.txt'],
             'argument_mutation_argument_cleans_receiver': ['fixed.txt'],
+            'captured_argument_native_path': ['../outside.txt'],
+            'captured_argument_helper_path': ['../outside.txt'],
+            'captured_argument_clean_overwrite': ['fixed.txt'],
+            'captured_argument_keyword_path': ['../outside.txt'],
+            'captured_argument_keyword_clean_overwrite': ['fixed.txt'],
+            'captured_argument_alias': ['../outside.txt'],
+            'captured_argument_literal_splat': ['../outside.txt'],
+            'captured_argument_after_literal_splat': ['../outside.txt'],
+            'captured_argument_keyword_after_splat': ['../outside.txt'],
+            'captured_argument_index_method': ['../outside.txt'],
+            'captured_argument_contained_value': ['../outside.txt'],
+            'captured_argument_hash_storage': ['../outside.txt'],
+            'captured_argument_returned_reference': ['https://evil.example/'],
+            'captured_argument_rebound_parameter': ['fixed.txt'],
+            'captured_argument_independent_copy': ['fixed.txt'],
+            'captured_argument_contained_sibling_control': ['fixed.txt'],
         }
-        for case in (*ARGUMENT_MUTATION_CASES, ARGUMENT_MUTATION_CLEAN_HELPER_FOLLOWUP):
+        for case in (*ARGUMENT_MUTATION_CASES, *CAPTURED_ARGUMENT_CASES,
+                     ARGUMENT_MUTATION_CLEAN_HELPER_FOLLOWUP):
             choices = (False, True) if case.name == 'argument_mutation_rootless_exception_alternative' else (False,)
             for choice in choices:
                 with self.subTest(case=case.name, choose=choice):
@@ -4710,7 +4923,7 @@ def semantic_test(case):
     return test
 
 
-for _case in CASES:
+for _case in CASES + CAPTURED_ARGUMENT_CASES:
     setattr(RubySemanticTests, 'test_' + _case.name, semantic_test(_case))
 
 for _case in HASH_STORE_CASES:
@@ -4832,7 +5045,11 @@ class RubyPublicTests(LoggedCase):
                               'module' if module else 'runner', fmt, flush=True)
 
     def test_argument_mutation_reaches_public_json_and_sarif(self):
-        for case in ARGUMENT_MUTATION_CASES:
+        captured = tuple(CAPTURED_ARGUMENT_BY_NAME[name] for name in (
+            'captured_argument_native_path', 'captured_argument_helper_path',
+            'captured_argument_clean_overwrite', 'captured_argument_keyword_path',
+            'captured_argument_keyword_clean_overwrite', 'captured_argument_returned_reference'))
+        for case in ARGUMENT_MUTATION_CASES + captured:
             directory = self.artifact / case.name
             directory.mkdir()
             selected = directory / 'selected.rb'

@@ -101,7 +101,7 @@ if [[ "$UBS_KEEP_TEMP" == "1" ]]; then
   unset _ubs_arg
 fi
 
-UBS_VERSION="5.5.186"
+UBS_VERSION="5.5.187"
 # Installed releases prepare a complete, version-bound cache before publication.
 # This literal marker is parsed as data by the updater, never evaluated remotely.
 UBS_RELEASE_GENERATIONS=1
@@ -9524,16 +9524,20 @@ def restore_workspace(text: str, a) -> str:
     workspace -> project substitution claims them and reports a path that does
     not exist.
     """
-    for workspace_path, real_path in mirror_pairs(a):
-        for spelling in workspace_spellings(workspace_path, a):
-            text = text.replace(spelling, real_path)
-    if a.workspace:
-        for spelling in workspace_spellings(a.workspace, a):
-            text = text.replace(spelling, a.source)
+    if not hasattr(a, "path_replacements"):
+        roots = list(mirror_pairs(a))
+        if a.workspace:
+            roots.append((a.workspace, a.source))
+        workspace = (a.workspace or "").rstrip("/")
+        real_workspace = os.path.realpath(workspace) if workspace else ""
+        a.path_replacements = [(spelling, destination) for path, destination in roots
+                               for spelling in workspace_spellings(path, workspace, real_workspace)]
+    for spelling, destination in a.path_replacements:
+        text = text.replace(spelling, destination)
     return text
 
 
-def workspace_spellings(path: str, a) -> list:
+def workspace_spellings(path: str, workspace: str, real_workspace: str) -> list:
     """`path` as the runner named it and as a module that resolves paths does.
 
     The workspace lives under TMPDIR, which on macOS is behind a symlink
@@ -9544,11 +9548,9 @@ def workspace_spellings(path: str, a) -> list:
     replaced first; it contains the unresolved one as a suffix.
     """
     spellings = [path]
-    workspace = (a.workspace or "").rstrip("/")
-    if workspace and (path == a.workspace or path.startswith(workspace + "/")):
-        real = os.path.realpath(workspace)
-        if real != workspace:
-            spellings.insert(0, real + path[len(workspace):])
+    if (workspace and real_workspace != workspace
+            and (path == workspace or path.startswith(workspace + "/"))):
+        spellings.insert(0, real_workspace + path[len(workspace):])
     return spellings
 
 
@@ -9561,6 +9563,19 @@ def restore_text(text: str, a) -> str:
             text = text.replace(a.single_file, rel)
         return text
     return restore_workspace(text, a)
+
+
+def restore_workspace_doc(value, a):
+    # Workspace prefixes can occur in messages, nested locations and keys.
+    # Replacing them inside serialized JSON could change its escape syntax.
+    if isinstance(value, str):
+        return restore_workspace(value, a)
+    if isinstance(value, list):
+        return [restore_workspace_doc(item, a) for item in value]
+    if isinstance(value, dict):
+        return {restore_workspace(key, a): restore_workspace_doc(item, a)
+                for key, item in value.items()}
+    return value
 
 
 def restore_json_doc(doc, a):
@@ -9582,30 +9597,23 @@ def restore_json_doc(doc, a):
                     walk(v)
         walk(doc)
         return doc
-    return doc
+    return restore_workspace_doc(doc, a)
 
 
 def restore_json_file(path: str, a):
     if not path or not os.path.isfile(path) or os.path.getsize(path) == 0:
         return None
     text = Path(path).read_text(encoding="utf-8", errors="replace")
-    if a.single_file:
-        try:
-            doc = json.loads(text)
-        except json.JSONDecodeError:
-            Path(path).write_text(restore_text(text, a), encoding="utf-8")
-            return None
-        doc = restore_json_doc(doc, a)
-        Path(path).write_text(json.dumps(doc), encoding="utf-8")
-        return doc
-    restored = restore_workspace(text, a)
-    if restored != text:
-        text = restored
-        Path(path).write_text(text, encoding="utf-8")
     try:
-        return json.loads(text)
+        doc = json.loads(text)
     except json.JSONDecodeError:
         return None
+    if not a.single_file and not a.workspace and not mirror_pairs(a):
+        return doc
+    restored = restore_json_doc(doc, a)
+    if a.single_file or restored != doc:
+        Path(path).write_text(json.dumps(restored), encoding="utf-8")
+    return restored
 
 
 def restore_pattern_counts(a) -> int:
@@ -9629,8 +9637,9 @@ def restore_pattern_counts(a) -> int:
             if (not isinstance(row.get("rule_id"), str)
                     or type(row.get("count")) is not int or row["count"] < 1):
                 raise ValueError("pattern count entries require a rule and positive count")
-        doc = restore_json_doc(doc, a)
-        if not a.single_file:
+        if a.single_file:
+            doc = restore_json_doc(doc, a)
+        else:
             for row in doc["files"] + doc["counts"]:
                 row["file"] = restore_workspace(row["file"], a)
             for error in doc.get("analysis_errors", []):
@@ -9673,17 +9682,19 @@ def restore_findings_file(path: str, a):
     staged = target.with_name(target.name + ".paths.tmp")
     with target.open(encoding="utf-8", errors="replace") as source, staged.open("w", encoding="utf-8") as output:
         for line in source:
-            if a.single_file:
-                try:
-                    doc = json.loads(line)
-                except json.JSONDecodeError:
-                    output.write(restore_text(line, a))
-                else:
-                    json.dump(restore_json_doc(doc, a), output)
-                    if line.endswith("\n"):
-                        output.write("\n")
+            try:
+                doc = json.loads(line)
+            except json.JSONDecodeError:
+                # Preserve malformed producer evidence for the validating merger.
+                output.write(line)
+                continue
+            restored = restore_json_doc(doc, a)
+            if not a.single_file and restored == doc:
+                output.write(line)
             else:
-                output.write(restore_workspace(line, a))
+                json.dump(restored, output)
+                if line.endswith("\n"):
+                    output.write("\n")
     os.replace(staged, target)
 
 

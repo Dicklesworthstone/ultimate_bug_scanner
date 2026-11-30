@@ -10,6 +10,9 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Preserve source locations in JSON, NDJSON and SARIF reports when workspace
+  or source paths contain quotes, backslashes or escaped Unicode.
+
 - Report Swift forced unwraps when a conditional nil check can fall through
   or its body only references an exit function.
 

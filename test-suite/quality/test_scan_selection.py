@@ -899,6 +899,77 @@ class PostprocessStreamingTests(unittest.TestCase):
         self.assertEqual(self.findings.read_text(encoding="utf-8"),
                          raw.replace(str(mirror), str(outside)).replace(str(workspace), str(self.project)))
 
+    def test_escaped_workspace_paths_round_trip_in_json_ndjson_and_sarif(self) -> None:
+        # Exercise JSON escaping on both sides of the replacement, including
+        # producers that escape non-ASCII and those that emit literal UTF-8.
+        workspace = self.root / 'shadow"\\café'
+        source = self.root / 'source"\\雪'
+        mirror = workspace / 'mirror"\\é.py'
+        outside = self.root / 'outside"\\界.py'
+        local = workspace / "app.py"
+        mapping = self.root / "mirrors.0"
+        mapping.write_bytes(f"{mirror}\0{outside}\0".encode("utf-8"))
+        options = {"workspace": workspace, "source": source, "mirror-map": mapping}
+        counts = {"files": 2, "critical": 0, "warning": 2, "info": 0}
+        self.summary.write_text(json.dumps({
+            **counts, "project": str(workspace), "extras": {str(mirror): [str(local)]},
+        }), encoding="utf-8")
+        bad = f'bad record referencing {workspace}\n'
+        rows = [{"path": str(mirror), "message": f"found in {mirror}"},
+                {"path": str(local), "samples": [{"file": str(local)}]}]
+        self.findings.write_text(json.dumps(rows[0]) + "\n" + bad
+                                 + json.dumps(rows[1], ensure_ascii=False), encoding="utf-8")
+        self.process("json", **options)
+        doc = json.loads(self.summary.read_text(encoding="utf-8"))
+        self.assertEqual(doc["project"], str(source))
+        self.assertEqual(doc["extras"], {str(outside): [str(source / "app.py")]})
+        first, malformed, last = self.findings.read_text(encoding="utf-8").splitlines(keepends=True)
+        self.assertEqual(json.loads(first), {"path": str(outside), "message": f"found in {outside}"})
+        self.assertEqual(malformed, bad)
+        self.assertFalse(last.endswith("\n"))
+        self.assertEqual(json.loads(last), {"path": str(source / "app.py"),
+                                           "samples": [{"file": str(source / "app.py")}]})
+
+        sarif = self.root / "out.sarif"
+        locations = [{"uri": str(local)}, {"uri": str(mirror)}]
+        sarif.write_text(json.dumps({"runs": [{"locations": locations}]}), encoding="utf-8")
+        self.process("sarif", sarif=sarif, **options)
+        self.assertEqual(json.loads(sarif.read_text(encoding="utf-8"))["runs"][0]["locations"],
+                         [{"uri": str(source / "app.py")}, {"uri": str(outside)}])
+
+        # Even a plain workspace prefix can map to a destination that needs
+        # JSON escaping. This used to turn valid producer output into invalid JSON.
+        plain = self.root / "plain"
+        self.summary.write_text(json.dumps({**counts, "project": str(plain)}), encoding="utf-8")
+        self.process("json", workspace=plain, source=source)
+        self.assertEqual(json.loads(self.summary.read_text(encoding="utf-8"))["project"], str(source))
+
+    def test_workspace_spellings_are_resolved_once_for_the_whole_report(self) -> None:
+        import runpy
+        from types import SimpleNamespace
+
+        restore = runpy.run_path(str(self.root / "postprocess.py"))["restore_json_doc"]
+        workspace = self.root / "alias"
+        resolved = self.root / "resolved"
+        mirrors = [(workspace / f"external{i}", self.root / f"original{i}") for i in range(32)]
+        mapping = self.root / "mirrors.0"
+        mapping.write_bytes("".join(f"{shadow}\0{original}\0" for shadow, original in mirrors).encode())
+        args = SimpleNamespace(workspace=str(workspace), source=str(self.project),
+                               mirror_map=str(mapping), single_file="")
+        with patch.object(os.path, "realpath", return_value=str(resolved)) as realpath:
+            for shadow, original in mirrors:
+                row = {"path": str(resolved / shadow.name), "details": [str(workspace / "app.py")]}
+                self.assertEqual(restore(row, args), {"path": str(original),
+                                                       "details": [str(self.project / "app.py")]})
+        realpath.assert_called_once_with(str(workspace))
+
+    def test_malformed_summary_cannot_be_repaired_by_path_replacement(self) -> None:
+        workspace = self.root / 'unescaped"quote'
+        raw = '{"files":0,"critical":0,"warning":0,"info":0,"project":"' + str(workspace) + '"}'
+        self.summary.write_text(raw, encoding="utf-8")
+        self.process("json", expected_code=3, workspace=workspace)
+        self.assertEqual(self.summary.read_text(encoding="utf-8"), raw)
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "peak RSS units are Linux KiB")
     def test_large_reports_stay_below_128_mib_and_preserve_every_byte(self) -> None:
         import hashlib

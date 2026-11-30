@@ -866,3 +866,55 @@ log SHA-256 values are f9db1ec14f3d33f6788caedbd27e74c26b8992390cf33b4657adc3b16
 and 02d39a13f2fbea9ce602794de18176c2d62ea0c739c15a4b9c365b0454ae8b29.
 This supersedes the earlier missing focused-runtime evidence, without asserting
 whole-suite or release qualification.
+
+
+## 2026-11-30: Python immutable-outer chain flattening active
+
+Development version 5.5.184 adds native `itertools.chain.from_iterable` over
+a proven immutable outer tuple. Supported native inputs retain text/binary
+stdin provenance through aliases, selected helpers, loops and materialization.
+Finite clean prefixes stay distinct from later input. Repeated sequence values
+receive independent cursors; repeated iterator objects retain shared progress.
+Captured constructor aliases retain native authority. Inner mutation, escaped
+ownership, mutable/opaque outer producers and unsupported tuple transport
+continue to report incomplete analysis instead of a complete-clean result.
+
+The exact production helper is Git blob
+`45527005ffd695374f9553bb6cb262dcf8342626`
+(SHA256 `e5f4bfecec6d5c29dc22784a168cdfe0040b586832f99aa42fb1db267fdb245d`);
+the final regression file is blob `c4991550f894c305ca9a7747bcac70caf886656d`.
+The initial frozen 13-method cohort produced 28 unsupported-analysis errors
+against the unchanged helper, then passed after implementation. The final
+15 focused methods pass, including ten additional boundary cases. The complete
+Python dataflow file passes 263 tests with 19 opt-in skips. The two new public
+methods were separately enabled and passed all 19 module/runner invocations,
+covering JSON/SARIF, exact sinks/counts/exits, selected-file isolation,
+suppression, cache edits and partial-result nonreuse.
+
+Independent review found no blocker. All 17 independent native observations
+match Python; the corrected analyzer matrix matches 16 of 17 exact assertions.
+The remaining idle-map callback case is explicitly incomplete under an existing
+callable-lifetime boundary, with no invented sink; it is not a complete pass.
+The original failed probes and their corrections remain in evidence blob
+`63c75a6570e7eaca48d44adce5b63959d634e7c0`.
+
+All checks ran through the genuine DSR quality-check function. Observed log
+SHA256 values:
+- Final 263-test cohort: `d1e858c3f05ee422abe41a21b97a6c2551a503e00e5f9e0f231af6cc1e6c01e0`
+  (compressed full log/receipt blob `e4c847a0d2983b184e4ea680a1a2e83927ef9de2`).
+- Focused 15 methods: `83899850ac758255e79ec314213a5bbbb3358d800f2189b9a1ac82d3dff5874f`.
+- Public matrix: `8e30f0d3912c0d62ba716e2706d8d6edba3e51c8d8ab0d0b087040130523a102`.
+- Canonical pin generation, both checksum verifiers and diff check:
+  `75424d87a56a74623cdefbf1417e7f31ce27d99d06bcfb89b252c05c568278ae`.
+
+The broader gates are not green. Aggregate ShellCheck exits 1 with SC2317
+diagnostics on unchanged runner code (log `92ea6545f93cd255c097ab929a28ca12ccc9d21e5c2e1ac305605225ab9740ac`).
+The prescribed full suite, run with the existing no-deletion guard, reports
+missing Swift buggy/clean fixture pairs and later reaches the 120-second
+external DSR deadline during unrelated Bash tests (log
+`ad311a16def7c16cb08a166b81259aec3b032f4157cd427a5c367ba64c58f3ef`).
+The changed-file UBS scan exits 2 with incomplete analysis, zero critical,
+88 warnings and 1880 information findings; this is not a clean self-scan
+(log `5a5266a8523968e75a0bfd3febb953c877164c746fb1c880ced1887ff890c731`).
+No assertion, analysis budget or gate was weakened. The stdin umbrella,
+strict self-scan and release blockers remain open; no release/tag is claimed.

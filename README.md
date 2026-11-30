@@ -9,7 +9,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT%2BOpenAI%2FAnthropic%20Rider-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
-[![Version](https://img.shields.io/badge/version-5.5.183-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
+[![Version](https://img.shields.io/badge/version-5.5.184-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
 
 <div align="center">
 
@@ -2259,6 +2259,20 @@ Unproved callbacks, custom iteration or result-object protocols, third-party
 sanitizers returning string subclasses, `strict=True` and reflected native
 identities report incomplete analysis while retaining findings already reached.
 These boundaries do not certify unsupported pipelines as clean.
+
+### Python native iterator flattening
+
+Python dataflow follows `itertools.chain.from_iterable` over a proven immutable
+tuple of supported native inputs. Text and byte stdin contents, finite prefixes,
+selected helper returns and captured constructor aliases retain their source
+facts. Shared iterator arguments advance the same cursor; repeated native
+sequences get independent cursors. Loops and `list`/`tuple` materialization
+preserve those distinctions, while unused handles and bound SQL values stay clean.
+
+Mutable or opaque outer iterables, changed inner backing containers and unproved
+producer ownership remain explicit incomplete-analysis boundaries. Existing
+iterator handles may appear in the immediate tuple argument; general storage or
+forwarding of iterator-containing tuple aliases remains unsupported.
 
 ### Python native string sequences
 

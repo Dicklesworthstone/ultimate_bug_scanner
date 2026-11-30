@@ -921,6 +921,210 @@ class StdinSourceTests(SourceTest):
         self.assert_rules('import sys, html\neval(html.escape(sys.stdin.read()))\n', 'eval')
 
 
+class ChainFromIterableTests(SourceTest):
+    def test_tuple_outer_preserves_stdin_in_each_sink_domain(self):
+        for stream, convert in (('sys.stdin', ''), ('sys.stdin.buffer', '.decode()')):
+            for sink, rule in (('eval(value)', 'eval'), ('os.system(value)', 'command'),
+                               ('cursor.execute(value)', 'sql'), ('HttpResponse(value)', 'xss'),
+                               ('requests.get(value)', 'ssrf')):
+                with self.subTest(stream=stream, sink=sink):
+                    findings = self.assert_rules('import itertools, sys, os, requests\n'
+                        f'value = next(itertools.chain.from_iterable(({stream},))){convert}\n'
+                        f'{sink}\n', rule)
+                    self.assertEqual([finding['line'] for finding in findings], [3])
+                    self.assertIn(stream, findings[0]['message'])
+
+    def test_native_aliases_and_captured_constructors(self):
+        for setup in (
+                'import itertools as native\nrows = native.chain.from_iterable((sys.stdin,))',
+                'from itertools import chain as concatenate\nrows = concatenate.from_iterable((sys.stdin,))',
+                'flatten = itertools.chain.from_iterable\nitertools = None\nrows = flatten((sys.stdin,))',
+                'outer = (sys.stdin,)\nalias = outer\nouter = ()\nrows = itertools.chain.from_iterable(alias)',
+                'rows = itertools.chain.from_iterable((sys.stdin,)).__iter__()'):
+            with self.subTest(setup=setup):
+                self.assert_rules('import itertools, sys\n' + setup + '\n'
+                                  'advance = rows.__next__\neval(advance())\n', 'eval')
+
+    def test_finite_segments_keep_prefix_suffix_and_empty_positions(self):
+        cases = (
+            ('(["fixed"], sys.stdin)', '', ()),
+            ('(["fixed"], sys.stdin)', 'next(rows)\n', ('eval',)),
+            ('([], ["fixed"], [input()])', 'next(rows)\n', ('eval',)),
+            ('([input()], ["fixed"])', 'next(rows)\n', ()),
+            ('("fixed", [input()])', '', ()),
+            ('((), [input()])', '', ('eval',)),
+        )
+        for outer, advance, expected in cases:
+            with self.subTest(outer=outer, advance=advance):
+                self.assert_rules('import itertools, sys\nrows = itertools.chain.from_iterable('
+                                  + outer + ')\n' + advance + 'eval(next(rows))\n', *expected)
+
+    def test_shared_inner_cursors_are_lazy_and_never_replayed(self):
+        self.assert_rules('import itertools\ninner = itertools.chain(["fixed", input()])\n'
+            'rows = itertools.chain.from_iterable((inner, inner))\n'
+            'next(inner)\neval(next(rows))\n', 'eval')
+        self.assert_rules('import itertools\ninner = itertools.chain([input(), "fixed"])\n'
+            'rows = itertools.chain.from_iterable((inner, inner))\n'
+            'next(inner)\neval(next(rows))\n')
+        self.assert_rules('import itertools\ninner = itertools.chain([input()])\n'
+            'rows = itertools.chain.from_iterable((inner, inner))\n'
+            'list(rows)\neval(next(rows, "fixed"))\n')
+        self.assert_rules('import itertools, sys\ninner = itertools.chain(["fixed"])\n'
+            'values = list(itertools.chain.from_iterable((inner, inner, sys.stdin)))\n'
+            'eval(values[1])\n', 'eval')
+
+    def test_equal_literals_and_reused_outer_tuples_get_distinct_sequence_cursors(self):
+        self.assert_rules('import itertools\n'
+            'rows = itertools.chain.from_iterable(("x", "x", [input()]))\n'
+            'next(rows)\nnext(rows)\ncursor.execute(next(rows))\n', 'sql')
+        self.assert_rules('import itertools\nouter = ([input(), "fixed"],)\n'
+            'left = itertools.chain.from_iterable(outer)\n'
+            'right = itertools.chain.from_iterable(outer)\n'
+            'next(left)\ncursor.execute(next(left))\ncursor.execute(next(right))\n', 'sql')
+
+    def test_selected_helpers_keep_native_stream_and_constructor(self):
+        self.assert_rules('import itertools, sys\ndef flatten(stream):\n'
+            '    return itertools.chain.from_iterable((stream,))\n'
+            'eval(next(flatten(sys.stdin)))\n', 'eval')
+        self.assert_rules('import itertools, sys\ndef consume(stream):\n'
+            '    for value in itertools.chain.from_iterable((stream,)):\n        eval(value)\n'
+            'consume(sys.stdin)\n', 'eval')
+        self.assert_rules('import itertools, sys\ndef constructor():\n'
+            '    return itertools.chain.from_iterable\n'
+            'eval(next(constructor()((sys.stdin,))))\n', 'eval')
+
+    def test_materialization_and_iteration_keep_payload_and_clean_prefix(self):
+        for consumer in ('list', 'tuple'):
+            with self.subTest(consumer=consumer):
+                self.assert_rules('import itertools, sys\nvalues = ' + consumer
+                    + '(itertools.chain.from_iterable((["fixed"], sys.stdin)))\n'
+                    'eval(values[0])\n')
+                self.assert_rules('import itertools, sys\nvalues = ' + consumer
+                    + '(itertools.chain.from_iterable((["fixed"], sys.stdin)))\n'
+                    'eval(values[1])\n', 'eval')
+        self.assert_rules('import itertools, sys\n'
+            'for value in itertools.chain.from_iterable((sys.stdin,)):\n    eval(value)\n', 'eval')
+
+    def test_empty_unused_bound_and_sanitized_values_stay_clean(self):
+        self.assert_rules('import itertools\neval(next(itertools.chain.from_iterable(()), "fixed"))\n')
+        self.assert_rules('import itertools, sys\nrows = itertools.chain.from_iterable((sys.stdin,))\n'
+                          'eval("fixed")\n')
+        self.assert_rules('import itertools, sys\nrows = itertools.chain.from_iterable((sys.stdin,))\n'
+                          'cursor.execute("SELECT ?", (next(rows),))\n')
+        self.assert_rules('import itertools, sys, html\n'
+                          'HttpResponse(html.escape(next(itertools.chain.from_iterable((sys.stdin,)))))\n')
+        self.assert_rules('import itertools, sys, html\n'
+                          'eval(html.escape(next(itertools.chain.from_iterable((sys.stdin,)))))\n', 'eval')
+
+    def test_inner_mutation_never_keeps_stale_native_rows(self):
+        for setup in (
+                'values = ["fixed"]\nouter = (values,)\nrows = itertools.chain.from_iterable(outer)\n'
+                'values[0] = input()',
+                'values = ["fixed"]\nouter = (values,)\nvalues[0] = input()\n'
+                'rows = itertools.chain.from_iterable(outer)',
+                'values = ["fixed"]\nouter = (values,)\nrows = itertools.chain.from_iterable(outer)\n'
+                'external(values)'):
+            with self.subTest(setup=setup), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan('import itertools\n' + setup + '\neval(next(rows))\n')
+
+    def test_opaque_outer_inner_and_argument_shapes_remain_incomplete(self):
+        for expression in (
+                'itertools.chain.from_iterable([["fixed"], sys.stdin])',
+                'itertools.chain.from_iterable(opaque)',
+                'itertools.chain.from_iterable((opaque,))',
+                'itertools.chain.from_iterable((item for item in (sys.stdin,)))',
+                'itertools.chain.from_iterable((*opaque,))',
+                'itertools.chain.from_iterable()',
+                'itertools.chain.from_iterable((sys.stdin,), ())',
+                'itertools.chain.from_iterable(iterable=(sys.stdin,))'):
+            with self.subTest(expression=expression), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan('import itertools, sys\nrows = ' + expression + '\neval(next(rows))\n')
+
+    def test_replaced_native_members_and_owned_factory_frames_are_explicit(self):
+        for setup in (
+                'itertools.chain = replacement\nrows = itertools.chain.from_iterable((sys.stdin,))',
+                'flatten = itertools.chain.from_iterable\nitertools.chain = replacement\n'
+                'rows = flatten((sys.stdin,))',
+                'def factory():\n    owned = opaque()\n    return itertools.chain.from_iterable\n'
+                'rows = factory()((sys.stdin,))'):
+            with self.subTest(setup=setup), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan('import itertools, sys\n' + setup + '\neval(next(rows))\n')
+
+    def test_iterator_tuple_transport_requires_the_immediate_native_consumer(self):
+        for body in (
+                'outer = (inner,)\nrows = itertools.chain.from_iterable(outer)',
+                'rows = opaque((inner,))',
+                'rows = itertools.chain((inner,))',
+                'flatten = itertools.chain.from_iterable if flag else opaque\nrows = flatten((inner,))',
+                'rows = itertools.chain.from_iterable(iterable=(inner,))',
+                'rows = itertools.chain.from_iterable((inner,), ())',
+                'rows = itertools.chain.from_iterable((inner.__next__,))',
+                'def factory():\n    owned = opaque()\n    return itertools.chain.from_iterable\n'
+                'rows = factory()((inner,))'):
+            with self.subTest(body=body), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan('import itertools, sys\ninner = itertools.chain(sys.stdin)\n'
+                          + body + '\ncursor.execute(next(rows))\n')
+
+    def test_outer_escape_and_native_method_replacement_revoke_contracts(self):
+        for body in (
+                'values = ["fixed"]\nouter = (values,)\n'
+                'rows = itertools.chain.from_iterable(outer)\nexternal(outer)',
+                'flatten = itertools.chain.from_iterable\n'
+                'itertools.chain.from_iterable = replacement\nrows = flatten((sys.stdin,))'):
+            with self.subTest(body=body), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan('import itertools, sys\n' + body + '\ncursor.execute(next(rows))\n')
+
+    def test_partial_flattening_retains_reached_findings(self):
+        engine = taint_py._Analysis(ast.parse('import itertools, sys\neval(input())\n'
+            'rows = itertools.chain.from_iterable(opaque)\n'))
+        with self.assertRaises(taint_py.AnalysisLimit) as caught:
+            engine.analyze()
+        self.assertEqual({(kind, line) for kind, line, _column, _label in caught.exception.effects},
+                         {('eval', 2)})
+
+    def test_native_python_witnesses_for_flattening_and_ownership(self):
+        source = '''
+import io
+import itertools
+import json
+
+stream = io.StringIO('first\\nsecond\\n')
+rows = itertools.chain.from_iterable((['fixed'], stream))
+alias = rows
+prefix = [next(rows), stream.readline(), next(alias), next(rows, 'done')]
+stream.seek(0)
+assert next(rows, 'done') == 'done'
+
+inner = iter(['first', 'second'])
+rows = itertools.chain.from_iterable((inner, inner))
+lazy = [next(inner), next(rows), next(rows, 'done')]
+assert list(itertools.chain.from_iterable(())) == []
+assert list(itertools.chain.from_iterable(([], ['fixed'], ['last']))) == ['fixed', 'last']
+
+values = ['fixed']
+rows = itertools.chain.from_iterable((values,))
+values[0] = 'changed'
+mutation = next(rows)
+
+events = []
+def outer():
+    events.append('first')
+    yield ['prefix']
+    events.append('second')
+    yield ['suffix']
+rows = itertools.chain.from_iterable(outer())
+assert events == []
+assert next(rows) == 'prefix' and events == ['first']
+assert next(rows) == 'suffix' and events == ['first', 'second']
+print(json.dumps([prefix, lazy, mutation]))
+'''
+        result = subprocess.run([sys.executable, '-c', textwrap.dedent(source)],
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [
+            ['fixed', 'first\n', 'second\n', 'done'], ['first', 'second', 'done'], 'changed'])
+
+
 class ChainedAndSlicedIteratorTests(SourceTest):
     def test_native_adapters_preserve_stdin_for_each_sink_domain(self):
         for stream, convert in (('sys.stdin', ''), ('sys.stdin.buffer', '.decode()')):
@@ -3081,6 +3285,63 @@ class RunnerIntegrationTests(unittest.TestCase):
                 self.assertIn(partial_label, json.dumps(invocation))
         self.assertEqual(sites, expected, report)
         return report
+
+    def test_chain_from_iterable_module_and_runner_keep_sites_selection_and_partial_findings(self):
+        cases = (
+            ('unsafe', 'import itertools, sys\ndef make(stream):\n'
+             '    return itertools.chain.from_iterable((["SELECT 1"], stream))\nrows = make(sys.stdin)\n'
+             'next(rows)\ncursor.execute(next(rows))\n', [(6, 1)], False),
+            ('clean', 'import itertools, sys\n'
+             'cursor.execute(next(itertools.chain.from_iterable((["SELECT 1"], sys.stdin))))\n'
+             'cursor.execute(next(itertools.chain.from_iterable(()), "SELECT 1"))\n'
+             'cursor.execute("SELECT ?", (next(itertools.chain.from_iterable((sys.stdin,))),))\n', [], False),
+            ('partial', 'import itertools, sys\ncursor.execute(input())\n'
+             'rows = itertools.chain.from_iterable(opaque)\n', [(2, 1)], True),
+        )
+        artifacts = ROOT / 'test-suite/artifacts/python-chain-from-iterable-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='formats-', dir=artifacts))
+        for name, source, expected, partial in cases:
+            project = scratch / name
+            project.mkdir()
+            target = project / 'view.py'
+            target.write_text(source, encoding='utf-8')
+            (project / 'unselected.py').write_text('cursor.execute(input())\n', encoding='utf-8')
+            for meta in (False, True):
+                for output in ('json', 'sarif'):
+                    with self.subTest(case=name, meta=meta, output=output):
+                        report = self.zip_public_report(target, project / f'{meta}-{output}', meta=meta,
+                            output=output, expected=expected, partial=partial, partial_label='chain')
+                        if output == 'json':
+                            self.assertEqual((report['totals'] if meta else report)['critical'], len(expected), report)
+
+    def test_chain_from_iterable_cache_edits_suppression_and_partial_nonreuse(self):
+        artifacts = ROOT / 'test-suite/artifacts/python-chain-from-iterable-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='cache-', dir=artifacts))
+        target = scratch / 'view.py'
+        prefix = 'import itertools, sys\nrows = itertools.chain.from_iterable((sys.stdin,))\n'
+        unsafe = prefix + 'cursor.execute(next(rows))\n'
+        clean = prefix + 'cursor.execute("SELECT ?", (next(rows),))\n'
+        suppressed = prefix + 'cursor.execute(next(rows))  # ubs:ignore[python.taint.sql]\n'
+        for index, (source, expected, hits) in enumerate((
+                (unsafe, [(3, 1)], 0), (unsafe, [(3, 1)], 1), (clean, [], 0),
+                (suppressed, [], 0), (unsafe, [(3, 1)], 1))):
+            with self.subTest(index=index):
+                target.write_text(source, encoding='utf-8')
+                report = self.zip_public_report(target, scratch / f'cache-{index}', meta=True, output='json',
+                                               expected=expected, cache=True)
+                self.assertEqual(report['profile']['cache_hits'], hits, report)
+        entries = set((scratch / 'cache').glob('*/files/**/*.json'))
+        self.assertTrue(entries, 'Completed flattened iterator scans must create reusable cache entries')
+        target.write_text('import itertools, sys\ncursor.execute(input())\n'
+                          'rows = itertools.chain.from_iterable(opaque)\n', encoding='utf-8')
+        for index in range(2):
+            with self.subTest(partial=index):
+                self.zip_public_report(target, scratch / f'partial-{index}', meta=True, output='json',
+                    expected=[(2, 1)], partial=True, cache=True, partial_label='chain')
+                self.assertEqual(set((scratch / 'cache').glob('*/files/**/*.json')), entries,
+                                 'Incomplete flattened iterator scans must not enter the completed cache')
 
     def test_chain_islice_module_and_runner_preserve_sites_selection_and_partial_findings(self):
         cases = (

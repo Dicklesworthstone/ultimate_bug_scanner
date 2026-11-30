@@ -79,7 +79,7 @@ _STDIN_API_NAMES = (frozenset(_STDIN_READERS) | frozenset(_STDIN_ITERATORS)
                     | frozenset(_STDIN_BUFFER_WRITERS) | _STDIN_UNMODELED)
 _STDIN_EAGER_PARSERS = frozenset({'json.load', 'tomllib.load'})
 _STDIN_CSV_PARSERS = frozenset({'csv.reader', 'csv.DictReader'})
-_ITERTOOLS_ADAPTERS = frozenset({'itertools.chain', 'itertools.islice'})
+_ITERTOOLS_ADAPTERS = frozenset({'itertools.chain', 'itertools.chain.from_iterable', 'itertools.islice'})
 _STDIN_PARSER_CARRIERS = (_STDIN_EAGER_PARSERS | _STDIN_CSV_PARSERS | _STDIN_STREAMS
                           | _ITERTOOLS_ADAPTERS | {'itertools'}
                           | frozenset(_STDIN_READERS)
@@ -95,6 +95,7 @@ _SOURCE_MEMBERS = {'os': frozenset({'getenv', 'getenvb', 'environ', 'environb'})
                    'json': frozenset({'load', 'loads', 'JSONDecoder', '_default_decoder'}),
                    'tomllib': frozenset({'load', 'loads'}),
                    'itertools': frozenset({'chain', 'islice'}),
+                   'itertools.chain': frozenset({'from_iterable'}),
                    **{stream: methods | {'__iter__', 'buffer', 'raw', 'readinto', 'readinto1'}
                       for stream, methods in _STDIN_METHODS.items()}}
 # Keep a precise prefix plus an aggregate unknown-length suffix in summaries.
@@ -6067,16 +6068,67 @@ class _Flow:
     def itertools_value(self, node, state, target, name, inputs):
         """Bounded native chain/islice, preserving lazy input ownership."""
         if (isinstance(target, _BoundCallable) and target.producer_unproved
-                or not self.stdin_parser_stable(node, members={'chain', 'islice', '__iter__', '__next__', '__index__'})):
+                or not self.stdin_parser_stable(node, members={
+                    'chain', 'from_iterable', 'islice', '__iter__', '__next__', '__index__'})):
             raise AnalysisLimit('native itertools callable identity is unresolved; analysis is incomplete')
         positions = self.call_positions(node, inputs.arguments, state)
         if (None in inputs.keywords or any(isinstance(expression, (ast.Starred, _ArgumentExpansion))
                                           for expression, _fact, _binding, _refs in positions)):
             raise AnalysisLimit('native itertools argument expansion is unresolved; analysis is incomplete')
-        if inputs.keywords or name == 'itertools.islice' and not 2 <= len(positions) <= 4:
+        if (inputs.keywords or name == 'itertools.islice' and not 2 <= len(positions) <= 4
+                or name == 'itertools.chain.from_iterable' and len(positions) != 1):
             # Releasing rejected operands can run their finalizers. Without
             # proving that ownership, an arity error is not an inert edge.
             raise AnalysisLimit('native itertools call shape is unresolved; analysis is incomplete')
+        outer_references = NO_REFERENCES
+        if name == 'itertools.chain.from_iterable':
+            expression, _fact, binding, outer_references = positions[0]
+            self.require_value(binding)
+            choices = _binding_choices(binding)
+            if not choices:
+                return CLEAN
+            symbolic = {value.parameter for value in choices if isinstance(value, _SymbolicValue)}
+            if symbolic:
+                self.zip_parameters.update(symbolic)
+                return join_facts(*inputs.arguments)
+            # The outer iterator is lazy in Python. Only an exact immutable
+            # tuple can expose its already-evaluated children here without
+            # executing a producer early or freezing mutable outer slots.
+            if (not isinstance(binding, _ArgumentVector)
+                    or outer_references & state.mutated
+                    or not (isinstance(expression, ast.Tuple)
+                            or outer_references and all(isinstance(ref, ast.Tuple) for ref in outer_references))
+                    or len(binding.operands) > _MAX_VECTOR_CONTEXT
+                    or any(isinstance(operand, (ast.Starred, _ArgumentExpansion))
+                           for operand, _incoming in binding.operands)):
+                raise AnalysisLimit('native chain outer iterable ownership is unresolved; analysis is incomplete')
+            positions = []
+            self.engine.budget.spend(len(binding.operands))
+            for index, (operand, incoming) in enumerate(binding.operands):
+                value = (operand if isinstance(operand, (
+                    _LiteralString, _GeneratorString, ast.Constant, _SymbolicValue, frozenset))
+                    else self.expression_bindings.get(operand))
+                references = (binding.references_at(index) if binding.references
+                              else self.expression_references.get(operand, NO_REFERENCES))
+                self.engine.budget.spend(len(references)
+                    + sum(len(state.heap.get(ref, CLEAN)) for ref in references))
+                incoming = join_facts(incoming, *(state.heap.get(ref, CLEAN) for ref in references))
+                if references & state.mutated:
+                    value = _without_object_contract(value)
+                # Each flattening call creates its own iterator for a native
+                # sequence, even when two slots contain equal strings or the
+                # same tuple is flattened twice. Existing iterator values
+                # bypass this allocation and retain their shared cursor.
+                key = (node, 'chain-from-iterable-input', index)
+                site = self.engine.method_calls.get(key)
+                if site is None:
+                    site = ast.copy_location(
+                        ast.Constant(value=operand.value) if isinstance(operand, ast.Constant)
+                        else ast.Name(id=f'@chain:input:{index}', ctx=ast.Load()),
+                        operand if isinstance(operand, ast.AST) else expression)
+                    self.engine.method_calls[key] = site
+                    self.engine.original_calls[site] = self.engine.original_calls.get(node, node)
+                positions.append((site, incoming, value, references))
         if len(positions) > _MAX_VECTOR_CONTEXT:
             raise AnalysisLimit('native itertools argument count exceeds the bounded model; analysis is incomplete')
         symbolic = set()
@@ -6089,7 +6141,7 @@ class _Flow:
         if symbolic:
             self.zip_parameters.update(symbolic)
             return join_facts(*inputs.arguments)
-        if name == 'itertools.chain':
+        if name in {'itertools.chain', 'itertools.chain.from_iterable'}:
             children = tuple(self.itertools_input(state, position) for position in positions)
             count = sum(len(child.rows) for child in children)
             self.engine.budget.spend(count)
@@ -6097,7 +6149,7 @@ class _Flow:
                 raise AnalysisLimit('native chain rows exceed the bounded model; analysis is incomplete')
             rows = tuple(row for child in children for row in child.rows)
             return self.install_zip_iterator(node, state, _ZipIterator(
-                rows, None, frozenset().union(*(child.references for child in children)),
+                rows, None, outer_references | frozenset().union(*(child.references for child in children)),
                 repeating=any(child.repeating for child in children), native_kind='chain', inputs=children,
                 exhaustible=all(child.exhaustible for child in children)))
         # Prove the input's ownership even when a bad bound raises before
@@ -6471,8 +6523,6 @@ class _Flow:
         native = isinstance(target, str) or isinstance(target, _BoundCallable) and target.namespace_proven
         if native and name in _ITERTOOLS_ADAPTERS:
             return self.itertools_value(node, state, target, name, inputs)
-        if native and name == 'itertools.chain.from_iterable':
-            raise AnalysisLimit('native chain outer iterable ownership is unresolved; analysis is incomplete')
         if native and name in {'map', 'builtins.map'}:
             if isinstance(target, _BoundCallable) and target.producer_unproved:
                 raise AnalysisLimit('native map callable producer effects are unresolved; analysis is incomplete')
@@ -10321,6 +10371,7 @@ class _Flow:
         fact = self.expression(node, state)
         if not state.reachable:
             return CLEAN
+        captured_outer = False
         if not isinstance(node, (ast.Call, ast.Attribute, ast.NamedExpr, ast.IfExp, ast.BoolOp)):
             if any(isinstance(value, (_DeferredGenerator, _GeneratorNext))
                    for child in ast.iter_child_nodes(node)
@@ -10329,15 +10380,31 @@ class _Flow:
             if any(isinstance(value, _ZipIterator)
                    for child in ast.iter_child_nodes(node)
                    for value in _binding_choices(self.expression_bindings.get(child))):
-                raise AnalysisLimit('native zip used by an unmodeled expression protocol; analysis is incomplete')
+                consumer = self.engine.parents.get(node)
+                callees = (_binding_choices(self.expression_bindings.get(consumer.func))
+                           if isinstance(consumer, ast.Call) else ())
+                captured_outer = (isinstance(node, ast.Tuple) and isinstance(consumer, ast.Call)
+                    and len(consumer.args) == 1 and consumer.args[0] is node and not consumer.keywords
+                    and callees and all(
+                        value == 'itertools.chain.from_iterable' if isinstance(value, str) else
+                        isinstance(value, _BoundCallable) and value.namespace_proven
+                        and not value.producer_unproved and value.name == 'itertools.chain.from_iterable'
+                        for value in callees))
+                if not captured_outer:
+                    raise AnalysisLimit('native zip used by an unmodeled expression protocol; analysis is incomplete')
         # Container summaries retain value provenance, not module write
         # authority. Refuse that escape before replacing the mapping with an
         # ordinary vector/heap value and falsely reporting a later call clean.
         if isinstance(node, (ast.Tuple, ast.List, ast.Dict, ast.Set, ast.Starred,
                              ast.ListComp, ast.DictComp, ast.SetComp, ast.GeneratorExp)):
             for child in ast.iter_child_nodes(node):
-                self.escape_literal_mapping(self.expression_bindings.get(child),
-                                            self.expression_references.get(child, NO_REFERENCES), state)
+                choices = _binding_choices(self.expression_bindings.get(child))
+                # This proved native consumer keeps each child's iterator
+                # contract and shared cursor directly. Other container stores
+                # still lack that ownership and must take the escape guard.
+                if not (captured_outer and choices and all(isinstance(value, _ZipIterator) for value in choices)):
+                    self.escape_literal_mapping(self.expression_bindings.get(child),
+                                                self.expression_references.get(child, NO_REFERENCES), state)
                 if 'functools' in _binding_choices(self.expression_bindings.get(child)):
                     self.mutate(frozenset({_PARTIAL_MODULE_REF}), CLEAN, state)
                 if any(isinstance(choice, _PartialValue)

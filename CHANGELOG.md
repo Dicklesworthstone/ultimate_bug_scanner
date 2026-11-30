@@ -10,6 +10,11 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Follow native Python `itertools.chain.from_iterable` over proven immutable
+  outer tuples, preserving input provenance, clean prefixes, shared inner
+  cursors and independent sequence iterations. Keep mutable outer iterables,
+  escaped ownership and unsupported iterator storage explicitly incomplete.
+
 - Trace native Python `itertools.chain` and `itertools.islice` through shared
   cursors, selected helpers, loops and list/tuple consumers. Preserve stdin
   text and byte provenance without contaminating definite clean prefixes,

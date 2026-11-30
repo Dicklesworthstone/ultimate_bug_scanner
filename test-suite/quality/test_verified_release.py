@@ -459,6 +459,60 @@ class VerifiedReleaseTests(unittest.TestCase):
         self.assertFalse(self.fetches())
         self.assertTrue((self.project / '.claude' / 'settings.json').is_file())
 
+    def test_standalone_remote_hook_requires_authenticated_guard(self):
+        # No adjacent checkout companion. The installer must authenticate
+        # the optional executable even when only hook setup was requested.
+        installer = self.root / 'standalone' / 'install.sh'
+        installer.parent.mkdir()
+        installer.write_bytes((ROOT / 'install.sh').read_bytes())
+        self.env['UBS_MINISIGN_PUBKEY'] = 'test-public-key'
+        selected = (self.bundle / 'git_safety_guard.py').read_bytes()
+        for case in ('signed', 'missing-entry', 'altered', 'bad-signature', 'existing'):
+            with self.subTest(case=case):
+                project = self.root / case
+                subprocess.run(['git', 'init', '-q', str(project)], env=self.env,
+                               check=True, capture_output=True, timeout=20)
+                guard = project / '.claude/hooks/git_safety_guard.py'
+                (self.bundle / 'git_safety_guard.py').write_bytes(selected)
+                self.sign(manifest='' if case == 'missing-entry' else None)
+                if case == 'altered':
+                    (self.bundle / 'git_safety_guard.py').write_bytes(selected + b'# changed\n')
+                if case == 'existing':
+                    guard.parent.mkdir(parents=True)
+                    guard.write_text('# local guard\n')
+                    guard.chmod(0o600)
+                # A streamed install must not treat the working project's own
+                # guard as a companion supplied with the selected installer.
+                invocation = ['bash', '-s', '--'] if case == 'existing' else ['bash', str(installer)]
+                result = subprocess.run(
+                    [*invocation, '--setup-claude-hook', '--skip-version-check'],
+                    input=installer.read_text() if case == 'existing' else None,
+                    cwd=project, env={**self.env, 'BAD_SIGNATURE': str(int(case == 'bad-signature'))},
+                    capture_output=True, text=True, timeout=30,
+                )
+                settings = project / '.claude/settings.json'
+                if case in ('signed', 'existing'):
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    hooks = json.loads(settings.read_text())['hooks']
+                    self.assertIn('PostToolUse', hooks)
+                    if case == 'signed':
+                        self.assertIn('git_safety_guard.py', json.dumps(hooks['PreToolUse']))
+                        self.assertEqual(guard.read_bytes(), selected)
+                    else:
+                        self.assertNotIn('PreToolUse', hooks)
+                        self.assertEqual(guard.read_text(), '# local guard\n')
+                        self.assertEqual(stat.S_IMODE(guard.stat().st_mode), 0o600)
+                else:
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    diagnostics = {
+                        'missing-entry': 'checksum entry for git_safety_guard.py',
+                        'altered': 'Checksum verification failed for git_safety_guard.py',
+                        'bad-signature': 'Signature verification failed for SHA256SUMS',
+                    }
+                    self.assertIn(diagnostics[case], result.stderr)
+                    self.assertFalse(guard.exists())
+                    self.assertFalse(settings.exists())
+
     def prepare_unsigned_update(self):
         """Offer newer main code to the real installer's re-exec path."""
         updates = self.root / 'unsigned-updates'

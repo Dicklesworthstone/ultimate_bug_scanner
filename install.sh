@@ -4091,56 +4091,59 @@ HOOK_EOF
   case "$guard_status" in
     0) log "DCG already guards Bash; leaving the legacy git_safety_guard integration unchanged." ;;
     1)
-      install_claude_safety_guard "$root"
-      [ -f "$hook_dir/git_safety_guard.py" ] && has_guard=1
+      if install_claude_safety_guard "$root"; then has_guard=1; fi
       ;;
     *) warn "Could not inspect Claude settings; not adding a legacy safety guard." ;;
   esac
   register_claude_settings_hooks "$config_dir/settings.json" "$has_guard"
 }
 
-# Install the git/filesystem safety guard (PreToolUse hook for Bash) that README
-# documents: prefer the copy shipped next to this script (repository checkout),
-# otherwise download it from the release assets and verify it against the
-# release SHA256SUMS when that manifest lists it.
+# Use the companion supplied with a checkout or verified bundle. A standalone
+# installer authenticates the remote guard before registering it for Bash.
 install_claude_safety_guard() {
   local root="$1"
-  local hook_dir="$root/.claude/hooks"
-  local target="$hook_dir/git_safety_guard.py"
-  local script_dir=""
-  if [ -f "$target" ]; then
-    chmod +x "$target" 2>/dev/null || true
-    log "Claude Code safety guard already present: $target"
-    return 0
+  local target="$root/.claude/hooks/git_safety_guard.py"
+  local script_dir source tmp err
+  # A streamed installer has no adjacent bundle. Its caller's working
+  # directory cannot supply the provenance of an executable hook.
+  source=""
+  if [[ -f "${BASH_SOURCE[0]:-}" ]]; then
+    script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)" || return 1
+    source="$script_dir/.claude/hooks/git_safety_guard.py"
   fi
-  if script_dir="$(cd -- "$(dirname "${BASH_SOURCE[0]:-${0}}")" 2>/dev/null && pwd)" \
-     && [ -f "$script_dir/.claude/hooks/git_safety_guard.py" ] \
-     && [ "$script_dir/.claude/hooks/git_safety_guard.py" != "$target" ]; then
-    cp "$script_dir/.claude/hooks/git_safety_guard.py" "$target"
-    chmod +x "$target"
-    success "Claude Code safety guard installed from local checkout: $target"
-    return 0
-  fi
-  local tmp err
-  tmp="$(mktemp_in_workdir "git_safety_guard.XXXXXX")"
-  err="$(mktemp_in_workdir "git_safety_guard.err.XXXXXX")"
-  if ! secure_fetch "${ARTIFACT_BASE}/git_safety_guard.py" "$tmp" "$err"; then
-    log_network_failure "Failed to download git_safety_guard.py from ${ARTIFACT_BASE}" "$err"
-    warn "Claude Code safety guard not installed; copy .claude/hooks/git_safety_guard.py from the repository into $hook_dir manually."
-    return 0
-  fi
-  if [ -n "$CHECKSUM_FILE" ] && [ -f "$CHECKSUM_FILE" ] && grep -q '  git_safety_guard.py$' "$CHECKSUM_FILE"; then
+  if [[ -z "$source" || ! -f "$source" || -L "$source" ]]; then
+    if [[ "$RUN_VERIFICATION" -eq 1 && "$INSECURE" -eq 0 ]]; then
+      if [[ "$VERSION" == main && -z "${UBS_ARTIFACT_BASE:-}" ]]; then
+        error "Could not resolve an exact release for the Claude Code safety guard"
+        return 1
+      fi
+      if [[ -z "$CHECKSUM_FILE" ]]; then fetch_checksum_bundle; fi
+    else
+      warn "Skipping release verification for the Claude Code safety guard (explicit opt-out)"
+    fi
+    tmp="$(mktemp_in_workdir "git_safety_guard.XXXXXX")" || return 1
+    err="$(mktemp_in_workdir "git_safety_guard.err.XXXXXX")" || return 1
+    if ! secure_fetch "${ARTIFACT_BASE}/git_safety_guard.py" "$tmp" "$err"; then
+      log_network_failure "Failed to download git_safety_guard.py from ${ARTIFACT_BASE}" "$err"
+      return 1
+    fi
     verify_download_checksum "$tmp" "git_safety_guard.py"
+    if ! head -n 1 "$tmp" | grep -q 'python'; then
+      warn "Downloaded safety guard is not a Python script; skipping its installation."
+      return 1
+    fi
+    source="$tmp"
+  fi
+  if [[ -e "$target" || -L "$target" ]]; then
+    if [[ -L "$target" || ! -f "$target" ]] || ! cmp -s -- "$source" "$target"; then
+      warn "Leaving existing Claude Code safety guard untouched: $target differs from the selected guard."
+      return 1
+    fi
   else
-    warn "Release manifest has no entry for git_safety_guard.py (older release); installing it without checksum verification."
+    cp -- "$source" "$target" || return 1
   fi
-  if ! head -n 1 "$tmp" | grep -q 'python'; then
-    warn "Downloaded safety guard is not a Python script; not installing it."
-    return 0
-  fi
-  mv "$tmp" "$target"
-  chmod +x "$target"
-  success "Claude Code safety guard installed: $target"
+  chmod +x "$target" || return 1
+  success "Claude Code safety guard ready: $target"
 }
 
 # Register the hooks in .claude/settings.json (PostToolUse on Edit|Write|MultiEdit

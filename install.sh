@@ -975,26 +975,42 @@ is_ast_grep_launcher() {
   LC_ALL=C grep -q -a -F 'is deprecated. Use `ast-grep` instead' "$bin" 2>/dev/null
 }
 
+# Keep the standalone installer and runner on the same stable version floor.
+AST_GREP_MIN_VERSION="0.45.3"
+ast_grep_version_supported(){
+  local version="$1" minimum="${AST_GREP_MIN_VERSION:-0.45.3}"
+  local major minor patch minimum_major minimum_minor minimum_patch
+  local version_pattern='^ast-grep[[:space:]]+([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})(\+[0-9A-Za-z.-]+)?[[:space:]]*$'
+  [[ "$version" =~ $version_pattern ]] || return 1
+  major="${BASH_REMATCH[1]}"
+  minor="${BASH_REMATCH[2]}"
+  patch="${BASH_REMATCH[3]}"
+  IFS=. read -r minimum_major minimum_minor minimum_patch <<< "$minimum"
+  (( 10#$major > 10#$minimum_major ||
+     (10#$major == 10#$minimum_major && 10#$minor > 10#$minimum_minor) ||
+     (10#$major == 10#$minimum_major && 10#$minor == 10#$minimum_minor &&
+      10#$patch >= 10#$minimum_patch) ))
+}
+
 AST_GREP_LAUNCHER_WARNED=0
+INSTALL_AST_GREP_BIN=""
 check_ast_grep() {
-  local candidate
-  if candidate="$(command -v ast-grep 2>/dev/null)"; then
+  local candidate version
+  INSTALL_AST_GREP_BIN=""
+  # The runner can select a later PATH entry when an old version shadows it.
+  while IFS= read -r candidate; do
     if is_ast_grep_launcher "$candidate"; then
-      # A launcher left by an earlier install is not ast-grep: report it once
-      # and let the caller install the real binary over it.
       if [ "${AST_GREP_LAUNCHER_WARNED:-0}" -eq 0 ]; then
-        warn "$candidate is ast-grep's deprecated \`sg\` launcher, not ast-grep (it would run itself recursively); replacing it"
+        warn "Ignoring ast-grep's deprecated sg launcher at $candidate (it would run itself recursively)"
         AST_GREP_LAUNCHER_WARNED=1
       fi
-      return 1
+      continue
     fi
+    version="$("$candidate" --version </dev/null 2>&1)" || continue
+    ast_grep_version_supported "$version" || continue
+    INSTALL_AST_GREP_BIN="$candidate"
     return 0
-  fi
-  # Verify 'sg' is actually ast-grep, not the Unix newgrp command or the launcher
-  if candidate="$(command -v sg 2>/dev/null)" && ! is_ast_grep_launcher "$candidate" \
-      && sg --version 2>&1 | grep -qi "ast-grep"; then
-    return 0
-  fi
+  done < <(type -aP ast-grep sg 2>/dev/null)
   return 1
 }
 
@@ -1025,7 +1041,7 @@ install_ast_grep() {
     macos)
       if command -v brew >/dev/null 2>&1; then
         log "Attempting installation via Homebrew..."
-        if brew install ast-grep 2>&1 | tee "$log_file"; then
+        if brew install ast-grep 2>&1 | tee "$log_file" && check_ast_grep; then
           success "ast-grep installed via Homebrew"
           return 0
         fi
@@ -1048,7 +1064,7 @@ install_ast_grep() {
       fi
       if command -v cargo >/dev/null 2>&1; then
         log "Attempting installation via cargo..."
-        if cargo install ast-grep 2>&1 | tee "$log_file"; then
+        if cargo install ast-grep 2>&1 | tee "$log_file" && check_ast_grep; then
           success "ast-grep installed via cargo"
           return 0
         else
@@ -1058,7 +1074,7 @@ install_ast_grep() {
 
       if command -v npm >/dev/null 2>&1; then
         log "Attempting installation via npm..."
-        if npm install -g @ast-grep/cli 2>&1 | tee "$log_file"; then
+        if npm install -g @ast-grep/cli 2>&1 | tee "$log_file" && check_ast_grep; then
           success "ast-grep installed via npm"
           return 0
         else
@@ -1079,7 +1095,7 @@ install_ast_grep() {
       log "BSD platform detected: $platform"
       if command -v cargo >/dev/null 2>&1; then
         log "Attempting installation via cargo..."
-        if cargo install ast-grep 2>&1 | tee "$log_file"; then
+        if cargo install ast-grep 2>&1 | tee "$log_file" && check_ast_grep; then
           success "ast-grep installed via cargo"
           return 0
         fi
@@ -1087,7 +1103,7 @@ install_ast_grep() {
 
       if command -v npm >/dev/null 2>&1; then
         log "Attempting installation via npm..."
-        if npm install -g @ast-grep/cli 2>&1 | tee "$log_file"; then
+        if npm install -g @ast-grep/cli 2>&1 | tee "$log_file" && check_ast_grep; then
           success "ast-grep installed via npm"
           return 0
         fi
@@ -1104,7 +1120,7 @@ install_ast_grep() {
       ;;
     windows)
       if command -v cargo >/dev/null 2>&1; then
-        if cargo install ast-grep 2>&1 | tee "$log_file"; then
+        if cargo install ast-grep 2>&1 | tee "$log_file" && check_ast_grep; then
           success "ast-grep installed via cargo"
           return 0
         else
@@ -1664,7 +1680,7 @@ verify_installation() {
   echo ""
   log "Dependency check:"
   if check_ast_grep; then
-    success "   ast-grep: $(command -v ast-grep || command -v sg)"
+    success "   ast-grep: $INSTALL_AST_GREP_BIN"
   elif [ "$SKIP_AST_GREP" -eq 1 ]; then
     warn "   ast-grep: skipped via --skip-ast-grep (JS/TS accuracy reduced)"
   else
@@ -5154,9 +5170,9 @@ echo ""
 if [ "$SKIP_AST_GREP" -eq 1 ]; then
 log "[skip] ast-grep installation disabled via --skip-ast-grep (JS/TS accuracy reduced)"
 elif check_ast_grep; then
-success "ast-grep is installed"
+success "ast-grep is installed at $INSTALL_AST_GREP_BIN"
 else
-warn "ast-grep not found (required for accurate JS/TS scanning)"
+warn "Compatible ast-grep >= $AST_GREP_MIN_VERSION not found (required for accurate JS/TS scanning)"
 
 if [ "$NON_INTERACTIVE" -eq 1 ] || [ "$EASY_MODE" -eq 1 ]; then
   log "Installing ast-grep..."

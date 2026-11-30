@@ -52,7 +52,7 @@ ensure_tmpdir_run(){ TMPDIR_RUN="${TEST_RUN_DIR}"; mkdir -p "$TMPDIR_RUN"; }
 ast_grep_target_triple(){ return 1; }
 """
 INSTALLER_FUNCTIONS = "\n".join(function(ROOT / "install.sh", name) for name in (
-    "is_ast_grep_launcher", "check_ast_grep", "select_ast_grep_member",
+    "is_ast_grep_launcher", "ast_grep_version_supported", "check_ast_grep", "select_ast_grep_member",
 ))
 
 
@@ -573,6 +573,50 @@ raise SystemExit(2)
         result = self.bash(INSTALLER_FUNCTIONS, "check_ast_grep && echo present || echo missing",
                            str(self.real_dir))
         self.assertEqual(result.stdout.strip(), "present", result.stderr)
+
+    def test_installer_rejects_unusable_ast_grep_versions(self) -> None:
+        for index, (name, version, rc) in enumerate((
+            ("ast-grep", "ast-grep 0.40.1", 0),
+            ("ast-grep", "ast-grep 0.45.3-rc.1", 0),
+            ("ast-grep", "another-tool 1.0.0", 0),
+            ("ast-grep", "ast-grep 0.51.3", 2),
+            ("sg", "ast-grep 0.45.2", 0),
+        )):
+            with self.subTest(name=name, version=version, rc=rc):
+                engine = self.write_versioned_engine(
+                    f"unsupported-{index}", version, name=name, version_exit=rc)
+                result = self.bash(INSTALLER_FUNCTIONS, "check_ast_grep", str(engine.parent))
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_installer_finds_compatible_engine_behind_stale_path_entry(self) -> None:
+        stale = self.write_versioned_engine("stale", "ast-grep 0.40.1")
+        for name in ("sg", "ast-grep"):
+            with self.subTest(name=name):
+                current = self.write_versioned_engine(
+                    f"current-{name}", "ast-grep 0.51.3+packaged.1", name=name)
+                result = self.bash(INSTALLER_FUNCTIONS,
+                                   'check_ast_grep && echo "$INSTALL_AST_GREP_BIN"',
+                                   f"{stale.parent}:{current.parent}")
+                self.assertEqual(result.stdout.strip(), str(current), result.stderr)
+
+    def test_installer_continues_after_package_manager_leaves_only_stale_engine(self) -> None:
+        stale = self.write_versioned_engine("package-stale", "ast-grep 0.40.1")
+        functions = INSTALLER_FUNCTIONS + function(ROOT / "install.sh", "install_ast_grep")
+        driver = """
+detect_platform(){ echo linux; }
+dry_run_enabled(){ return 1; }
+mktemp_in_workdir(){ echo "$HOME/install.log"; }
+log(){ :; }
+warn(){ :; }
+success(){ :; }
+cargo(){ return 0; }
+npm(){ return 0; }
+download_binary_release(){ echo "fallback $*"; }
+install_ast_grep
+"""
+        result = self.bash(functions, driver, str(stale.parent))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "fallback ast-grep linux")
 
     def test_installer_takes_only_the_ast_grep_member_of_an_archive(self) -> None:
         extracted = self.root / "extracted"

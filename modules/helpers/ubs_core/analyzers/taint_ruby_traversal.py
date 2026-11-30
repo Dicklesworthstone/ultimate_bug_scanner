@@ -835,6 +835,7 @@ class RubySummary:
     raised: Fact = CLEAN
     hash_mutations: dict = field(default_factory=dict)
     hash_raised_mutations: dict = field(default_factory=dict)
+    normal: bool = False
 
     def merged(self, other):
         effects = dict(self.effects)
@@ -850,11 +851,16 @@ class RubySummary:
         for parameter, fact in other.hash_raised_mutations.items():
             hash_raised_mutations[parameter] = join(hash_raised_mutations.get(parameter, CLEAN), fact)
         return RubySummary(join(self.returned, other.returned), effects, mutations,
-                           join(self.raised, other.raised), hash_mutations, hash_raised_mutations)
+                           join(self.raised, other.raised), hash_mutations, hash_raised_mutations,
+                           self.normal or other.normal)
 
 
 class PendingHashSummary(Exception):
     """A known hash argument must wait for its selected callee's store effects."""
+
+
+class RubyAssignmentNoReturn(Exception):
+    """A selected assignment operand cannot complete normally."""
 
 
 class RubyCallArguments(list):
@@ -908,6 +914,7 @@ class RubyEngine:
         self.ready_hash_contexts = set()
         self.dispatch_failures = {}
         self.pending_raises = CLEAN
+        self.assignment_evaluation = 0
         self.constants = {}
         self.constant_definitions = {function.owner for function in self.parser.functions.values()
                                      if function.scope and function.owner}
@@ -2907,6 +2914,7 @@ class RubyEngine:
         if candidates:
             returned = CLEAN
             matched = False
+            normal = False
             for function in candidates:
                 values = self.bind_arguments(function, arguments, state)
                 if values is None:
@@ -2924,6 +2932,7 @@ class RubyEngine:
                         and context not in self.ready_hash_contexts):
                     raise PendingHashSummary(context)
                 summary = self.summaries[context]
+                normal = normal or summary.normal or function.conditional
                 result = self.returned_objects(summary.returned, (*arguments, receiver), token.start)
                 returned = join(returned, advance(result, call))
                 self.pending_raises = join(self.pending_raises, advance(summary.raised, call))
@@ -2955,6 +2964,13 @@ class RubyEngine:
                             retag(self.without_sql_api(join(framework_receiver, *arguments)), remove=VALUE_TAGS),
                             'unknown', token.start)
                     returned = join(returned, framework_result)
+                if (not normal and not framework_models and (
+                        self.assignment_evaluation or any(
+                            binding.startswith('@assignment-target:') for binding in state))):
+                    # The CFG visits exceptional evaluation separately. Do
+                    # not run a later operand or commit a store after a
+                    # selected receiver/index/RHS helper only raises.
+                    raise RubyAssignmentNoReturn()
                 return returned
             if any(tainted(argument) for argument in arguments):
                 raise ValueError('Ruby selected helper arguments could not bind; analysis is incomplete')
@@ -3639,7 +3655,7 @@ class RubyEngine:
                     finish = node('restore', targets=(assign,), extra=saved) if names else assign
 
                     def leave(target):
-                        discarded = node('block-discard', targets=(target,), extra=slot)
+                        discarded = node('block-discard', tokens, targets=(target,), extra=slot)
                         return node('restore', targets=(discarded,), extra=saved) if names else discarded
 
                     return_target, raise_target = leave(return_to), leave(exception_to)
@@ -3666,6 +3682,8 @@ class RubyEngine:
                     following = node('branch', targets=(start, possible_raise))
                     if names:
                         following = node('save', targets=(following,), extra=saved)
+                    if any(self.assignment_targets(tokens)):
+                        following = evaluate('assignment-enter', tokens, (following,), exception_to)
                 elif kind in {'while', 'until', 'for', 'iterate'}:
                     if kind == 'iterate' and '_1' in statement.names:
                         raise ValueError('Ruby numbered parameters need a selected iterator contract; analysis is incomplete')
@@ -3708,6 +3726,51 @@ class RubyEngine:
 
         return block(function.body, exit_node), actions, edges
 
+    @staticmethod
+    def assignment_targets(tokens):
+        for group in split_tokens(tokens, {'=', '+=', '-=', '||=', '&&='})[:-1]:
+            for lhs in split_tokens(group, {','}):
+                opening = next((index for index, token in enumerate(lhs) if token.value == '['
+                                and closing_token(lhs, index) == len(lhs) - 1), None)
+                if opening is not None:
+                    yield lhs, opening, f'@assignment-target:{lhs[0].start}:'
+
+    def capture_assignment(self, tokens, state):
+        """Evaluate indexed targets left to right before any RHS operand.
+
+        Receivers and indices remain object references while later operands
+        execute. Private bindings let existing mutation and helper-summary
+        handling refresh their contents without calling a receiver/key twice
+        or rereading a local name that a later expression has rebound.
+        """
+        self.assignment_evaluation += 1
+        try:
+            for lhs, opening, prefix in self.assignment_targets(tokens):
+                if prefix + 'indices' in state:
+                    continue  # A selected RHS block already owns this target.
+                state[prefix + 'receiver'] = self.expression(lhs[:opening], state)
+                indices = self.call_arguments(lhs[opening + 1:-1], state, 0)
+                bindings = tuple(prefix + 'index:' + str(index) for index in range(len(indices)))
+                for binding, value in zip(bindings, indices):
+                    state[binding] = value
+                state[prefix + 'indices'] = frozenset({Trace('assignment-indices', bindings)})
+        finally:
+            self.assignment_evaluation -= 1
+
+    def release_assignment(self, tokens, state):
+        for _lhs, _opening, prefix in self.assignment_targets(tokens):
+            for binding in tuple(state):
+                if binding.startswith(prefix):
+                    state.pop(binding, None)
+
+    def assignment_values(self, tokens, state):
+        parts = split_tokens(tokens, {'=', '+=', '-=', '||=', '&&='})
+        rhs = ungroup(parts[-1])
+        multiple = any(len(split_tokens(lhs, {','})) > 1 for lhs in parts[:-1])
+        if multiple and rhs and rhs[0].value == '[' and closing_token(rhs, 0) == len(rhs) - 1:
+            rhs = rhs[1:-1]
+        return self.call_arguments(rhs, state, 0)
+
     def assign(self, tokens, values, state):
         """Commit ordinary and completed block-call results to local bindings."""
         parts = split_tokens(tokens, {'=', '+=', '-=', '||=', '&&='})
@@ -3739,14 +3802,21 @@ class RubyEngine:
                 else:
                     opening = next((i for i, token in enumerate(lhs) if token.value == '['
                                     and closing_token(lhs, i) == len(lhs) - 1), None)
-                    receiver = self.expression(lhs[:opening], state) if opening is not None else CLEAN
+                    receiver, indices = CLEAN, []
+                    if opening is not None:
+                        prefix = f'@assignment-target:{lhs[0].start}:'
+                        descriptors = state.get(prefix + 'indices', CLEAN)
+                        if len(descriptors) != 1:
+                            raise ValueError('Ruby indexed assignment target was not captured; analysis is incomplete')
+                        receiver = state.get(prefix + 'receiver', CLEAN)
+                        indices = [state.get(binding, CLEAN) for binding in next(iter(descriptors)).key]
                     if any(has_shape(receiver, kind) for kind in NATIVE_INPUT_SHAPES):
                         self.unresolved_calls.add(
                             f'{self.path}:{self.step(lhs[0].start, "assign", token_text(lhs)).line}: '
                             'Ruby process input element mutation needs store analysis; analysis is incomplete')
                     if self.policy in {'header', 'redirect'} and opening is not None:
                         if has_shape(receiver, 'response-headers') or has_shape(receiver, 'response'):
-                            key = self.expression(lhs[opening + 1:-1], state)
+                            key = join(*indices)
                             self.response_field(key, value, lhs[0], 'response header assignment')
                             continue
                     if opening is not None and any(trace.kind == 'object' and trace.key[0] == 'hash'
@@ -3756,8 +3826,7 @@ class RubyEngine:
                                 f'{self.path}: Ruby compound Hash assignment needs conditional-store analysis; analysis is incomplete')
                             self.mutate(receiver, value, state)
                         else:
-                            key = self.expression(lhs[opening + 1:-1], state)
-                            self.native_hash_call('.[]=', receiver, [key, value], lhs[0], state)
+                            self.native_hash_call('.[]=', receiver, [*indices, value], lhs[0], state)
                         continue
                     string_kinds = {trace.key[0] for trace in receiver if trace.kind == 'object'}
                     if (opening is not None and string_kinds and string_kinds <= STRING_OBJECT_KINDS
@@ -3780,12 +3849,30 @@ class RubyEngine:
                         self.mutate(receiver, value, state)
                         continue
                     name = lhs[0].value
-                    self.mutate(state.get(name, CLEAN), value, state, name)
+                    if opening is not None:
+                        self.mutate(receiver, value, state)
+                    else:
+                        self.mutate(state.get(name, CLEAN), value, state, name)
             offset -= len(lhs_group) + 1
         state['@result'] = join(*values)
         return state
 
     def transfer(self, action, state):
+        try:
+            return self.transfer_action(action, state)
+        except RubyAssignmentNoReturn:
+            if action[0] != 'exception' or not self.pending_raises:
+                return {}
+            return self.exception_state(state, self.pending_raises)
+
+    @staticmethod
+    def exception_state(state, raised):
+        state['@exception'] = join(retag(tainted(raised), remove=VALUE_TAGS),
+                                   frozenset(trace for trace in raised if trace.kind == 'exception'
+                                             or trace.kind == 'shape' and trace.key[0] == 'unresolved-uri-field'))
+        return state
+
+    def transfer_action(self, action, state):
         kind, tokens, extra = action
         if not state.get('@reachable'):
             return state
@@ -3794,6 +3881,7 @@ class RubyEngine:
         if kind == 'branch':
             return state
         if kind == 'exit':
+            self.completed_normally = True
             self.returned = join(self.returned, state.get('@result', CLEAN))
             for index, original in self.parameter_values.items():
                 if self.hash_layouts(original) is not None:
@@ -3851,8 +3939,18 @@ class RubyEngine:
             return state
         if kind in {'exception', 'raise'}:
             before = dict(state)
-            expression = split_tokens(tokens, {'=', '+=', '-=', '||=', '&&='})[-1]
-            value = self.expression(expression, state)
+            parts = split_tokens(tokens, {'=', '+=', '-=', '||=', '&&='})
+            expression = parts[-1]
+            if len(parts) > 1:
+                self.assignment_evaluation += 1
+                try:
+                    self.capture_assignment(tokens, state)
+                    value = join(*self.assignment_values(tokens, state))
+                finally:
+                    self.assignment_evaluation -= 1
+                    self.release_assignment(tokens, state)
+            else:
+                value = self.expression(expression, state)
             if kind == 'exception':
                 raised = self.pending_raises
                 # A bare, unresolved Ruby identifier can be a zero-argument
@@ -3880,10 +3978,8 @@ class RubyEngine:
                 # surrounding raise executes. Keep each exception's message
                 # correlated with its class through handler selection.
                 raised = join(raised, self.pending_raises)
-            state['@exception'] = join(retag(tainted(raised), remove=VALUE_TAGS),
-                                       frozenset(trace for trace in raised if trace.kind == 'exception'
-                                                 or trace.kind == 'shape' and trace.key[0] == 'unresolved-uri-field'))
-            return state
+            self.release_assignment(tokens, state)
+            return self.exception_state(state, raised)
         if kind == 'guard':
             for name, tags in self.proof(tokens, extra, state).items():
                 state[name] = join(*(retag(frozenset({trace}), add=tags)
@@ -3940,6 +4036,13 @@ class RubyEngine:
                                    'active-record-connection', tokens[0].start)
             state[slot + ':receiver'] = advance(value, self.step(tokens[0].start, 'call', method + '()'))
             state[slot + ':values'] = shape('mapped-list', tokens[0].start)
+            return state
+        if kind == 'assignment-enter':
+            try:
+                self.capture_assignment(tokens, state)
+            except BaseException:
+                self.release_assignment(tokens, state)
+                raise
             return state
         if kind == 'block-bind':
             slot, parameters, locals_, method = extra
@@ -4012,17 +4115,22 @@ class RubyEngine:
         if kind in {'block-assign', 'block-discard'}:
             state.pop(extra + ':receiver', None)
             state.pop(extra + ':values', None)
-            if kind == 'block-assign':
-                return self.assign(tokens, [state.get('@result', CLEAN)], state)
-            return state
+            try:
+                if kind == 'block-assign':
+                    return self.assign(tokens, [state.get('@result', CLEAN)], state)
+                return state
+            finally:
+                self.release_assignment(tokens, state)
         parts = split_tokens(tokens, {'=', '+=', '-=', '||=', '&&='})
         if len(parts) > 1 and parts[0]:
-            rhs = ungroup(parts[-1])
-            multiple = any(len(split_tokens(lhs, {','})) > 1 for lhs in parts[:-1])
-            if multiple and rhs and rhs[0].value == '[' and closing_token(rhs, 0) == len(rhs) - 1:
-                rhs = rhs[1:-1]
-            values = [self.expression(part, state) for part in split_tokens(rhs, {','})]
-            return self.assign(tokens, values, state)
+            self.assignment_evaluation += 1
+            try:
+                self.capture_assignment(tokens, state)
+                values = self.assignment_values(tokens, state)
+                return self.assign(tokens, values, state)
+            finally:
+                self.assignment_evaluation -= 1
+                self.release_assignment(tokens, state)
         else:
             state['@result'] = self.expression(tokens, state)
         return state
@@ -4036,6 +4144,7 @@ class RubyEngine:
             for key, function in contexts:
                 self.budget.spend()
                 self.function, self.effects, self.returned, self.mutations, self.raised = function, {}, CLEAN, {}, CLEAN
+                self.completed_normally = False
                 self.hash_mutations = {}
                 self.hash_raised_mutations = {}
                 self.exceptional_evaluation = False
@@ -4096,7 +4205,7 @@ class RubyEngine:
                     changed = True
                 updated = self.summaries[key].merged(RubySummary(
                     self.returned, self.effects, self.mutations, self.raised,
-                    self.hash_mutations, self.hash_raised_mutations))
+                    self.hash_mutations, self.hash_raised_mutations, self.completed_normally))
                 if updated != self.summaries[key]:
                     self.summaries[key], changed = updated, True
             changed = changed or len(contexts) != len(self.contexts)
@@ -4197,11 +4306,14 @@ def run(ctx: RunContext) -> Iterable[dict]:
         if not path.is_file() or path.suffix.lower() not in EXTS:
             continue
         for rule, line_no, code, extras in flow_findings(path, 'path'):
+            sink_column = next((step['col'] for step in reversed(extras['taint_path'])
+                                if step['kind'] == 'sink' and step['path'] == str(path)
+                                and step['line'] == line_no), 1)
             yield {
                 "rule": rule,
                 "path": relpath(path),
                 "line": line_no,
-                "col": 1,
+                "col": sink_column,
                 "layer": "taint",
                 "lang": "ruby",
                 "severity": "critical",

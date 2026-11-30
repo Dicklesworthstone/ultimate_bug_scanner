@@ -10,6 +10,12 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Evaluate Ruby indexed-assignment receivers and keys before the right-hand
+  side, preserving captured objects through aliases, selected helpers, blocks
+  and parallel assignments. Keep writes made before exceptions while preventing
+  stores after a helper cannot return normally. This restores missed path and
+  header findings and removes stale-target false positives.
+
 - Preserve mutable Ruby argument contents while later arguments execute, including
   keywords, literal splats, Hash-held values and selected helpers. Detect paths
   and URLs after those writes, keep genuine clean replacements precise, and

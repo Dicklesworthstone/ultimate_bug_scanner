@@ -555,6 +555,131 @@ HASH_STORE_BOUNDARIES = (
 )
 
 
+# Ruby evaluates an indexed-assignment receiver and key before its RHS.
+# These independently reproduced programs also run through native Ruby below.
+INDEXED_ASSIGNMENT_CASES = (
+    Case('indexed_assignment_key_injects_rhs', PATH, '''
+        def choose_key(slots)
+          slots.store(:target, params[:path])
+          :other
+        end
+        slots = {target: 'fixed.txt'}
+        slots[choose_key(slots)] = slots[:target]
+        File.read(slots[:other])''', (7,)),
+    Case('indexed_assignment_key_cleans_rhs', PATH, '''
+        def choose_key(slots)
+          slots.store(:target, 'fixed.txt')
+          :other
+        end
+        slots = {target: params[:path]}
+        slots[choose_key(slots)] = slots[:target]
+        File.read(slots[:other])''', ()),
+    Case('indexed_assignment_receiver_injects_rhs', PATH, '''
+        def select_slots(slots)
+          slots.store(:target, params[:path])
+          slots
+        end
+        slots = {target: 'fixed.txt'}
+        select_slots(slots)[:other] = slots[:target]
+        File.read(slots[:other])''', (7,)),
+    Case('indexed_assignment_receiver_cleans_rhs', PATH, '''
+        def select_slots(slots)
+          slots.store(:target, 'fixed.txt')
+          slots
+        end
+        slots = {target: params[:path]}
+        select_slots(slots)[:other] = slots[:target]
+        File.read(slots[:other])''', ()),
+    Case('indexed_assignment_key_injects_alias_rhs', PATH, '''
+        def choose_key(slots)
+          slots.store(:target, params[:path])
+          :other
+        end
+        slots = {target: 'fixed.txt'}
+        alias_slots = slots
+        slots[choose_key(alias_slots)] = alias_slots[:target]
+        File.read(slots[:other])''', (8,)),
+    Case('indexed_assignment_key_preserves_unrelated_slot', PATH, '''
+        def choose_key(slots)
+          slots.store(:unrelated, params[:path])
+          :other
+        end
+        slots = {target: 'fixed.txt'}
+        slots[choose_key(slots)] = slots[:target]
+        File.read(slots[:other])''', ()),
+    Case('indexed_assignment_key_retains_sanitized_rhs', PATH, '''
+        def choose_key(slots)
+          slots.store(:target, params[:path])
+          :other
+        end
+        slots = {target: 'fixed.txt'}
+        slots[choose_key(slots)] = File.basename(slots[:target])
+        File.read(slots[:other])''', ()),
+    Case('indexed_assignment_key_precedes_rhs_helper_sink', PATH, '''
+        def choose_key(slots)
+          slots.store(:target, params[:path])
+          :other
+        end
+        def read_target(slots)
+          File.read(slots[:target])
+          'fixed.txt'
+        end
+        slots = {target: 'fixed.txt'}
+        slots[choose_key(slots)] = read_target(slots)
+        File.read(slots[:other])''', (6,)),
+    Case('indexed_assignment_receiver_precedes_key', PATH, '''
+        def select_slots(slots)
+          slots.store(:target, params[:path])
+          slots
+        end
+        def choose_key(slots)
+          slots.store(:saved, slots[:target])
+          :other
+        end
+        slots = {target: 'fixed.txt'}
+        select_slots(slots)[choose_key(slots)] = 'fixed.txt'
+        File.read(slots[:saved])''', (11,)),
+    Case('indexed_assignment_key_raises_before_rhs', PATH, '''
+        def choose_key(slots)
+          raise 'stopped'
+        end
+        def read_value(slots)
+          slots.store(:target, params[:path])
+          'fixed.txt'
+        end
+        slots = {target: 'fixed.txt'}
+        begin
+          slots[choose_key(slots)] = read_value(slots)
+        rescue StandardError
+          File.read(slots[:target])
+        end''', ()),
+    Case('indexed_assignment_pure_helper_has_no_rescue_path', PATH, '''
+        def pure_value(value)
+          'fixed.txt'
+        end
+        slots = {}
+        begin
+          slots[:target] = pure_value('fixed.txt')
+        rescue StandardError
+          File.read(params[:path])
+        end''', ()),
+)
+INDEXED_ASSIGNMENT_BY_NAME = {case.name: case for case in INDEXED_ASSIGNMENT_CASES}
+INDEXED_ASSIGNMENT_RUNTIME_VALUES = {
+    'indexed_assignment_key_injects_rhs': ['../outside.txt'],
+    'indexed_assignment_key_cleans_rhs': ['fixed.txt'],
+    'indexed_assignment_receiver_injects_rhs': ['../outside.txt'],
+    'indexed_assignment_receiver_cleans_rhs': ['fixed.txt'],
+    'indexed_assignment_key_injects_alias_rhs': ['../outside.txt'],
+    'indexed_assignment_key_preserves_unrelated_slot': ['fixed.txt'],
+    'indexed_assignment_key_retains_sanitized_rhs': ['outside.txt'],
+    'indexed_assignment_key_precedes_rhs_helper_sink': ['../outside.txt', 'fixed.txt'],
+    'indexed_assignment_receiver_precedes_key': ['../outside.txt'],
+    'indexed_assignment_key_raises_before_rhs': ['fixed.txt'],
+    'indexed_assignment_pure_helper_has_no_rescue_path': [],
+}
+
+
 CASES = (
     Case('url_direct', URL, 'Net::HTTP.get(URI.parse(params[:url]))', (1,)),
     Case('url_safe_named_identity', URL, '''
@@ -4852,6 +4977,8 @@ STDOUT.write(JSON.generate($observed))
 '''
         programs = [(case.name, case.source, HASH_STORE_RUNTIME_VALUES[case.name], True)
                     for case in HASH_STORE_CASES]
+        programs.extend((case.name, case.source, INDEXED_ASSIGNMENT_RUNTIME_VALUES[case.name], True)
+                        for case in INDEXED_ASSIGNMENT_CASES)
         programs.extend((name + '_false', HASH_STORE_BY_NAME[name].source, values, False)
                         for name, values in (
                             ('hash_store_branch_write', ['fixed.txt']),
@@ -4926,7 +5053,7 @@ def semantic_test(case):
 for _case in CASES + CAPTURED_ARGUMENT_CASES:
     setattr(RubySemanticTests, 'test_' + _case.name, semantic_test(_case))
 
-for _case in HASH_STORE_CASES:
+for _case in HASH_STORE_CASES + INDEXED_ASSIGNMENT_CASES:
     setattr(RubyHashStoreTests, 'test_' + _case.name, semantic_test(_case))
 
 
@@ -4986,6 +5113,10 @@ class RubyPublicTests(LoggedCase):
                  'hash_store_clean_overwrite', 'hash_store_helper_updates_receiver',
                  'hash_store_path_sanitizer_is_not_url_proof')
         cases = [HASH_STORE_BY_NAME[name] for name in names]
+        cases.extend(INDEXED_ASSIGNMENT_BY_NAME[name] for name in (
+            'indexed_assignment_key_injects_rhs', 'indexed_assignment_key_cleans_rhs',
+            'indexed_assignment_key_precedes_rhs_helper_sink',
+            'indexed_assignment_key_raises_before_rhs'))
         boundary_name, boundary_body = HASH_STORE_BOUNDARIES[0]
         cases.append(Case(boundary_name, PATH, 'File.read(params[:prior])\n'
                           + textwrap.dedent(boundary_body).strip('\n') + '\n', (1,)))
@@ -4996,7 +5127,10 @@ class RubyPublicTests(LoggedCase):
             selected = directory / 'selected.rb'
             selected.write_text(case.source)
             (directory / 'unselected.rb').write_text('File.read(params[:unselected])\n')
-            expected = [(case.rule, line, 1, 'critical') for line in case.lines]
+            source_lines = case.source.splitlines()
+            expected = [(case.rule, line,
+                         len(source_lines[line - 1]) - len(source_lines[line - 1].lstrip()) + 1,
+                         'critical') for line in case.lines]
             for module in (False, True):
                 for fmt in ('json', 'sarif'):
                     with self.subTest(case=case.name, module=module, format=fmt):

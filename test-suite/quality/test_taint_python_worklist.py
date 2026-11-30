@@ -1781,6 +1781,34 @@ class ProjectSharingTests(unittest.TestCase):
                     self.assertEqual(work[0], work[1],
                                      'An unreachable writer cannot consume the chain module work budget')
 
+    def test_connected_modules_share_peer_storage_and_writer_ordering(self):
+        for count, connected_writer in ((16, False), (64, True)):
+            with self.subTest(modules=count, connected_writer=connected_writer):
+                sources = {'common.py': 'def relay(value):\n    return value\n'}
+                for index in range(count):
+                    sources[f'consumer{index}.py'] = (
+                        'from common import relay\n'
+                        'eval(relay(input()))\n'
+                        'eval(relay("trusted"))\n')
+                # A nested definition in a disconnected module cannot affect
+                # scheduling. Move the same writer into the connected group.
+                sources['writer.py'] = (('import common\n' if connected_writer else '')
+                                        + 'def outer():\n    def inner(value="safe"):\n'
+                                          '        return value\n    return inner\n')
+                project = self.project(f'peer-storage-{count}', sources)
+                engines = {path.name: engine for path, _, engine, _ in project.sources}
+                connected = set(engines.values())
+                if not connected_writer:
+                    connected.remove(engines['writer.py'])
+                peers = engines['common.py'].generator_peers
+                self.assertEqual(set(peers), connected)
+                for engine in connected:
+                    self.assertIs(engine.generator_peers, peers)
+                    self.assertEqual(engine.allow_job_reordering, not connected_writer)
+                expected = {(f'consumer{index}.py', 'py.taint.eval', 2, 1) for index in range(count)}
+                self.assertEqual({(path.name, rule, line, column)
+                                  for path, rule, line, column, _ in project.findings()}, expected)
+
     def test_independent_callback_modules_visit_only_linear_summary_entries(self):
         source = ('def apply(callback, value):\n    return callback(value)\n'
                   'def identity(value):\n    return value\n'

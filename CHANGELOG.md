@@ -10,6 +10,9 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Reduce Python project analysis memory by sharing each import component’s peer
+  table and releasing completed flow states after attribute-source lookup.
+
 - Follow native Python `itertools.chain.from_iterable` over proven immutable
   outer tuples, preserving input provenance, clean prefixes, shared inner
   cursors and independent sequence iterations. Keep mutable outer iterables,

@@ -4157,12 +4157,17 @@ class _Flow:
                            for argument in expression.args)
             if isinstance(expression, ast.Call):
                 def source_binding(operand):
+                    attributes = []
+                    while isinstance(operand, ast.Attribute):
+                        attributes.append(operand.attr)
+                        operand = operand.value
                     if isinstance(operand, ast.Name):
-                        return lookup(operand.id)
-                    if isinstance(operand, ast.Attribute):
-                        base = source_binding(operand.value)
-                        return base + '.' + operand.attr if isinstance(base, str) else None
-                    return operand if isinstance(operand, ast.Constant) else None
+                        base = lookup(operand.id)
+                    else:
+                        base = operand if isinstance(operand, ast.Constant) else None
+                    if not attributes:
+                        return base
+                    return '.'.join([base, *reversed(attributes)]) if isinstance(base, str) else None
                 binding = source_binding(expression.func)
                 name = (binding if isinstance(binding, str) else binding.name
                         if isinstance(binding, _BoundCallable) and binding.namespace_proven else None)
@@ -12134,6 +12139,7 @@ class _Analysis:
                     self.direct_global_functions.add(scope)
                 if any(isinstance(node, (ast.Yield, ast.YieldFrom)) for node in body):
                     self.generators.add(scope)
+        self.allow_job_reordering = not self.definition_writers
         for node in nodes:
             if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
                 self.locals[node] = {child.id for generator in node.generators
@@ -13731,13 +13737,6 @@ class _Analysis:
         solved = {}  # summary key -> (reads, writes, latest base effects)
         namespace_inputs = {}
         readers = defaultdict(dict)
-        # A write-free job can read defaults produced by a writer context.
-        # Moving all writers ahead of it changes that read even when writer
-        # order itself stays unchanged. Newly requested contexts may belong
-        # to foreign owners, so retain the whole source-order snapshot when
-        # any selected owner can write shared definition-time tables.
-        allow_reordering = not (self.definition_writers or any(
-            owner.definition_writers for owner in set(self.function_owners.values())))
         # A nested definition preserves source-order jobs, but must not make
         # every settling link of an unrelated call chain execute the entire
         # module again. Cache the module transfer on its observed inputs just
@@ -13792,7 +13791,9 @@ class _Analysis:
                 # nonreturning bottom summaries. Importers only need to solve
                 # new callback contexts; active import cycles still converge.
                 return False
-            return (allow_reordering and key not in inherited
+            # A write-free reader may still observe defaults from a writer in
+            # a peer module. Preserve source ordering throughout such groups.
+            return (self.allow_job_reordering and key not in inherited
                     and function not in owner.definition_writers)
 
         while True:
@@ -14155,9 +14156,16 @@ class _Project:
         # Variable namespaces and framework entries remain module-local.
         for group in self.sharing_groups():
             owners = {function: engine for engine in group for function in engine.functions}
-            for engine in group:
+            # Peer membership and definition writers are fixed by the input syntax.
+            # Share one peer tuple and one ordering decision across the component.
+            peers = tuple(group)
+            allow_job_reordering = not any(engine.definition_writers for engine in peers)
+            for engine in peers:
                 engine.function_owners = owners
-                engine.generator_peers = tuple(group)
+                engine.generator_peers = peers
+                engine.allow_job_reordering = allow_job_reordering
+            if len(peers) == 1:
+                continue  # Its structural and summary tables are already private.
             for name in ('summaries', 'defaults', 'default_references', 'default_bindings', 'parents', 'locals', 'closures',
                          'cell_owners', 'cell_locals', 'declared_globals',
                          'used_names', 'shadowed_globals', 'shadowed_global_values', 'active_globals',

@@ -10,6 +10,12 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Preserve JavaScript array taint when a receiver may instead be a scalar or
+  absent value. Keep conditional native writes, callback effects and exceptional
+  pre-argument state, and dispatch postfix `splice`/`copyWithin` through the
+  existing array models. Exact array operations retain their established
+  transfers. Uncertain native dispatch remains explicitly incomplete.
+
 - Keep native Python text stdin and environment getter results typed through
   line splitting, generator checks, aliases and selected helpers, preserving
   downstream SQL, command and eval findings. Exact zero-size reads and bound

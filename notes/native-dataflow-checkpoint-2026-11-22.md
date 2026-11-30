@@ -773,3 +773,38 @@ skip guaranteed prefix values. Unknown bounds, replaced native identities,
 custom iterators and callback-bearing adapters need explicit incomplete
 analysis until their effects are modeled. The original umbrella acceptance
 and release blockers remain open.
+
+
+## 2026-11-29 continuation: JavaScript mixed array calls active
+
+The reviewed mixed-array implementation and its 11 regression methods are now
+applied to the production analyzer and maintained test file, on parent
+`f63ec504acc27852b3427b62b2df733730312417`, with development version 5.5.179.
+This supersedes the inactive status of the earlier November 29 JavaScript
+checkpoint; the archived patch remains as provenance. Its six hunks applied
+and reversed exactly against the unchanged base files. Final independent
+review checked tuple construction, branch/exception snapshots, postfix
+dispatch, returned aliases and public test helper contracts without finding
+an additional source blocker.
+
+The execution host briefly returned, allowing isolated checkouts and test-only
+application, then disconnected again before DSR setup or candidate execution.
+A subsequent execution attempt again reported no usable environment. The
+earlier reproduced baseline miss and 143 matching JavaScript/V8 witness
+outcomes remain the available runtime evidence; they are not candidate
+analyzer, Node, public CLI or DSR passes. Python syntax, helper regressions,
+public JSON/SARIF, adjacent suites, lint, strict self-scan and full prescribed
+gates are still unrun for this change. The bead and umbrella work stay open.
+
+The canonical checksum dependency graph was reconstructed in memory: edited
+helper, common library, all 15 language-module library pins and module hashes,
+module scaffold, runner tables and release manifest. UTF-8 SHA-256 calculation
+matched known vectors, the three existing release-manifest entries, all 15
+existing module pins and the existing common/JS/Ruby helper pins. The 371
+common helper pins match the runner's corresponding entries; its only extra
+helper is the common library itself. The tracked core inventory is unchanged.
+All changed downstream digests were recomputed and the reconstructed graph
+is idempotent. This is a structural/digest check, not execution of the
+canonical verifier scripts or a full refresh of unchanged helper evidence.
+No release tag or assets were published; the signed-release installation and
+strict self-scan blockers remain open.

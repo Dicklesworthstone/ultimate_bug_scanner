@@ -3830,7 +3830,7 @@ class _Flow:
                     fact = self.mutation_call(native, ranges, values, state, prepared, location=cursor)
                     cursor = closing + 1
                     continue
-            match = re.match(r'\s*\.\s*(flat|flatMap|map|forEach|reduce|reduceRight|some|every|filter|find|findIndex|findLast|findLastIndex|slice|concat|sort|toSorted|toReversed|toSpliced|with|at|fill)\s*\(', code[cursor:end])
+            match = re.match(r'\s*\.\s*(splice|copyWithin|flat|flatMap|map|forEach|reduce|reduceRight|some|every|filter|find|findIndex|findLast|findLastIndex|slice|concat|sort|toSorted|toReversed|toSpliced|with|at|fill)\s*\(', code[cursor:end])
             if match is None:
                 break
             opening = cursor + match.end() - 1
@@ -3991,7 +3991,7 @@ class _Flow:
             return ('array' if proven else 'array-at-unknown'), receiver, 'at'
         if _ARRAY_FILL in _refs(target):
             proven = (bool(refs) and all(ref in state.array_lengths for ref in refs)
-                      and not frozenset(receiver) and not getattr(receiver, 'scalar_alternative', False)
+                      and not frozenset(receiver)
                       and _refs(target) == {_ARRAY_FILL} and not frozenset(target)
                       and not getattr(target, 'absent', False)
                       and not getattr(target, 'scalar_alternative', False))
@@ -4040,6 +4040,26 @@ class _Flow:
         kind, receiver, method = native
         actual, uncertain, missing, kinds = prepared
         values = [value for value, _missing in actual]
+        if kind == 'array' and (getattr(receiver, 'absent', False)
+                                or getattr(receiver, 'scalar_alternative', False)):
+            # The selected value need not be the modeled array. A primitive
+            # can throw or invoke a different method, leaving the original
+            # allocation and captured callback cells untouched. Still execute
+            # the array alternative so its writes and callback sinks survive.
+            self.incomplete.add(
+                f'Array.{method} receiver may be absent or scalar; native dispatch is incomplete')
+            unchanged, changed = state.copy(), state.copy()
+            self.throws.append((frozenset(), unchanged))
+            try:
+                returned = self.mutation_call(
+                    ('array', _Fact(refs=_refs(receiver)), method), arguments, facts, changed, prepared,
+                    location=location, callback=callback)
+            except _NoNormalCompletion:
+                returned, changed = frozenset(), None
+            self.replace_state(state, _join_states(unchanged, changed))
+            # An opaque scalar method may return an argument, but the native
+            # branch's returned array must retain its own allocation identity.
+            return _alternatives(returned, self.materialize(_join(*values), unchanged))
         if kind == 'object-projection':
             return self.object_projection(method, prepared, state, location)
         if kind == 'object-projection-unknown':
@@ -4570,6 +4590,15 @@ class _Flow:
         return True
 
     def evaluate_call_arguments(self, native, ranges, state):
+        if native is not None and native[0] == 'array' and (
+                getattr(native[1], 'absent', False) or getattr(native[1], 'scalar_alternative', False)):
+            # Null/undefined member access can throw before arguments run.
+            # Scalar alternatives do not retain a primitive/nullish subtype,
+            # so preserve that path explicitly instead of certifying cleanup
+            # performed only by an argument on the array alternative.
+            self.incomplete.add(
+                f'Array.{native[2]} receiver may be absent or scalar; native dispatch is incomplete')
+            self.throws.append((frozenset(), state.copy()))
         # Integer-bound transfers read source literals at *actual* argument
         # positions. One spread at the call site can supply zero or many slots.
         bounds = native and (native[0] == 'array-fill-call' or (
@@ -5104,7 +5133,7 @@ class _Flow:
         cursor = start
         primary_end = self.pairs.get(start) if code[start:start + 1] in {'[', '('} else None
         if (primary_end is not None and primary_end < end - 1
-                and re.match(r'\s*\.\s*(?:flat|flatMap|map|forEach|reduce|reduceRight|some|every|filter|find|findIndex|findLast|findLastIndex|slice|concat|sort|toSorted|toReversed|toSpliced|with|at|fill(?:\s*\.\s*(?:call|apply|bind))?)\s*\(',
+                and re.match(r'\s*\.\s*(?:splice|copyWithin|flat|flatMap|map|forEach|reduce|reduceRight|some|every|filter|find|findIndex|findLast|findLastIndex|slice|concat|sort|toSorted|toReversed|toSpliced|with|at|fill(?:\s*\.\s*(?:call|apply|bind))?)\s*\(',
                              code[primary_end + 1:end])):
             primary = self.value(start, primary_end + 1, state)
             primary, cursor = self.array_postfix(primary, primary_end + 1, end, state)

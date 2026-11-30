@@ -4955,6 +4955,175 @@ class HeapTaintTests(unittest.TestCase):
             'items.flatMap((value, index, source) => { source.length = unknown; return [value]; });',
             'xss', reason='flatMap.*length')
 
+    def test_mixed_array_method_cleanup_preserves_scalar_branch(self):
+        cases = (
+            ('[req.query.html,"fixed"]', 'fill("fixed")', 0, 'fixed'),
+            ('[req.query.html,"fixed"]', 'splice(0,1)', 0, 'fixed'),
+            ('[req.query.html,"fixed"]', 'copyWithin(0,1,2)', 0, 'fixed'),
+            ('["fixed",req.query.html]', 'pop()', 1, None),
+            ('[req.query.html,"fixed"]', 'shift()', 0, 'fixed'),
+            ('[req.query.html,"fixed"]', 'reverse()', 0, 'fixed'),
+            ('[req.query.html]', 'unshift("fixed")', 0, 'fixed'),
+        )
+        for initial, method, index, changed in cases:
+            for scalar in ('0', 'false', '"fixed"', 'null', 'undefined'):
+                source = (f'const items={initial}; const alias=items; '
+                          f'const target=flag?alias:{scalar}; '
+                          f'try{{target.{method};}}catch(error){{}} res.send(items[{index}]);')
+                with self.subTest(method=method, scalar=scalar):
+                    self.assert_runtime_sends('const flag=false; ' + source, ['review-input'])
+                    self.assert_runtime_sends('const flag=true; ' + source, [changed])
+                    self.scan_sort(source, 'xss', partial='Array.*receiver')
+
+    def test_mixed_array_method_postfix_preserves_original_alias(self):
+        for expression in ('(flag?items:0)', 'select(items)'):
+            for method in ('fill("fixed")', 'splice(0,1)', 'copyWithin(0,1,2)'):
+                source = ('function select(value){return flag?value:0;} '
+                          'const items=[req.query.html,"fixed"]; '
+                          f'try{{{expression}.{method};}}catch(error){{}} res.send(items[0]);')
+                with self.subTest(expression=expression, method=method):
+                    self.assert_runtime_sends('const flag=false; ' + source, ['review-input'])
+                    self.assert_runtime_sends('const flag=true; ' + source, ['fixed'])
+                    self.scan_sort(source, 'xss', partial='Array.*receiver')
+
+    def test_mixed_array_method_summaries_preserve_selected_heap(self):
+        for method in ('fill("fixed")', 'splice(0,1)', 'copyWithin(0,1,2)', 'shift()'):
+            for setup, argument in (
+                ('const target=flag?items:0;', 'target'),
+                ('const holder={target:flag?items:0};', 'holder.target'),
+                ('function select(value){return flag?value:0;}', 'select(items)'),
+            ):
+                source = (f'function cleanup(value){{value.{method};}} '
+                          'const items=[req.query.html,"fixed"]; ' + setup
+                          + f' try{{cleanup({argument});}}catch(error){{}} res.send(items[0]);')
+                with self.subTest(method=method, argument=argument):
+                    self.assert_runtime_sends('const flag=false; ' + source, ['review-input'])
+                    self.assert_runtime_sends('const flag=true; ' + source, ['fixed'])
+                    self.scan_sort(source, 'xss', partial='Array.*receiver')
+
+    def test_mixed_array_method_still_traces_native_branch_writes(self):
+        for method, index, untouched in (
+            ('fill(req.query.html)', 0, 'fixed'),
+            ('push(req.query.html)', 1, None),
+            ('unshift(req.query.html)', 0, 'fixed'),
+            ('splice(0,0,req.query.html)', 0, 'fixed'),
+        ):
+            source = ('const items=["fixed"]; const target=flag?items:0; '
+                      f'try{{target.{method};}}catch(error){{}} res.send(items[{index}]);')
+            with self.subTest(method=method):
+                self.assert_runtime_sends('const flag=false; ' + source, [untouched])
+                self.assert_runtime_sends('const flag=true; ' + source, ['review-input'])
+                self.scan_sort(source, 'xss', partial='Array.*receiver')
+
+    def test_mixed_array_method_callback_effects_remain_conditional(self):
+        for initial, value, expected_false, expected_true in (
+            ('req.query.html', '"fixed"', 'review-input', 'fixed'),
+            ('"fixed"', 'req.query.html', 'fixed', 'review-input'),
+        ):
+            source = (f'const box={{html:{initial}}}; const items=[1]; '
+                      'const target=flag?items:0; '
+                      f'try{{target.forEach(value=>{{box.html={value};}});}}catch(error){{}} '
+                      'res.send(box.html);')
+            with self.subTest(initial=initial):
+                self.assert_runtime_sends('const flag=false; ' + source, [expected_false])
+                self.assert_runtime_sends('const flag=true; ' + source, [expected_true])
+                self.scan_sort(source, 'xss', partial='Array.forEach.*receiver')
+
+    def test_mixed_array_method_absent_receiver_keeps_prior_contents(self):
+        for method in ('fill("fixed")', 'splice(0,1)', 'shift()'):
+            source = ('const items=[req.query.html,"fixed"]; '
+                      'const holder=flag?{items:items}:{}; '
+                      f'try{{holder.items.{method};}}catch(error){{}} res.send(items[0]);')
+            with self.subTest(method=method):
+                self.assert_runtime_sends('const flag=false; ' + source, ['review-input'])
+                self.assert_runtime_sends('const flag=true; ' + source, ['fixed'])
+                self.scan_sort(source, 'xss', partial='Array.*receiver')
+
+    def test_mixed_array_method_nullish_lookup_precedes_argument_effects(self):
+        for expression in ('target', '(flag?items:null)'):
+            source = ('const items=[req.query.html,"fixed"]; '
+                      'const target=flag?items:null; '
+                      'function clear(){items.fill("fixed");return 0;} '
+                      f'try{{{expression}.copyWithin(clear(),1,2);}}catch(error){{}} '
+                      'res.send(items[0]);')
+            with self.subTest(expression=expression):
+                self.assert_runtime_sends('const flag=false; ' + source, ['review-input'])
+                self.assert_runtime_sends('const flag=true; ' + source, ['fixed'])
+                self.scan_sort(source, 'xss', partial='Array.copyWithin.*receiver')
+
+    def test_mixed_array_method_preserves_sink_specific_sanitizers(self):
+        source = ('const items=[DOMPurify.sanitize(req.query.html)]; '
+                  'const target=flag?items:0; try{target.pop();}catch(error){} '
+                  'res.send(items[0]); eval(items[0]);')
+        self.scan_sort(source, 'eval', partial='Array.pop.*receiver')
+
+    def test_exact_array_method_cleanup_stays_complete(self):
+        for initial, method, index, expected in (
+            ('[req.query.html,"fixed"]', 'fill("fixed")', 0, 'fixed'),
+            ('[req.query.html,"fixed"]', 'splice(0,1)', 0, 'fixed'),
+            ('[req.query.html,"fixed"]', 'copyWithin(0,1,2)', 0, 'fixed'),
+            ('["fixed",req.query.html]', 'pop()', 1, None),
+            ('[req.query.html,"fixed"]', 'shift()', 0, 'fixed'),
+            ('[req.query.html,"fixed"]', 'reverse()', 0, 'fixed'),
+            ('[req.query.html]', 'unshift("fixed")', 0, 'fixed'),
+        ):
+            source = (f'const items={initial}; const target=items; '
+                      f'target.{method}; res.send(items[{index}]);')
+            with self.subTest(method=method):
+                self.assert_runtime_sends(source, [expected])
+                self.scan_sort(source)
+
+    def test_exact_array_method_postfix_preserves_cleanup_and_returned_aliases(self):
+        for expression in ('(items)', 'select(items)'):
+            for method in ('fill("fixed")', 'splice(0,1)', 'copyWithin(0,1,2)'):
+                source = ('function select(value){return value;} '
+                          'const items=[req.query.html,"fixed"]; '
+                          f'{expression}.{method}; res.send(items[0]);')
+                with self.subTest(expression=expression, method=method):
+                    self.assert_runtime_sends(source, ['fixed'])
+                    self.scan_sort(source)
+        for source, expected in (
+            ('const box={html:"fixed"}; const items=[box]; '
+             'const removed=(items).splice(0,1); removed[0].html=req.query.html; '
+             'res.send(box.html); res.send(items.length);', ['review-input', 0]),
+            ('const items=[{html:"first"},{html:"fixed"}]; '
+             'const alias=(items).copyWithin(0,1,2); alias[0].html=req.query.html; '
+             'res.send(items[1].html);', ['review-input']),
+        ):
+            with self.subTest(source=source):
+                self.assert_runtime_sends(source, expected)
+                self.scan_sort(source, 'xss')
+
+    @unittest.skipUnless(shutil.which('ast-grep') or os.environ.get('UBS_AST_GREP_BIN'),
+                         'real module and meta-runner integration requires ast-grep')
+    def test_mixed_array_method_public_formats_retain_partial_findings(self):
+        cases = (
+            ('cleanup', 'const items=[req.query.html];\nconst target=flag?items:0;\n'
+             'try{target.pop();}catch(error){void error;}\nres.send(items[0]);\n',
+             [('javascript.taint.xss', 4, 1)], True, 'Array.pop'),
+            ('postfix', 'const items=[req.query.html];\n'
+             'try{(flag?items:0).fill("fixed");}catch(error){void error;}\nres.send(items[0]);\n',
+             [('javascript.taint.xss', 3, 1)], True, 'Array.fill'),
+            ('native-write', 'const items=["fixed"];\nconst target=flag?items:0;\n'
+             'try{target.fill(req.query.html);}catch(error){void error;}\nres.send(items[0]);\n',
+             [('javascript.taint.xss', 4, 1)], True, 'Array.fill'),
+            ('clean', 'const items=[req.query.html];\nitems.fill("fixed");\n'
+             'res.send(items[0]);\n', [], False, ''),
+        )
+        artifacts = ROOT / 'test-suite/artifacts/javascript-mixed-array-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='formats-', dir=artifacts))
+        for name, source, expected, partial, reason in cases:
+            project = scratch / name
+            project.mkdir()
+            target = project / 'handler.js'
+            target.write_text(source, encoding='utf-8')
+            (project / 'unselected.js').write_text('res.send(req.query.html);\n', encoding='utf-8')
+            for meta, fmt in itertools.product((False, True), ('json', 'sarif')):
+                with self.subTest(case=name, meta=meta, format=fmt):
+                    self.sort_public_report(target, project / f'{meta}-{fmt}', meta=meta, fmt=fmt,
+                                            expected=expected, partial=partial, partial_reason=reason)
+
     def test_mixed_scalar_delete_preserves_original_properties(self):
         for scalar in ('0', 'false', '"fixed"'):
             source = ('const box={html:req.query.html,safe:"fixed"}; '

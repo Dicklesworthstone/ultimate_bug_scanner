@@ -376,10 +376,18 @@ class SwiftParser:
         # its module qualifier), even when it occurs after the property.
         self.attribute_type_names, self.visible_wrappers = swift_wrapper_scope(code)
         self.code_identifiers, pending = set(), [self.tokens]
+        self.brace_ranges = {}
         while pending:
-            for token in pending.pop():
+            stream = pending.pop()
+            openings = []
+            for index, token in enumerate(stream):
                 if token.kind == 'code':
                     self.code_identifiers.add(token.value)
+                    if token.value == '{':
+                        openings.append(index)
+                    elif token.value == '}' and openings:
+                        opening = openings.pop()
+                        self.brace_ranges[stream[opening].start] = stream, opening + 1, index
                 pending.extend(token.parts)
         self.suppressed = suppressed
         self.obligation = obligation
@@ -3831,7 +3839,7 @@ class SwiftEngine:
 
     def store_closure(self, tokens, state, bindings, depth):
         self.watch_captures()
-        inner = SwiftLexer(self.text).scan(tokens[0].end, tokens[-1].start)
+        inner = self.closure_tokens(tokens)
         captures, _parameters, _body, _explicit = self.parser.closure_signature(inner)
         snapshots = tuple((token.value, self.expression(expression, state, bindings, depth + 1))
                           for token, expression in captures)
@@ -3855,7 +3863,7 @@ class SwiftEngine:
         if len(self.active_closures) >= 64:
             raise AnalysisLimit('Swift stored closure nesting limit exceeded; analysis is incomplete')
         if argument_tokens:
-            inner = SwiftLexer(self.text).scan(tokens[0].end, tokens[-1].start)
+            inner = self.closure_tokens(tokens)
             _captures, parameters, _body, _explicit = self.parser.closure_signature(inner)
             contextual = closure.key[3] if len(closure.key) > 3 else ()
             checked = []
@@ -3898,6 +3906,16 @@ class SwiftEngine:
                             add=frozenset({'unknown-provenance'}))
             self.invoke_stored(closure, (unknown,), state)
 
+    def closure_tokens(self, tokens):
+        """Recover original newlines and literal boundaries without re-lexing."""
+        region = self.parser.brace_ranges.get(tokens[0].start)
+        if region is not None:
+            stream, begin, end = region
+            if stream[end].start == tokens[-1].start:
+                return stream[begin:end]
+        # A synthesized range need not be a complete source block.
+        return SwiftLexer(self.text).scan(tokens[0].end, tokens[-1].start)
+
     def inline_closure(self, tokens, argument, state, bindings, depth, *, catches_errors=False,
                        capture_values=None, argument_values=None, capture_writes=None,
                        result_context='', result_owner=None, parameter_context=()):
@@ -3915,7 +3933,7 @@ class SwiftEngine:
         self.watch_captures()
         # Expression normalization removes newlines. Recover this exact source
         # range so separate callback statements retain their control flow.
-        inner = SwiftLexer(self.text).scan(tokens[0].end, tokens[-1].start)
+        inner = self.closure_tokens(tokens)
         captures, parameters, body_tokens, explicit = self.parser.closure_signature(inner)
         return_type = result_context
         if explicit:

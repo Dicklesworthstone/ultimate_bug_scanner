@@ -10,6 +10,10 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Reuse the original Swift tokens when evaluating stored or inline closure
+  bodies. This avoids repeated lexing during dataflow analysis and preserves
+  source locations in nested strings and interpolations.
+
 - Follow short-circuit and conditional evaluation in TypeScript null checks.
   A guarded dereference is reported at the first reachable use, including
   the right-hand side of a reassignment.

@@ -398,6 +398,42 @@ func body(req: Request) {
             self.assertLessEqual(runs[1]['work'], runs[0]['work'] * 4 + 128)
         (self.artifacts / 'work.json').write_text(json.dumps(receipts, indent=2), encoding='utf-8')
 
+    def test_repeated_stored_and_inline_callbacks_reuse_validated_source(self):
+        from ubs_core.analyzers.taint_swift_traversal import SwiftLexer
+
+        for unsafe, value in ((False, '"/fixed"'), (True, 'req.query["path"]!')):
+            path, source = self.fixture('''
+                func handle(req: Request) {
+                    let forward = { (item: String) in
+                        // Braces in comments } and literals "{" are inert.
+                        return item
+                    }
+                    let chosen = %s
+                    let items = [chosen]
+                    items.forEach { argument in
+                        _ = String(contentsOfFile: forward(argument)) // expect-path
+                    }
+                }
+            ''' % value, str(unsafe))
+            engine = CountingSwiftEngine(path, source, parser=SwiftParser(source))
+            relexed = []
+            scan = SwiftLexer.scan.__code__
+
+            def count_scan(frame, event, _arg):
+                if event == 'call' and frame.f_code is scan:
+                    relexed.append(frame.f_locals['start'])
+
+            previous = sys.getprofile()
+            sys.setprofile(count_scan)
+            try:
+                effects = engine.analyze()
+            finally:
+                sys.setprofile(previous)
+            self.assertEqual(set(effects), {source.index('String(contentsOfFile:')} if unsafe else set())
+            self.assertGreater(engine.closure_evaluations, 1)
+            self.assertFalse(engine.diagnostics, engine.diagnostics)
+            self.assertEqual(relexed, [])
+
     def test_exhausted_work_and_recursive_callbacks_remain_incomplete(self):
         path, source = self.fixture(self.modifier_source(40, True))
         for recover in (False, True):

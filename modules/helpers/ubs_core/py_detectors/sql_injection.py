@@ -2772,6 +2772,9 @@ class SQLInjectionAnalyzer(ast.NodeVisitor):
         self._suppression_index = None
         self._literal_statement_scopes = None
         self._deferred_key_callback_limit = None
+        # Only the file visitor may continue across a deferred definition.
+        # Summary solvers and speculative flow probes must propagate refusals.
+        self._partial_bodies = None
         self._sql_callable_escape_sites = None
         self.remaining_steps = max_steps
         self._budget = [max_steps] if budget is None else budget
@@ -3409,6 +3412,24 @@ class SQLInjectionAnalyzer(ast.NodeVisitor):
         self._generator_scope = (*scope, node)
         try:
             self.statements(node.body, self.sql_state())
+        except SQLFlowLimit as exc:
+            # Defining a function does not run its body. A semantic refusal in
+            # that body can end its analysis without discarding other top-level
+            # functions or methods. Defaults and decorators execute in the
+            # enclosing frame above. Never resume a failed budget or a nested
+            # execution whose closure effects could change the caller's facts.
+            outer_definition = (len(scope) == 1 or
+                                len(scope) == 2 and isinstance(scope[1], ast.ClassDef))
+            if self._partial_bodies is None or not outer_definition or self._budget[0] < 0:
+                raise
+            components = exc.components or ({
+                'symbol': '.'.join(s.name for s in (*scope[1:], node)),
+                'start_line': node.lineno, 'end_line': node.end_lineno, 'reason': str(exc),
+            },)
+            for component in components:
+                key = (component['symbol'], component.get('start_line'),
+                       component.get('end_line'), component['reason'])
+                self._partial_bodies[key] = component
         finally:
             self.func_stack.pop()
             self._generator_scope = scope
@@ -8790,6 +8811,7 @@ def _find_file(path: Path, *, max_steps=None) -> Iterable[tuple[str, Path, int, 
         bindings=bindings,
     )
     analyzer._literal_statement_scopes = analyzer.literal_statement_scopes()
+    analyzer._partial_bodies = {}
     failure = None
     try:
         analyzer.visit(tree)
@@ -8807,8 +8829,13 @@ def _find_file(path: Path, *, max_steps=None) -> Iterable[tuple[str, Path, int, 
     for line_no, code in analyzer.warn_issues:
         if not suppressions.is_suppressed(line_no, RULE_WARNING):
             yield RULE_WARNING, path, line_no, 1, code[:240]
+    components = list(analyzer._partial_bodies.values())
     if failure is not None:
-        raise failure
+        if not components:
+            raise failure
+        components.extend(failure.components or ({'symbol': '<module>', 'reason': str(failure)},))
+    if components:
+        raise SQLFlowLimit(components[0]['reason'], components=components)
 
 
 def find(files: Sequence[Path], *, max_steps=None) -> Iterable[tuple[str, Path, int, int, str]]:
@@ -8833,6 +8860,8 @@ def find(files: Sequence[Path], *, max_steps=None) -> Iterable[tuple[str, Path, 
             raise SQLFlowLimit(failures[0]['reason'], components=failures)
         examples = '; '.join(f"{component['file']}:{component['symbol']}: {component['reason']}"
                              for component in failures[:3])
-        omitted = f'; and {len(failures) - 3} more failed files' if len(failures) > 3 else ''
-        raise SQLFlowLimit(f'Python SQL analysis is incomplete in {len(failures)} file(s): '
+        file_count = len({component['file'] for component in failures})
+        unit = 'files' if file_count == len(failures) else 'components'
+        omitted = f'; and {len(failures) - 3} more failed {unit}' if len(failures) > 3 else ''
+        raise SQLFlowLimit(f'Python SQL analysis is incomplete in {file_count} file(s): '
                            + examples + omitted, components=failures)

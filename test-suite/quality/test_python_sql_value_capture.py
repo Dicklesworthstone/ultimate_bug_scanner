@@ -15,6 +15,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 from unittest.mock import patch
@@ -1737,6 +1738,46 @@ class SQLValueCaptureTests(unittest.TestCase):
     def test_known_sql_findings_survive_incomplete_flow(self):
         self._assert_known_sql_before_incomplete('known-before-incomplete', incomplete_program(), 2)
         self._assert_known_sql_before_incomplete('closure-before-incomplete', incomplete_closure_program(), 4)
+
+    def test_partial_deferred_bodies_retain_later_sibling_findings(self):
+        source = incomplete_program().replace("def run(", "def first(")
+        source += "class Reader:\n" + textwrap.indent(
+            incomplete_program().replace("def run(", "async def second(self, "), "    ")
+        source += ('    def read(self, cursor, user):\n'
+                   '        cursor.execute(f"SELECT {user}")\n'
+                   'def clean(cursor, user):\n'
+                   '    cursor.execute("SELECT ?", (user,))\n'
+                   'def last(cursor, user):\n'
+                   '    cursor.execute(f"SELECT {user}")\n')
+        path = self.artifacts / 'partial-sibling-bodies.py'
+        path.write_text(source, encoding='utf-8')
+        findings = []
+        with self.assertRaises(detector.SQLFlowLimit) as raised:
+            findings.extend(detector.find([path]))
+        expected = [n for n, line in enumerate(source.splitlines(), 1)
+                    if 'cursor.execute(f"SELECT' in line]
+        self.assertEqual([(rule, line) for rule, _, line, _, _ in findings],
+                         [(CRITICAL, line) for line in expected])
+        components = raised.exception.components
+        self.assertEqual([c['symbol'] for c in components], ['first', 'Reader.second'])
+        self.assertEqual([c['start_line'] for c in components], [
+            n for n, line in enumerate(source.splitlines(), 1) if 'queries.extend' in line])
+        self.assertTrue(all(c['file'] == str(path) for c in components))
+        self.assertNotIn('2 file(s)', str(raised.exception))
+
+    def test_eager_definition_failure_stops_its_enclosing_execution(self):
+        source = ('def run(cursor, user):\n'
+                  '    cursor.execute(f"SELECT {user}")\n'
+                  'queries = []\nalias = queries\n'
+                  'def later(value=queries.extend(f"SELECT {user}" for x in [1])):\n'
+                  '    cursor.execute(f"SELECT {value}")\n')
+        path = self.artifacts / 'partial-eager-default.py'
+        path.write_text(source, encoding='utf-8')
+        findings = []
+        with self.assertRaises(detector.SQLFlowLimit) as raised:
+            findings.extend(detector.find([path]))
+        self.assertEqual([(rule, line) for rule, _, line, _, _ in findings], [(CRITICAL, 2)])
+        self.assertEqual(raised.exception.components[0]['symbol'], '<module>')
 
     def test_incomplete_files_keep_independent_findings_and_all_components(self):
         broken = []

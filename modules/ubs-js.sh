@@ -16,7 +16,7 @@ set -Eeuo pipefail
 
 # Shared primitives (bead A1): locale export, json_escape, format contract,
 # NUL-safe file listing. Shipped and checksum-verified next to the modules.
-UBS_LIB_CHECKSUM="e7cd6d0e847f987d0b3948a774741622243ad588c2c8a4256773a2407aadfd49"
+UBS_LIB_CHECKSUM="e57efb88d41d058cc63bcc91e8c4935e0c17505f1972d1d7235841bd1d636e2f"
 UBS_MODULE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -n "${UBS_VERIFIED_ASSET_DIR:-}" ]]; then
   if [[ -f "${UBS_VERIFIED_ASSET_DIR}/lib/ubs-common.sh" ]]; then
@@ -307,7 +307,7 @@ run_v2_legacy_parity_bridges(){
   local sink="$1" list_file="$2" js_exit="$3" text_out="${4:-}" json_out="${5:-}"
   local run_tn=0 tn_status=0 tn_raw="" helper="" js_runner="" e
   local allow_ts=0
-  if [[ "${UBS_SKIP_TYPE_NARROWING:-0}" -ne 1 ]]; then
+  if [[ "${UBS_SKIP_TYPE_NARROWING:-0}" -ne 1 && ! ",${SKIP_CATEGORIES:-}," =~ ,[[:space:]]*0*17[[:space:]]*, ]]; then
     for e in "${_EXT_ARR[@]}"; do
       case "$(echo "$e" | xargs)" in
       ts|tsx|mts|cts) allow_ts=1 ;;
@@ -316,8 +316,10 @@ run_v2_legacy_parity_bridges(){
     # has_ts probe over the v2 file list itself (same scope the scan used).
     local has_ts=0
     if [[ "$allow_ts" -eq 1 && -f "$list_file" ]]; then
-      has_ts="$(tr '\0' '\n' <"$list_file" 2>/dev/null | grep -cE '\.(tsx?|mts|cts)$' || true)"
-      [[ "${has_ts:-0}" -gt 0 ]] && has_ts=1 || has_ts=0
+      local source_path
+      while IFS= read -r -d '' source_path; do
+        case "${source_path,,}" in *.ts|*.tsx|*.mts|*.cts) has_ts=1; break ;; esac
+      done <"$list_file"
     fi
     if [[ "$has_ts" -eq 1 ]]; then
       helper=""
@@ -329,7 +331,7 @@ run_v2_legacy_parity_bridges(){
           js_runner="bun"
         fi
         if [[ -n "$js_runner" ]]; then
-          local -a helper_args=("$PROJECT_DIR")
+          local -a helper_args=("$PROJECT_DIR" "--files-from=$list_file" --jsonl)
           local helper_excludes=""
           local d
           for d in "${EXCLUDE_DIRS[@]}"; do
@@ -338,7 +340,7 @@ run_v2_legacy_parity_bridges(){
           done
           [[ -n "$helper_excludes" ]] && helper_args+=("--exclude=$helper_excludes")
           tn_raw="$(mktemp 2>/dev/null || mktemp -t ubs-jsv2-tn.XXXXXX)"
-          if "$js_runner" "$helper" "${helper_args[@]}" >"$tn_raw" 2>&1; then
+          if "$js_runner" "$helper" "${helper_args[@]}" >"$tn_raw"; then
             tn_status=0
           else
             tn_status=$?
@@ -403,55 +405,48 @@ out = []
 def emit(line=""):
     out.append(line)
 
-# Bridge 1: run_type_narrowing_checks output → sink records (+ text finding).
+# Consume late helper records incrementally. A path may contain tabs,
+# newlines or Unicode separators, so each physical line is one JSON object.
+narrowing_error = ""
 if run_tn:
-    raw = ""
-    if tn_raw_path and os.path.isfile(tn_raw_path):
-        with open(tn_raw_path, encoding="utf-8", errors="replace") as fh:
-            raw = fh.read()
-    raw_lines = raw.splitlines()
-    issue_lines = [l for l in raw_lines if l.strip() and not l.startswith("[ubs-type-narrowing]")]
-    if tn_status != 0:
-        if as_text:
-            emit("Type narrowing validation")
-            emit("[warning] Type narrowing analyzer failed (0 found) — js.typescript.analyzer-failed")
-            if raw.strip():
-                emit("    " + " ".join(raw.split())[:240])
-    elif issue_lines:
-        count = len(issue_lines)
-        previews = []
-        new_records = []
-        for line in issue_lines:
-            loc, sep, msg = line.partition("\t")
-            previews.append(f"{loc} → {msg}" if sep else loc)
-            path, lineno, col = loc, 0, 1
-            parts = loc.rsplit(":", 2)
-            if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
-                path, lineno, col = parts[0], int(parts[1]), int(parts[2])
-            new_records.append({
-                "rule": "js.typescript.type-narrowing",
-                "category_id": "js.typescript",
-                "path": path,
-                "line": lineno,
-                "col": col,
-                "severity": "warning",
-                "message": (msg if sep else loc)[:240],
-                "suppressed": False,
-            })
-        with open(sink_path, "a", encoding="utf-8") as fh:
-            for rec in new_records:
-                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        counts["warning"] += count
+    count = 0
+    previews = []
+    try:
+        with open(tn_raw_path, encoding="utf-8") as raw, open(sink_path, "a", encoding="utf-8") as sink:
+            for line in raw:
+                issue = json.loads(line)
+                if not (isinstance(issue, dict) and isinstance(issue.get("path"), str)
+                        and issue["path"] and isinstance(issue.get("message"), str)
+                        and type(issue.get("line")) is int and issue["line"] > 0
+                        and type(issue.get("col")) is int and issue["col"] > 0):
+                    raise ValueError("malformed narrowing location or message")
+                rec = {"rule": "js.typescript.type-narrowing", "category_id": "js.typescript",
+                       "severity": "warning", "suppressed": False, "path": issue["path"],
+                       "line": issue["line"], "col": issue["col"], "message": issue["message"][:240]}
+                sink.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                count += 1
+                if as_text and len(previews) < 3:
+                    previews.append(f"{rec['path']}:{rec['line']}:{rec['col']} → {rec['message']}")
+    except (OSError, ValueError) as exc:
+        narrowing_error = f"Type narrowing report is incomplete: {exc}"
+    if tn_status and not narrowing_error:
+        narrowing_error = f"Type narrowing analyzer exited {tn_status}; analysis is incomplete"
+    counts["warning"] += count
+    if count:
         if as_text:
             if "js.typescript" not in categories:
                 emit("TYPESCRIPT STRICTNESS")
             emit("Type narrowing validation")
-            desc = "Examples: " + " ".join(previews[:3])
+            desc = "Examples: " + " ".join(previews)
             if count > 3:
                 desc += f" (and {count - 3} more)"
             emit(f"[warning] Potentially unsafe type narrowing ({count} found) — js.typescript.type-narrowing")
             emit(f"    {desc}")
         categories.add("js.typescript")
+    if narrowing_error:
+        print(f"ubs-js: {narrowing_error}", file=sys.stderr)
+        if as_text:
+            emit(narrowing_error)
 elif skip_tn and as_text:
     emit("Type narrowing validation")
     emit("  Type narrowing checks skipped")
@@ -468,6 +463,11 @@ if json_out:
         if not isinstance(summary, dict) or "findings" not in summary:
             raise ValueError("missing scanner summary metadata")
         summary.update(counts)
+        if narrowing_error:
+            summary["status"] = "partial"
+            summary.setdefault("module_error", "ANALYZER_ERROR")
+            previous = summary.get("message")
+            summary["message"] = (f"{previous}; {narrowing_error}" if previous else narrowing_error)[:500]
         _write_summary(json_out, summary, iter_ndjson(sink_path))
     except (OSError, ValueError, TypeError, ImportError) as exc:
         print(f"ubs-js: cannot finalize report; analysis is incomplete: {exc}", file=sys.stderr)
@@ -496,6 +496,8 @@ if as_text:
 # to find, and the findings are still emitted so the partial evidence is kept.
 if js_exit not in (0, 1):
     exit_code = js_exit
+elif narrowing_error:
+    exit_code = 2
 else:
     exit_code = 1 if counts["critical"] else js_exit
     if fail_on_warning and (counts["critical"] + counts["warning"]) > 0:

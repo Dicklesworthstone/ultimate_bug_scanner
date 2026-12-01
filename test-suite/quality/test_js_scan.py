@@ -581,6 +581,65 @@ class NarrowingReportIntegrationTests(unittest.TestCase):
                         for key in ("language", "files", "status", "module_error", "message", "extras"):
                             self.assertEqual(doc[key], metadata[key])
 
+    def test_module_narrowing_obeys_manifest_and_skip(self):
+        artifacts = REPO_ROOT / "test-suite" / "artifacts"
+        artifacts.mkdir(exist_ok=True)
+        project = Path(tempfile.mkdtemp(prefix="js-narrowing-selection-", dir=artifacts))
+        selected = project / "selected\nwith\tseparators.ts"
+        sibling = project / "unselected.ts"
+        source = ('function show(value: string | null) {\n'
+                  '  if (!value) { console.log("missing"); }\n'
+                  '  console.log(value.length);\n}\n')
+        for path in (selected, sibling):
+            path.write_text(source, encoding="utf-8")
+        manifest = project / "selected.0"
+        manifest.write_bytes(os.fsencode(selected.name) + b"\0")
+        env = dict(os.environ, UBS_NO_CACHE="1", UBS_SKIP_TYPE_NARROWING="0")
+        for options, expected in (([], [str(selected)]), (["--skip=17"], [])):
+            with self.subTest(options=options):
+                run = subprocess.run(
+                    [str(REPO_ROOT / "modules/ubs-js.sh"), "--ci", "--format=json", *options,
+                     f"--files-from={manifest}", str(project)], env=env,
+                    capture_output=True, text=True, timeout=60)
+                self.assertIn(run.returncode, (0, 1), run.stderr)
+                report = json.loads(run.stdout)
+                self.assertEqual(report["files"], 1)
+                records = [r for r in report["findings"] if r["rule"] == "js.typescript.type-narrowing"]
+                self.assertEqual([r["path"] for r in records], expected)
+                self.assertTrue(all(r["line"] == 3 and r["col"] > 0 for r in records))
+
+    def test_narrowing_file_read_failure_keeps_other_findings_and_partial_status(self):
+        artifacts = REPO_ROOT / "test-suite" / "artifacts"
+        artifacts.mkdir(exist_ok=True)
+        root = Path(tempfile.mkdtemp(prefix="js-narrowing-partial-", dir=artifacts))
+        selected = root / "valid.ts"
+        selected.write_text('function show(value: string | null) {\n'
+                            '  if (!value) { console.log("missing"); }\n'
+                            '  console.log(value.length);\n}\n')
+        files = root / "files.0"
+        files.write_bytes(os.fsencode(root / "vanished.ts") + b"\0" + os.fsencode(selected) + b"\0")
+        module = (REPO_ROOT / "modules/ubs-js.sh").read_text()
+        begin = module.index("run_v2_legacy_parity_bridges(){")
+        end = module.index("\n}\n", begin) + 2
+        script = root / "bridge.sh"
+        script.write_text('source "$COMMON"\n_EXT_ARR=(ts)\nEXCLUDE_DIRS=()\n'
+                          'ubs_resolve_helper() { printf -v "$1" "%s/%s" "$MODULE_DIR" "$2"; }\n'
+                          + module[begin:end] + '\nrun_v2_legacy_parity_bridges "$@"\n')
+        sink = root / "findings.ndjson"
+        sink.touch()
+        summary = root / "summary.json"
+        summary.write_text(json.dumps({"status": "ok", "findings": [], "language": "js"}))
+        env = dict(os.environ, COMMON=str(REPO_ROOT / "modules/lib/ubs-common.sh"),
+                   MODULE_DIR=str(REPO_ROOT / "modules"), PROJECT_DIR=str(root), UBS_KEEP_TEMP="1",
+                   UBS_SKIP_TYPE_NARROWING="0", PYTHONPATH=str(HELPERS_DIR))
+        run = subprocess.run(["bash", str(script), str(sink), str(files), "0", "", str(summary)],
+                             env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 2, run.stderr)
+        report = json.loads(summary.read_text())
+        self.assertEqual((report["status"], report["module_error"]), ("partial", "ANALYZER_ERROR"))
+        self.assertEqual([(r["path"], r["line"]) for r in report["findings"]], [(str(selected), 3)])
+        self.assertEqual(report["warning"], 1)
+
     def test_final_findings_and_counts_agree_across_report_formats(self):
         artifacts = REPO_ROOT / "test-suite" / "artifacts"
         artifacts.mkdir(exist_ok=True)

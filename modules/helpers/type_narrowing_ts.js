@@ -30,8 +30,18 @@ if (
 function parseArgs(argv) {
   const excludes = [];
   let target = null;
+  let filesFrom = null;
+  let jsonl = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
+    if (arg.startsWith("--files-from=")) {
+      filesFrom = arg.slice("--files-from=".length);
+      continue;
+    }
+    if (arg === "--jsonl") {
+      jsonl = true;
+      continue;
+    }
     if (arg === "--exclude") {
       if (i + 1 < argv.length) excludes.push(argv[++i]);
       continue;
@@ -43,7 +53,7 @@ function parseArgs(argv) {
     if (arg.startsWith("--")) continue;
     if (target === null) target = arg;
   }
-  return { target, excludes };
+  return { target, excludes, filesFrom, jsonl };
 }
 
 function globToRegExp(glob) {
@@ -67,7 +77,7 @@ function globToRegExp(glob) {
   return new RegExp(`^${source}$`);
 }
 
-const { target: cliTarget, excludes: cliExcludes } = parseArgs(process.argv.slice(2));
+const { target: cliTarget, excludes: cliExcludes, filesFrom, jsonl } = parseArgs(process.argv.slice(2));
 const projectDir = path.resolve(cliTarget || process.cwd());
 const SKIP_DIRS = new Set([
   ".git",
@@ -101,6 +111,36 @@ function isExcluded(fullPath, name) {
   const rel = path.relative(projectDir, fullPath).split(path.sep).join("/");
   if (!rel || rel.startsWith("..")) return false;
   return SKIP_PATTERNS.some((re) => re.test(rel) || re.test(name));
+}
+
+async function selectedFiles(manifest) {
+  // The module has already resolved entries relative to its selection root.
+  // Its NUL framing preserves newlines and tabs in paths. Reject undecodable
+  // bytes rather than scanning a different path containing a replacement char.
+  const { TextDecoder } = require("util");
+  const entries = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+    .decode(await fs.readFile(manifest)).split("\0");
+  const selected = new Set();
+  for (const entry of entries) {
+    if (!entry || !EXTENSIONS.has(path.extname(entry).toLowerCase())) continue;
+    const file = path.resolve(entry);
+    if (file !== projectDir) {
+      // Preserve directory and glob exclusions made by the standalone walk,
+      // including matches on an ancestor of a manifest entry.
+      const relative = path.relative(projectDir, file);
+      if (!relative.startsWith(".." + path.sep) && !path.isAbsolute(relative)) {
+        const parts = relative.split(path.sep);
+        let candidate = projectDir;
+        const excluded = parts.some((name, index) => {
+          candidate = path.join(candidate, name);
+          return isExcluded(candidate, name) || (index < parts.length - 1 && name.startsWith("."));
+        });
+        if (excluded) continue;
+      }
+    }
+    selected.add(file);
+  }
+  return Array.from(selected);
 }
 
 async function collectFiles(target) {
@@ -153,7 +193,7 @@ async function collectFiles(target) {
 
 function formatLocation(file, sourceFile, pos) {
   const lc = sourceFile.getLineAndCharacterOfPosition(pos);
-  return `${file}:${lc.line + 1}:${lc.character + 1}`;
+  return { path: file, line: lc.line + 1, col: lc.character + 1 };
 }
 
 async function analyzeFileWithTs(filePath) {
@@ -438,7 +478,7 @@ async function analyzeFileFallback(filePath) {
     for (let j = i + 1; j < Math.min(lines.length, i + 25); j++) {
       if (usageRegex.test(lines[j])) {
         results.push({
-          location: `${filePath}:${j + 1}:1`,
+          location: { path: filePath, line: j + 1, col: 1 },
           message: `Value '${name}' checked earlier but used without return (text heuristic)`,
         });
         break;
@@ -450,24 +490,25 @@ async function analyzeFileFallback(filePath) {
 }
 
 async function main() {
-  const files = await collectFiles(projectDir);
-  if (files.length === 0) {
-    return;
-  }
-  let total = 0;
+  const files = filesFrom === null ? await collectFiles(projectDir) : await selectedFiles(filesFrom);
   for (const file of files) {
-    const issues = ts ? await analyzeFileWithTs(file) : await analyzeFileFallback(file);
-    issues.forEach(({ location, message }) => {
-      total++;
-      console.log(`${location}\t${message}`);
-    });
+    try {
+      const issues = ts ? await analyzeFileWithTs(file) : await analyzeFileFallback(file);
+      for (const { location, message } of issues) {
+        console.log(jsonl ? JSON.stringify({ ...location, message }) :
+          `${location.path}:${location.line}:${location.col}\t${message}`);
+      }
+    } catch (err) {
+      console.error(`[ubs-type-narrowing] Failed to analyze ${file}: ${err.message}`);
+      process.exitCode = 1;
+    }
   }
-  if (!ts) {
+  if (!ts && !jsonl && files.length) {
     console.log("[ubs-type-narrowing] TypeScript compiler not detected");
   }
 }
 
 main().catch((err) => {
   console.error(err);
-  process.exit(1);
+  process.exitCode = 1;
 });

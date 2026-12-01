@@ -484,6 +484,128 @@ HASH_STORE_CASES = (
         File.read(result[:name])
         File.read(result[:other])''', (7,)),
 )
+HASH_FALLBACK_CASES = (
+    Case('hash_fetch_missing_block_result', PATH, '''
+        slots = {}
+        value = slots.fetch(:target) { params[:path] }
+        File.read(value)''', (3,)),
+    Case('hash_delete_missing_block_result', PATH, '''
+        slots = {}
+        value = slots.delete(:target) { params[:path] }
+        File.read(value)''', (3,)),
+    Case('hash_fetch_present_skips_block', PATH, '''
+        slots = {target: 'fixed.txt'}
+        path = 'unchanged.txt'
+        value = slots.fetch(:target) { path.replace(params[:path]) }
+        File.read(value)
+        File.read(path)''', ()),
+    Case('hash_fetch_present_nil_skips_block', PATH, '''
+        slots = {target: nil}
+        path = 'fixed.txt'
+        slots.fetch(:target) { path.replace(params[:path]) }
+        File.read(path)''', ()),
+    Case('hash_fetch_default_is_eager_but_block_wins', PATH, '''
+        slots = {}
+        value = slots.fetch(:target, params[:path]) { 'fixed.txt' }
+        File.read(value)''', ()),
+    Case('hash_fetch_key_parameter_and_scope', PATH, '''
+        slots = {}
+        key = params[:path]
+        value = slots.fetch(:target) do |key, extra|
+          File.read(extra)
+          params[key]
+        end
+        File.read(value)
+        File.read(key)''', (7, 8)),
+    Case('hash_fetch_returned_reference', PATH, '''
+        slots = {}
+        original = 'fixed.txt'
+        value = slots.fetch(:target) { original }
+        original.replace(params[:path])
+        File.read(value)''', (5,)),
+    Case('hash_fetch_missing_block_updates_alias', PATH, '''
+        slots = {}
+        alias_slots = slots
+        slots.fetch(:target) { alias_slots.store(:target, params[:path]) }
+        File.read(slots[:target])''', (4,)),
+    Case('hash_delete_returns_removed_reference', PATH, '''
+        path = 'fixed.txt'
+        slots = {target: path}
+        value = slots.delete(:target) { params[:fallback] }
+        path.replace(params[:path])
+        File.read(value)
+        File.read(slots[:target])''', (5,)),
+    Case('hash_delete_missing_block_updates_alias', PATH, '''
+        slots = {}
+        slots.delete(:absent) { slots.store(:target, params[:path]) }
+        File.read(slots[:target])''', (3,)),
+    Case('hash_fetch_selected_helper_return', PATH, '''
+        def choose(slots)
+          slots.fetch(:target) { params[:path] }
+        end
+        value = choose({})
+        File.read(value)''', (5,)),
+    Case('hash_fetch_present_helper_skips_block', PATH, '''
+        def choose(slots)
+          slots.fetch(:target) { params[:path] }
+        end
+        value = choose({target: 'fixed.txt'})
+        File.read(value)''', ()),
+    Case('hash_fetch_eager_key_populates_receiver', PATH, '''
+        def fill(slots)
+          slots.store(:target, params[:path])
+          :target
+        end
+        slots = {}
+        value = slots.fetch(fill(slots)) { 'fixed.txt' }
+        File.read(value)''', (7,)),
+    Case('hash_fetch_eager_default_changes_receiver', PATH, '''
+        def clear(slots)
+          slots.clear
+          'ignored.txt'
+        end
+        slots = {target: 'fixed.txt'}
+        value = slots.fetch(:target, clear(slots)) { params[:path] }
+        File.read(value)''', (7,)),
+    Case('hash_fetch_next_result', PATH, '''
+        slots = {}
+        value = slots.fetch(:target) do
+          next params[:path]
+          'unreachable.txt'
+        end
+        File.read(value)''', (6,)),
+    Case('hash_delete_break_result', PATH, '''
+        slots = {}
+        value = slots.delete(:target) do
+          break params[:path]
+          'unreachable.txt'
+        end
+        File.read(value)''', (6,)),
+    Case('hash_fetch_exception_preserves_effects', PATH, '''
+        slots = {}
+        path = 'fixed.txt'
+        begin
+          slots.fetch(:target) do
+            path.replace(params[:path])
+            raise 'failed'
+          end
+        rescue StandardError
+          File.read(path)
+        end''', (9,)),
+    Case('hash_fetch_fallback_url', URL, '''
+        slots = {}
+        target = slots.fetch(:url) { params[:url] }
+        Net::HTTP.get(URI.parse(target))''', (3,)),
+    Case('hash_fetch_fallback_sql', SQL, '''
+        slots = {}
+        query = slots.fetch(:query) { params[:query] }
+        ActiveRecord::Base.connection.execute(query)''', (3,)),
+    Case('hash_delete_fallback_eval', EVAL, '''
+        slots = {}
+        program = slots.delete(:code) { params[:code] }
+        eval(program)''', (3,)),
+)
+
 HASH_STORE_BY_NAME = {case.name: case for case in HASH_STORE_CASES}
 HASH_STORE_RUNTIME_VALUES = {
     'hash_store_ignored_write': ['../outside.txt'],
@@ -5040,6 +5162,84 @@ class RubyHashStoreTests(LoggedCase):
     check_case = RubySemanticTests.check_case
     native_scan = RubyRequestSourceTests.native_scan
 
+    def test_hash_fallback_boundaries_preserve_prior_findings(self):
+        bodies = {
+            'unknown-key': "slots = {}\nvalue = slots.fetch(params[:key]) { params[:path] }\n",
+            'unknown-receiver': "slots = params[:slots]\nvalue = slots.fetch(:target) { params[:path] }\n",
+            'overridden-fetch': "class Hash\n  def fetch(key)\n    'changed'\n  end\nend\nslots = {}\nvalue = slots.fetch(:target) { params[:path] }\n",
+            'frozen-delete': "slots = {}.freeze\nvalue = slots.delete(:target) { params[:path] }\n",
+            'mutated-key': "def change(key)\n  key.replace(params[:key])\nend\nslots = {}\nkey = 'target'\nvalue = slots.fetch(key, change(key)) { params[:path] }\n",
+            'mixed-receiver': "slots = {}\nif params[:choose]\n  slots = 'other'\nend\nvalue = slots.fetch(:target) { params[:path] }\n",
+        }
+        for name, body in bodies.items():
+            with self.subTest(case=name):
+                target = self.artifact / ('hash-fallback-' + name + '.rb')
+                target.write_text('File.read(params[:before])\n' + body, encoding='utf-8')
+                rows = []
+                with self.assertRaisesRegex(ValueError, 'incomplete'):
+                    rows.extend(taint_ruby_traversal.flow_findings(target, 'path'))
+                self.assertIn((PATH, 1), [(row[0], row[1]) for row in rows])
+
+    def test_hash_fallback_ruby_value_witnesses(self):
+        executable = os.environ.get('UBS_RUBY_BIN') or shutil.which('ruby')
+        if not executable:
+            self.skipTest('Ruby is required for Hash fallback value witnesses')
+        driver = '''require 'json'
+require 'uri'
+$observed = []
+def params
+  {path: '../outside.txt', target: '../target.txt', url: 'https://evil.example/',
+   query: 'SELECT untrusted', code: 'untrusted-code'}
+end
+class File
+  def self.read(value); $observed << value&.dup; end
+end
+module Net
+  module HTTP
+    def self.get(value); $observed << value.to_s; end
+  end
+end
+module ActiveRecord
+  class Base
+    def self.connection; self; end
+    def self.execute(value); $observed << value.dup; end
+  end
+end
+def eval(value); $observed << value.dup; end
+load ARGV[0]
+puts JSON.generate($observed)
+'''
+        expected = {
+            'hash_fetch_missing_block_result': ['../outside.txt'],
+            'hash_delete_missing_block_result': ['../outside.txt'],
+            'hash_fetch_present_skips_block': ['fixed.txt', 'unchanged.txt'],
+            'hash_fetch_present_nil_skips_block': ['fixed.txt'],
+            'hash_fetch_default_is_eager_but_block_wins': ['fixed.txt'],
+            'hash_fetch_key_parameter_and_scope': [None, '../target.txt', '../outside.txt'],
+            'hash_fetch_returned_reference': ['../outside.txt'],
+            'hash_fetch_missing_block_updates_alias': ['../outside.txt'],
+            'hash_delete_returns_removed_reference': ['../outside.txt', None],
+            'hash_delete_missing_block_updates_alias': ['../outside.txt'],
+            'hash_fetch_selected_helper_return': ['../outside.txt'],
+            'hash_fetch_present_helper_skips_block': ['fixed.txt'],
+            'hash_fetch_eager_key_populates_receiver': ['../outside.txt'],
+            'hash_fetch_eager_default_changes_receiver': ['../outside.txt'],
+            'hash_fetch_next_result': ['../outside.txt'],
+            'hash_delete_break_result': ['../outside.txt'],
+            'hash_fetch_exception_preserves_effects': ['../outside.txt'],
+            'hash_fetch_fallback_url': ['https://evil.example/'],
+            'hash_fetch_fallback_sql': ['SELECT untrusted'],
+            'hash_delete_fallback_eval': ['untrusted-code'],
+        }
+        for case in HASH_FALLBACK_CASES:
+            with self.subTest(case=case.name):
+                target = self.artifact / ('witness-' + case.name + '.rb')
+                target.write_text(case.source, encoding='utf-8')
+                result = subprocess.run([executable, '-e', driver, str(target)],
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), expected[case.name], result.stderr)
+
     def test_hash_store_boundaries_preserve_prior_findings(self):
         for name, body in HASH_STORE_BOUNDARIES:
             with self.subTest(case=name):
@@ -5170,7 +5370,7 @@ def semantic_test(case):
 for _case in CASES + CAPTURED_ARGUMENT_CASES:
     setattr(RubySemanticTests, 'test_' + _case.name, semantic_test(_case))
 
-for _case in HASH_STORE_CASES + INDEXED_ASSIGNMENT_CASES:
+for _case in HASH_STORE_CASES + INDEXED_ASSIGNMENT_CASES + HASH_FALLBACK_CASES:
     setattr(RubyHashStoreTests, 'test_' + _case.name, semantic_test(_case))
 
 

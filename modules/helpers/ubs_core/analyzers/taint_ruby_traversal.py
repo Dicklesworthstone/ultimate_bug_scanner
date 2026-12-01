@@ -1119,7 +1119,7 @@ class RubyEngine:
                 call = self.block_call(statement.tokens) if statement.kind == 'iterate' else None
                 retrying = statement.kind == 'rescue' and has_retry(statement.handlers)
                 loops = statement.kind in {'while', 'until', 'for'} or (
-                    statement.kind == 'iterate' and (not call or call[0] not in {'tap', 'then', 'yield_self'})) or retrying
+                    statement.kind == 'iterate' and (not call or call[0] not in {'tap', 'then', 'yield_self', 'fetch', 'delete'})) or retrying
                 if inside or statement.kind in {'while', 'until'}:
                     note(statement.tokens)
                 repeated(statement.body, inside or loops)
@@ -3641,9 +3641,9 @@ class RubyEngine:
             return None
         member = members[-1]
         method = member[0].value
-        if method not in REQUEST_MAP_ITERATORS | {'map', 'collect', 'tap', 'then', 'yield_self', 'with_connection'}:
+        if method not in REQUEST_MAP_ITERATORS | {'map', 'collect', 'tap', 'then', 'yield_self', 'with_connection', 'fetch', 'delete'}:
             return None
-        if len(member) != 1 and token_text(member[1:]) != '()':
+        if method not in {'fetch', 'delete'} and len(member) != 1 and token_text(member[1:]) != '()':
             raise ValueError('Ruby block-call arguments need selected iterator binding; analysis is incomplete')
         receiver = expression[:len(expression) - len(member) - 1]
         return method, receiver, expression
@@ -3760,7 +3760,13 @@ class RubyEngine:
                             entered = loop
                     else:
                         entered = bound
-                    start = node('block-enter', receiver, (entered,), (slot, method))
+                    if method in {'fetch', 'delete'}:
+                        present = node('hash-block-select', expression, (output,), (slot, method, True))
+                        missing = node('hash-block-select', expression, (bound,), (slot, method, False))
+                        entered = node('branch', targets=(present, missing))
+                        start = node('hash-block-enter', expression, (entered,), (slot, method))
+                    else:
+                        start = node('block-enter', receiver, (entered,), (slot, method))
                     possible_raise = node('exception', expression, (exception_to,))
                     following = node('branch', targets=(start, possible_raise))
                     if names:
@@ -4095,6 +4101,62 @@ class RubyEngine:
         if kind == 'condition':
             self.expression(tokens, state)
             return state
+        if kind == 'hash-block-enter':
+            slot, method = extra
+            _, receiver_tokens, expression = self.block_call(tokens)
+            member = expression[len(receiver_tokens) + 1:]
+            arguments_tokens = member[1:]
+            if arguments_tokens and arguments_tokens[0].value == '(':
+                if closing_token(arguments_tokens, 0) != len(arguments_tokens) - 1:
+                    self.unresolved_calls.add('Ruby Hash fallback arguments need direct binding; analysis is incomplete')
+                    return {}
+                arguments_tokens = arguments_tokens[1:-1]
+            state[slot + ':receiver'] = self.expression(receiver_tokens, state)
+            arguments = self.call_arguments(arguments_tokens, state, 0)
+            receiver = state[slot + ':receiver']
+            layouts = self.hash_layouts(receiver)
+            valid = len(arguments) in ({1, 2} if method == 'fetch' else {1})
+            key = self.hash_key(arguments[0]) if valid else None
+            owner = {'symbol': ('Symbol',), 'string': ('String',), 'integer': ('Integer',)}.get(key[0]) if key else None
+            if (receiver and not layouts or key is None or any(trace.kind == 'keyword' for value in arguments for trace in value)
+                    or any(trace.kind not in {'object', 'hash-layout'}
+                           and 'hash-entry-content' not in trace.tags
+                           and not (trace.kind == 'shape' and trace.key[0] == 'ruby-hash') for trace in receiver)
+                    or self.candidates(token_text(receiver_tokens) + '.' + method, len(arguments))
+                    or not all(self.native_guard_available((member[0],), native, method)
+                               for native in (('Hash',), ('Object',), ('Kernel',)))
+                    or not self.native_guard_available((member[0],), owner, 'hash', 'eql?')):
+                self.unresolved_calls.add('Ruby Hash fallback requires a native receiver and key; analysis is incomplete')
+                return {}
+            if self.captured_process_change(arguments[0], state):
+                self.unresolved_calls.add('Ruby Hash fallback key changed during argument evaluation; analysis is incomplete')
+                return {}
+            if method == 'delete' and any('hash-frozen' in layout.tags for layout in layouts or ()):
+                self.unresolved_calls.add('Ruby Hash fallback deletion targets a frozen receiver; analysis is incomplete')
+                return {}
+            state[slot + ':key'] = arguments[0]
+            return state
+        if kind == 'hash-block-select':
+            slot, method, present = extra
+            receiver, key_value = state[slot + ':receiver'], state[slot + ':key']
+            if not receiver:
+                # Definition-only summaries begin with empty parameter facts.
+                # The called context will select a branch using actual storage.
+                state['@result'] = CLEAN
+                return state
+            key = self.hash_key(key_value)
+            layouts = [layout for layout in self.hash_layouts(receiver)
+                       if (key in dict(layout.key[1])) == present]
+            if not layouts:
+                return {}
+            selected = join(*(self.hash_fact(layout.key[0], layout.key[1],
+                             frozen='hash-frozen' in layout.tags,
+                             header_mapping='hash-header-unknown' not in layout.tags) for layout in layouts))
+            self.hash_update(receiver, selected, state)
+            if present:
+                state['@result'] = self.native_hash_call('.' + method, selected, [key_value],
+                                                       tokens[0], state)
+            return state
         if kind == 'block-enter':
             slot, method = extra
             value = self.expression(tokens, state)
@@ -4136,9 +4198,11 @@ class RubyEngine:
                          and any(has_shape(value, kind) for kind in REQUEST_MAP_SHAPES | {'native-environment'}))
             if '_2' in parameters and not (map_entry and method not in {'each_key', 'each_value'}):
                 raise ValueError('Ruby higher numbered block parameters need arity binding; analysis is incomplete')
-            arity = 1 if method == 'with_connection' or body_line or input_element else None
+            arity = 1 if method in {'with_connection', 'fetch', 'delete'} or body_line or input_element else None
             hash_parameters = None
-            if body_line:
+            if method in {'fetch', 'delete'}:
+                value = state[slot + ':key']
+            elif body_line:
                 offset = min(trace.key[1] for trace in value
                              if trace.kind == 'shape' and trace.key[0] == 'request-body')
                 value = self.source(offset, 'request body each yielded string')
@@ -4198,6 +4262,7 @@ class RubyEngine:
         if kind in {'block-assign', 'block-discard'}:
             state.pop(extra + ':receiver', None)
             state.pop(extra + ':values', None)
+            state.pop(extra + ':key', None)
             try:
                 if kind == 'block-assign':
                     return self.assign(tokens, [state.get('@result', CLEAN)], state)

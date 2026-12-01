@@ -10,6 +10,10 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Uninstall Claude hooks from the same Git project root used by setup.
+  Preserve custom scripts and registrations, user-level settings, and
+  symlinked hook directories when uninstalling from a subdirectory.
+
 - Reuse the original Swift tokens when evaluating stored or inline closure
   bodies. This avoids repeated lexing during dataflow analysis and preserves
   source locations in nested strings and interpolations.

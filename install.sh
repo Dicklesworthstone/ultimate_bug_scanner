@@ -2534,15 +2534,7 @@ uninstall_ubs() {
 
   # 4. Claude Code: hook scripts and their settings.json registrations.
   if [ "$NON_INTERACTIVE" -eq 1 ] || ask "Remove Claude Code hook?"; then
-    local claude_file
-    for claude_file in .claude/hooks/on-file-write.sh .claude/hooks/git_safety_guard.py; do
-      if [ -f "$claude_file" ]; then
-        rm -f "$claude_file"
-        success "Removed $claude_file"
-      fi
-    done
-    unregister_claude_settings_hooks
-    rmdir .claude/hooks .claude 2>/dev/null || true
+    uninstall_claude_project_hooks
   fi
 
   # 5. Agent guardrail blocks and integration files.
@@ -2736,66 +2728,6 @@ remove_aider_integration() {
     strip_trailing_blank_lines "$conf"
     success "Removed UBS integration from $conf"
   fi
-}
-
-# Remove the hook registrations register_claude_settings_hooks added; delete
-# settings.json when nothing else is left in it.
-unregister_claude_settings_hooks() {
-  # Anchored to the project root for the reason given on setup_claude_code_hook:
-  # run from a subdirectory, a cwd-relative path names a settings file that the
-  # installer never wrote to, so the uninstall would silently remove nothing
-  # (#131). Outside a repo this falls back to the cwd, which is where a
-  # user-scope settings file would be.
-  local root
-  root="$(claude_project_root)"
-  local settings="${root:-.}/.claude/settings.json"
-  [ -f "$settings" ] || return 0
-  grep -q -E "on-file-write.sh|git_safety_guard.py" "$settings" 2>/dev/null || return 0
-  command -v python3 >/dev/null 2>&1 || { warn "python3 not available; remove the UBS hooks from $settings manually"; return 0; }
-  local result
-  result="$(python3 - "$settings" <<'PY'
-import json, os, sys
-path = sys.argv[1]
-try:
-    data = json.load(open(path, encoding="utf-8"))
-except Exception:
-    print("invalid"); sys.exit(0)
-hooks = data.get("hooks") if isinstance(data, dict) else None
-if not isinstance(hooks, dict):
-    print("unchanged"); sys.exit(0)
-ours = ("on-file-write.sh", "git_safety_guard.py")
-for event in list(hooks):
-    entries = hooks[event]
-    if not isinstance(entries, list):
-        continue
-    kept = []
-    for entry in entries:
-        if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
-            entry["hooks"] = [h for h in entry["hooks"] if not any(o in str(h.get("command", "")) for o in ours)]
-            if not entry["hooks"]:
-                continue
-        kept.append(entry)
-    if kept:
-        hooks[event] = kept
-    else:
-        del hooks[event]
-if not hooks:
-    del data["hooks"]
-if data:
-    json.dump(data, open(path, "w", encoding="utf-8"), indent=2)
-    open(path, "a", encoding="utf-8").write("\n")
-    print("stripped")
-else:
-    os.remove(path)
-    print("removed")
-PY
-)"
-  case "$result" in
-    removed) success "Removed $settings (only contained the UBS hooks)" ;;
-    stripped) success "Removed UBS hook registrations from $settings" ;;
-    unchanged) ;;
-    *) warn "Could not parse $settings; remove the UBS hooks manually" ;;
-  esac
 }
 
 install_jq() {
@@ -3839,23 +3771,40 @@ repair_user_scope_claude_hooks() {
     return 0
   fi
   local result
-  result="$(installer_python - "$settings" << 'PY'
+  result="$(remove_generated_claude_hooks "$settings" user on-file-write.sh git_safety_guard.py)" || { warn "Could not repair user-scope Claude hooks in $settings"; return 1; }
+  if [ -n "$result" ]; then
+    success "Removed unresolvable \$CLAUDE_PROJECT_DIR hook entries from $settings ($result)"
+    log "They were registered at user scope by an installer before #131 and failed in every project."
+  fi
+}
+
+# Parse only commands the installer emitted. A matching basename in a wrapper
+# or another event can belong to an unrelated integration.
+remove_generated_claude_hooks() {
+  local settings="$1" scope="$2"
+  shift 2
+  local -a python=(installer_python)
+  if [[ "$scope" == project ]]; then
+    # Uninstall has already validated this interpreter for its lock handoff.
+    python=("${UBS_PYTHON:-python3}" -I -S)
+  fi
+  "${python[@]}" - "$settings" "$scope" "$@" <<'PY'
 import json, os, shlex, shutil, stat, sys, tempfile
 
-path = sys.argv[1]
+path, scope, *names = sys.argv[1:]
 try:
     with open(path, encoding="utf-8") as fh:
         text = fh.read().strip()
 except OSError:
-    sys.exit(0)
+    sys.exit(0 if scope == "user" else 1)
 if not text:
     sys.exit(0)
 try:
     data = json.loads(text)
 except json.JSONDecodeError:
-    sys.exit(0)
+    sys.exit(0 if scope == "user" else 1)
 if not isinstance(data, dict):
-    sys.exit(0)
+    sys.exit(0 if scope == "user" else 1)
 
 def broken_hook(hook, event, name):
     if not isinstance(hook, dict) or hook.get("type") != "command":
@@ -3885,6 +3834,8 @@ removed = []
 hooks = data.get("hooks")
 if isinstance(hooks, dict):
     for event, name in (("PostToolUse", "on-file-write.sh"), ("PreToolUse", "git_safety_guard.py")):
+        if name not in names:
+            continue
         entries = hooks.get(event)
         if not isinstance(entries, list):
             continue
@@ -3911,9 +3862,16 @@ if not removed:
     sys.exit(0)
 directory = os.path.dirname(path) or "."
 mode = stat.S_IMODE(os.stat(path).st_mode)
-backup_fd, backup = tempfile.mkstemp(prefix="settings.json.bak-ubs-", dir=directory)
-os.close(backup_fd)
-shutil.copy2(path, backup)
+if scope == "user":
+    backup_fd, backup = tempfile.mkstemp(prefix="settings.json.bak-ubs-", dir=directory)
+    os.close(backup_fd)
+    shutil.copy2(path, backup)
+elif not hooks:
+    del data["hooks"]
+    if not data:
+        os.unlink(path)
+        print(",".join(sorted(set(removed))))
+        sys.exit(0)
 fd, temporary = tempfile.mkstemp(prefix=".ubs-settings-", dir=directory)
 try:
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -3928,11 +3886,6 @@ finally:
         os.unlink(temporary)
 print(",".join(sorted(set(removed))))
 PY
-)" || { warn "Could not repair user-scope Claude hooks in $settings"; return 1; }
-  if [ -n "$result" ]; then
-    success "Removed unresolvable \$CLAUDE_PROJECT_DIR hook entries from $settings ($result)"
-    log "They were registered at user scope by an installer before #131 and failed in every project."
-  fi
 }
 
 # Resolve the directory Claude Code will expand $CLAUDE_PROJECT_DIR to, which is
@@ -3950,6 +3903,69 @@ claude_project_root() {
   # with `root="$(claude_project_root)"`, where a non-zero status would abort
   # the installer under `set -e` before it reached the skip path.
   return 0
+}
+
+claude_project_hook_scope_safe() {
+  local root="$1" config_dir="$1/.claude"
+  if [[ "$root" -ef "$HOME" || "$config_dir" == "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" \
+     || "$config_dir" -ef "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" ]]; then
+    warn "Skipping Claude Code project hooks: refusing to modify user-level Claude settings."
+    return 1
+  fi
+  local entry
+  for entry in "$config_dir" "$config_dir/hooks" "$config_dir/settings.json" \
+    "$config_dir/hooks/on-file-write.sh" "$config_dir/hooks/git_safety_guard.py"; do
+    if [[ -L "$entry" ]]; then
+      warn "Skipping Claude Code project hooks through symlink: $entry"
+      return 1
+    fi
+  done
+  return 0
+}
+
+uninstall_claude_project_hooks() {
+  local root config_dir script name result
+  root="$(claude_project_root)"
+  [[ -n "$root" ]] || return 0
+  root="$(cd -- "$root" && pwd -P)" || return 1
+  config_dir="$root/.claude"
+  claude_project_hook_scope_safe "$root" || return 0
+  [[ -d "$config_dir" ]] || return 0
+
+  local -a names=() markers
+  for name in on-file-write.sh git_safety_guard.py; do
+    script="$config_dir/hooks/$name"
+    if [[ -e "$script" ]]; then
+      case "$name" in
+        on-file-write.sh)
+          markers=(-e '# Ultimate Bug Scanner - Claude Code PostToolUse hook for Edit|Write|MultiEdit.'
+                   -e '# Ultimate Bug Scanner - Claude Code Hook')
+          ;;
+        git_safety_guard.py) markers=(-e 'Git/filesystem safety guard for Claude Code.') ;;
+      esac
+      if [[ ! -f "$script" ]] || ! head -n 12 "$script" | grep -Fxq "${markers[@]}"; then
+        warn "Keeping custom Claude Code hook: $script"
+        continue
+      fi
+    fi
+    names+=("$name")
+  done
+  [[ ${#names[@]} -gt 0 ]] || return 0
+  if [[ -f "$config_dir/settings.json" ]]; then
+    result="$(remove_generated_claude_hooks "$config_dir/settings.json" project "${names[@]}")" || {
+      warn "Could not read $config_dir/settings.json; keeping the Claude Code hooks for manual cleanup."
+      return 0
+    }
+    [[ -z "$result" ]] || success "Removed UBS project hook registrations: $result"
+  fi
+  for name in "${names[@]}"; do
+    script="$config_dir/hooks/$name"
+    if [[ -f "$script" ]]; then
+      rm -f -- "$script"
+      success "Removed $script"
+    fi
+  done
+  rmdir "$config_dir/hooks" "$config_dir" 2>/dev/null || true
 }
 
 setup_claude_code_hook() {
@@ -3982,19 +3998,7 @@ setup_claude_code_hook() {
 
   root="$(cd -- "$root" && pwd -P)" || return 1
   local config_dir="$root/.claude"
-  if [[ "$root" -ef "$HOME" || "$config_dir" == "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" \
-     || "$config_dir" -ef "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" ]]; then
-    warn "Skipping Claude Code project hooks: refusing to modify user-level Claude settings."
-    return 0
-  fi
-  local entry
-  for entry in "$config_dir" "$config_dir/hooks" "$config_dir/settings.json" \
-    "$config_dir/hooks/on-file-write.sh" "$config_dir/hooks/git_safety_guard.py"; do
-    if [[ -L "$entry" ]]; then
-      warn "Skipping Claude Code hook setup through symlink: $entry"
-      return 0
-    fi
-  done
+  claude_project_hook_scope_safe "$root" || return 0
   if dry_run_enabled; then
     log_dry_run "Would configure project hooks in $config_dir (legacy safety guard only when no DCG hook is registered)."
     return 0

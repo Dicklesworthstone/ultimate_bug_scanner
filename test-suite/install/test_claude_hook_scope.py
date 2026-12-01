@@ -106,6 +106,63 @@ setup_claude_code_hook
             self.assertFalse((self.home / ".claude").exists())
             self.assertFalse((nested / ".claude").exists())
 
+    def uninstall_hooks(self, cwd: Path) -> None:
+        text = INSTALLER.read_text(encoding="utf-8")
+        functions = text[text.index("claude_dcg_hook_registered() {"):text.index("append_agent_rule_block() {")]
+        script = "set -euo pipefail\nlog(){ :; }; warn(){ :; }; success(){ :; }\n" + functions
+        subprocess.run(["bash", "-c", script + "\nuninstall_claude_project_hooks\n"], cwd=cwd,
+                       env=self.env, capture_output=True, text=True, check=True, timeout=20)
+
+    def test_uninstall_uses_setup_root_and_removes_only_generated_commands(self) -> None:
+        nested = self.project / "nested"
+        decoy = nested / ".claude/hooks/on-file-write.sh"
+        decoy.parent.mkdir(parents=True)
+        decoy.write_text("custom nested hook")
+        custom = {"permissions": {}, "hooks": {
+            "PostToolUse": [command_hook("my-wrapper /opt/on-file-write.sh")],
+            "SessionStart": [command_hook('"$CLAUDE_PROJECT_DIR/.claude/hooks/on-file-write.sh"')]}}
+        path = self.project / ".claude/settings.json"
+        self.setup_hooks(nested)
+        hooks = path.parent / "hooks"
+        shutil.copyfile(ROOT / ".claude/hooks/git_safety_guard.py", hooks / "git_safety_guard.py")
+        data = self.settings()
+        for event, entries in custom["hooks"].items():
+            data["hooks"].setdefault(event, []).extend(entries)
+        data["permissions"] = {}
+        self.write_settings(path, data)
+        self.uninstall_hooks(nested)
+        self.assertFalse(hooks.exists())
+        self.assertEqual(self.settings(), custom)
+        self.assertEqual(decoy.read_text(), "custom nested hook")
+        before = path.read_bytes()
+        self.uninstall_hooks(nested)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_uninstall_keeps_custom_hook_and_its_registration(self) -> None:
+        self.setup_hooks(self.project)
+        hooks = self.project / ".claude/hooks"
+        guard = hooks / "git_safety_guard.py"
+        guard.write_text("# my project guard\n")
+        registered = self.settings()["hooks"]["PreToolUse"]
+        self.uninstall_hooks(self.project)
+        self.assertEqual(guard.read_text(), "# my project guard\n")
+        self.assertEqual(self.settings(), {"hooks": {"PreToolUse": registered}})
+        self.assertFalse((hooks / "on-file-write.sh").exists())
+
+    def test_uninstall_leaves_home_and_symlinked_project_configuration_untouched(self) -> None:
+        path = self.home / ".claude/settings.json"
+        original = self.write_settings(path, {"hooks": {"PostToolUse": [
+            command_hook('"$CLAUDE_PROJECT_DIR/.claude/hooks/on-file-write.sh"')]}})
+        hooks = path.parent / "hooks"
+        hooks.mkdir()
+        shutil.copyfile(ROOT / ".claude/hooks/on-file-write.sh", hooks / "on-file-write.sh")
+        self.git(self.home, "init", "-q")
+        (self.project / ".claude").symlink_to(path.parent, target_is_directory=True)
+        for cwd in (self.home, self.project):
+            self.uninstall_hooks(cwd)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertTrue((hooks / "on-file-write.sh").exists())
+
     def test_existing_user_scope_repair_is_preserved(self) -> None:
         settings = self.home / ".claude/settings.json"
         corrected = command_hook('"$HOME/.claude/hooks/on-file-write.sh"', "Edit|Write")

@@ -412,6 +412,8 @@ if run_tn:
     count = 0
     previews = []
     try:
+        from ubs_core.suppression import SourceSuppressions
+        suppressions = SourceSuppressions("typescript")
         with open(tn_raw_path, encoding="utf-8") as raw, open(sink_path, "a", encoding="utf-8") as sink:
             for line in raw:
                 issue = json.loads(line)
@@ -423,11 +425,13 @@ if run_tn:
                 rec = {"rule": "js.typescript.type-narrowing", "category_id": "js.typescript",
                        "severity": "warning", "suppressed": False, "path": issue["path"],
                        "line": issue["line"], "col": issue["col"], "message": issue["message"][:240]}
+                if suppressions.is_suppressed(rec["path"], rec["line"], rec["rule"]):
+                    continue
                 sink.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 count += 1
                 if as_text and len(previews) < 3:
                     previews.append(f"{rec['path']}:{rec['line']}:{rec['col']} → {rec['message']}")
-    except (OSError, ValueError) as exc:
+    except (ImportError, OSError, ValueError) as exc:
         narrowing_error = f"Type narrowing report is incomplete: {exc}"
     if tn_status and not narrowing_error:
         narrowing_error = f"Type narrowing analyzer exited {tn_status}; analysis is incomplete"

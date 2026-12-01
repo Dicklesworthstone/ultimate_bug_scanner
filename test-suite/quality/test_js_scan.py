@@ -581,6 +581,40 @@ class NarrowingReportIntegrationTests(unittest.TestCase):
                         for key in ("language", "files", "status", "module_error", "message", "extras"):
                             self.assertEqual(doc[key], metadata[key])
 
+
+    def test_inline_ignore_uses_the_narrowing_location_and_rule(self):
+        artifacts = REPO_ROOT / "test-suite" / "artifacts"
+        artifacts.mkdir(exist_ok=True)
+        project = Path(tempfile.mkdtemp(prefix="js-narrowing-ignore-", dir=artifacts))
+        rule = "js.typescript.type-narrowing"
+        uses = {
+            "ignored.ts": f"console.log(value.length); // ubs:ignore[{rule}]",
+            "different-rule.ts": "console.log(value.length); // ubs:ignore[js.debug.debugger]",
+            "string-literal.ts": f'console.log("ubs:ignore[{rule}]", value.length);',
+        }
+        for name, use in uses.items():
+            (project / name).write_text(
+                'function show(value: string | null) {\n'
+                '  if (!value) { console.warn("missing"); }\n'
+                f'  {use}\n}}\n', encoding="utf-8",
+            )
+        env = dict(os.environ, UBS_NO_CACHE="1", UBS_SKIP_TYPE_NARROWING="0")
+        for fmt in ("json", "sarif"):
+            with self.subTest(fmt=fmt):
+                run = subprocess.run(
+                    [str(REPO_ROOT / "modules/ubs-js.sh"), "--ci", f"--format={fmt}", str(project)],
+                    env=env, capture_output=True, text=True, timeout=60,
+                )
+                self.assertIn(run.returncode, (0, 1), run.stdout + run.stderr)
+                report = json.loads(run.stdout)
+                if fmt == "json":
+                    paths = [Path(r["path"]).name for r in report["findings"] if r["rule"] == rule]
+                    self.assertEqual(report["warning"], sum(r["severity"] == "warning" for r in report["findings"]))
+                else:
+                    paths = [r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"].rsplit("/", 1)[-1]
+                             for run_doc in report["runs"] for r in run_doc["results"] if r["ruleId"] == rule]
+                self.assertCountEqual(paths, ["different-rule.ts", "string-literal.ts"])
+
     def test_module_narrowing_obeys_manifest_and_skip(self):
         artifacts = REPO_ROOT / "test-suite" / "artifacts"
         artifacts.mkdir(exist_ok=True)

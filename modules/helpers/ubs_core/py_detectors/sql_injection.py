@@ -162,6 +162,7 @@ class SanitizerBindings:
         self.name_loads = {}
         self.direct_callees = set()
         self.literal_assignments = {}
+        self.facade_dependency_statements = []
         self.key_callbacks = set()
         self.predicate_callbacks = set()
         self.escaped_imports = set()
@@ -2012,6 +2013,9 @@ class SanitizerBindings:
         if self.budget[0] < 0:
             raise SQLFlowLimit('SQL binding budget exceeded; analysis is incomplete')
         self.scope_of[node] = scope
+        if isinstance(node, (ast.Return, ast.Assign, ast.AnnAssign, ast.AugAssign,
+                             ast.NamedExpr, ast.For, ast.AsyncFor)):
+            self.facade_dependency_statements.append(node)
         if isinstance(node, ast.Attribute):
             scope['references'].add(node.attr)
             scope['reflective'] |= node.attr in REFLECTIVE_LOOKUPS
@@ -7308,11 +7312,12 @@ class SQLInjectionAnalyzer(ast.NodeVisitor):
             return cache[cache_key]
         if 'facade_value_dependencies' not in self._ownership_syntax:
             assignments, returns, augmented = {}, {}, set()
-            # One charged pass over the existing lexical index. Rewalking
-            # every callee body at each opaque use exhausts the ordinary
-            # budget in interpreters with many local helper calls.
-            for statement, scope in bindings.scope_of.items():
+            # The binding walk already recorded the nodes that can define
+            # a returned value. Charge each candidate here without revisiting
+            # every token and expression in unrelated functions.
+            for statement in bindings.facade_dependency_statements:
                 self.step()
+                scope = bindings.scope_of[statement]
                 if isinstance(statement, ast.Return) and statement.value is not None:
                     returns.setdefault(scope['node'], []).append(statement.value)
                 if isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):

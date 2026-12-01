@@ -4313,6 +4313,25 @@ class SQLValueCaptureTests(unittest.TestCase):
                     detector.SQLFlowLimit, 'facade forwarding call.*incomplete'):
                 list(detector.find([path]))
 
+    def test_sql_facade_dependencies_do_not_revisit_unrelated_literals(self):
+        path = self.artifacts / 'facade-dependency-budget.py'
+        for size, budget in ((64, 260), (34_000, None)):
+            with self.subTest(size=size):
+                catalogue = '7,' * size
+                path.write_text(
+                    'QUERY = "SELECT value FROM records"\n'
+                    'def catalogue():\n'
+                    f'    return ({catalogue})\n'
+                    'def execute(items):\n'
+                    '    return len(items)\n'
+                    'def route(items):\n'
+                    '    return execute(items)\n'
+                    'def actual(cur, user):\n'
+                    '    cur.execute("SELECT value FROM records WHERE value=" + user)\n',
+                    encoding='utf-8')
+                findings = list(detector.find([path], max_steps=budget))
+                self.assertEqual([(row[0], row[2]) for row in findings], [(CRITICAL, 9)])
+
     def test_sql_facade_builder_completion_keeps_unresolved_return_dependencies(self):
         prefix = ('from backend import dispatch\ndef inner(value):\n'
                   '    query = "SELECT 1"\n    for item in (value,):\n'

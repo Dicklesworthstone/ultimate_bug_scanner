@@ -18,7 +18,7 @@ set -Eeuo pipefail
 
 # Shared primitives (bead A1): locale export, json_escape, format contract,
 # NUL-safe file listing. Shipped and checksum-verified next to the modules.
-UBS_LIB_CHECKSUM="8522f46a9126fdd005fba03f8ca285435be993b8cc46dd5b8a2746616518c1c6"
+UBS_LIB_CHECKSUM="dd4a084fbb0dcd534d968cab50db68007f2925792f2cf24b4016fb3458c1f84e"
 UBS_MODULE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -n "${UBS_VERIFIED_ASSET_DIR:-}" ]]; then
   if [[ -f "${UBS_VERIFIED_ASSET_DIR}/lib/ubs-common.sh" ]]; then
@@ -237,7 +237,7 @@ Options:
   --report-json=FILE      Also write a machine-readable JSON findings report to FILE
   --python-pattern-counts=FILE
                          Export unthresholded per-file Python pattern counts as JSON
-  --max-samples=N         Cap code samples per finding in the JSON report (default: 3)
+  --max-samples=N         Cap JSON code samples per finding (default: 3; 0 omits samples)
   --max-detailed=N        Cap number of detailed code samples (default: $MAX_DETAILED)
   -h, --help              Show help
 Env:
@@ -286,7 +286,12 @@ while [[ $# -gt 0 ]]; do
         echo "ERROR: --python-pattern-counts requires a nonempty file path" >&2; exit 2
       fi
       PYTHON_PATTERN_COUNTS="$2"; shift 2;;
-    --max-samples=*) MAX_JSON_SAMPLES="${1#*=}"; shift;;
+    --max-samples=*)
+      MAX_JSON_SAMPLES="${1#*=}"
+      if ! [[ "$MAX_JSON_SAMPLES" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: --max-samples must be a nonnegative integer" >&2; exit 2
+      fi
+      shift;;
     --max-detailed=*) MAX_DETAILED="${1#*=}"; shift;;
     --files-from=*) FILES_FROM="${1#*=}"; shift;;
     --files-from)   FILES_FROM="${2:-}"; shift 2;;
@@ -511,7 +516,7 @@ run_pip_audit_py() {
     BASH_COMPAT="${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"
   fi
   PYTHONPATH="$helpers_dir${PYTHONPATH:+:$PYTHONPATH}" python3 - \
-    "$sink" "$PROJECT_DIR" "$UV_TIMEOUT" "$summary" "${command_args[@]}" <<'PYAUDIT'
+    "$sink" "$PROJECT_DIR" "$UV_TIMEOUT" "$summary" "$MAX_JSON_SAMPLES" "${command_args[@]}" <<'PYAUDIT'
 import json
 from pathlib import Path
 import sys
@@ -519,7 +524,7 @@ from ubs_core.external_tools import scan_python_audit
 from ubs_core.io import read_ndjson
 from ubs_core.py_scan import _legacy_report
 
-sink_path, project, timeout, summary_path, *command = sys.argv[1:]
+sink_path, project, timeout, summary_path, max_samples, *command = sys.argv[1:]
 errors = []
 try:
     with open(sink_path, "a", encoding="utf-8") as sink:
@@ -533,7 +538,7 @@ try:
         for record in records:
             counts[record["severity"]] += 1
         doc.update(counts)
-        doc["report"] = _legacy_report(records, doc.get("version", ""))
+        doc["report"] = _legacy_report(records, doc.get("version", ""), int(max_samples))
         doc["findings"] = doc["report"]["findings"]
         doc.setdefault("extras", {}).setdefault("external_tools", []).append(outcome)
         if errors:
@@ -566,7 +571,7 @@ run_system_or_uv_tool() {
 }
 
 # Silence options unused in contract-v2 for shellcheck
-: "$VERBOSE" "$DETAIL_LIMIT" "$JOBS" "$MAX_JSON_SAMPLES" "$USER_RULE_DIR" "$QUIET" "$CI_MODE" "$USE_COLOR"
+: "$VERBOSE" "$DETAIL_LIMIT" "$JOBS" "$USER_RULE_DIR" "$QUIET" "$CI_MODE" "$USE_COLOR"
 : "$BASELINE" "$MAX_FILE_SIZE" "$MAX_DETAILED" "$TIMEOUT_SECONDS" "$CROSS" "$WARN" "$FIRE"
 : "${SCRIPT_DIR}" "${PROJECT_DIR}" "${OUTPUT_FILE:-}" "${SOURCE_PROJECT_DIR:-}"
 
@@ -906,7 +911,8 @@ run_contract_v2_py(){
     done
     v2_skip="${SKIP_CATEGORIES:+$SKIP_CATEGORIES,}$keep"
   fi
-  local -a scan_args=(--files-from "$list_file" --sink "$sink" --project-dir "$PROJECT_DIR")
+  local -a scan_args=(--files-from "$list_file" --sink "$sink" --project-dir "$PROJECT_DIR"
+                      --max-samples "$MAX_JSON_SAMPLES")
   if [[ -n "$PYTHON_PATTERN_COUNTS" ]]; then
     pattern_counts_out="$(mktemp 2>/dev/null || mktemp -t ubs-pyv2-counts.XXXXXX)" || {
       echo "ERROR: cannot allocate the requested Python pattern count export" >&2; return 2;

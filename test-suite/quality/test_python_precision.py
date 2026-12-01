@@ -1545,6 +1545,46 @@ class NdjsonReaderTests(unittest.TestCase):
 
 
 class PythonPreviewOrderTests(unittest.TestCase):
+    def test_module_json_sample_limit_preserves_counts_and_complete_evidence(self) -> None:
+        rule = "py.security.sql-injection"
+        with tempfile.TemporaryDirectory(prefix="ubs_python_sample_cap_") as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            (project / "queries.py").write_text(
+                'def read(cursor, value):\n' + '    cursor.execute(f"SELECT {value}")\n' * 4,
+                encoding="utf-8",
+            )
+            env = {**os.environ, "UBS_NO_CACHE": "1", "UBS_NO_AUTO_UPDATE": "1",
+                   "PYTHONDONTWRITEBYTECODE": "1", "XDG_CACHE_HOME": str(root / "cache")}
+            skip = "--skip=" + ",".join(str(n) for n in range(1, 24) if n not in (7, 20))
+            # The optional audit rerenders the entire JSON summary, even when
+            # the source tree has no dependency manifests and no tool runs.
+            for partial in (False, True):
+                if partial:
+                    (project / "broken.py").write_text("def (\n", encoding="utf-8")
+                for limit, audit in ((0, False), (1, False), (10, True)):
+                    with self.subTest(partial=partial, limit=limit, audit=audit):
+                        summary, sink = root / "summary.json", root / "records.ndjson"
+                        result = subprocess.run(
+                            ["bash", str(REPO_ROOT / "modules/ubs-python.sh"), "--ci", "--format=json",
+                             "--uv-tools=pip-audit" if audit else "--no-uv", skip, f"--max-samples={limit}",
+                             f"--summary-json={summary}", f"--report-json={sink}", str(project)],
+                            cwd=root, env=env, capture_output=True, text=True, timeout=90,
+                        )
+                        self.assertEqual(result.returncode, 2 if partial else 1, result.stderr)
+                        doc = json.loads(result.stdout)
+                        self.assertEqual(doc, json.loads(summary.read_text(encoding="utf-8")))
+                        self.assertEqual(doc["status"], "partial" if partial else "ok")
+                        self.assertEqual(doc["findings"], doc["report"]["findings"])
+                        finding = next(f for f in doc["findings"] if f["rule_id"] == rule)
+                        self.assertEqual(finding["count"], 4)
+                        self.assertEqual([s["line"] for s in finding["samples"]], [2, 3, 4, 5][:limit])
+                        self.assertEqual(sorted(r["line"] for r in read_ndjson(sink) if r["rule"] == rule),
+                                         [2, 3, 4, 5])
+                        if audit:
+                            self.assertEqual(doc["extras"]["external_tools"][0]["status"], "skipped")
+
     def test_real_scan_preview_sites_survive_input_order_and_parallelism(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ubs_python_previews_") as tmp:
             root = Path(tmp)

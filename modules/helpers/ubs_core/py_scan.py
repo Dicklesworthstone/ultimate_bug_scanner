@@ -1095,12 +1095,12 @@ def _sample_code(path: str, line_no: int) -> str:
     return ""
 
 
-def _legacy_report(records: list[dict], version: str) -> dict:
+def _legacy_report(records: list[dict], version: str, max_samples: int = 3) -> dict:
     """Legacy --report-json payload (issue-64): per-rule aggregated findings
-    with severity/count/title/description and up to 3 code samples."""
+    with severity/count/title/description and a bounded preview of code samples."""
     by_rule: dict[str, list[dict]] = {}
     # File discovery and parallel detectors need not finish in source order.
-    # Select previews from a stable ordering before the three-sample cap;
+    # Select previews from a stable ordering before the requested cap;
     # changing Git provenance or cache warmth must not change their sites.
     for rec in sorted(records, key=lambda record: (
         str(record.get("rule", "")),
@@ -1114,7 +1114,7 @@ def _legacy_report(records: list[dict], version: str) -> dict:
     for rule, recs in by_rule.items():
         first = recs[0]
         samples = []
-        for rec in recs[:3]:
+        for rec in recs[:max_samples]:
             samples.append({
                 "file": rec.get("path", ""),
                 "line": int(rec.get("line", 0) or 0),
@@ -1228,6 +1228,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ast-rule-dir", default="", help="consolidated ast-grep rule dir (sgconfig-*.yml + manifest.json)")
     parser.add_argument("--text-out", default="", help="write the legacy-format text report here")
     parser.add_argument("--json-out", default="", help="write the UBS summary JSON document here")
+    parser.add_argument("--max-samples", type=int, default=3, help="maximum JSON samples per rule")
     parser.add_argument("--pattern-counts-out", default="",
                         help="write unthresholded per-file Python pattern counts as JSON")
     parser.add_argument("--project", default="", help="project path recorded in the json summary")
@@ -1238,6 +1239,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--enable-new-analyzers", action="store_true",
                         help="run analyzers with no legacy counterpart (python.narrowing)")
     args = parser.parse_args(argv)
+    if args.max_samples < 0:
+        parser.error("--max-samples must be a nonnegative integer")
 
     if args.files_from in ("-", ""):
         data = sys.stdin.buffer.read()
@@ -1432,7 +1435,7 @@ def main(argv: list[str] | None = None) -> int:
         records = read_ndjson(args.sink)
         import datetime
 
-        legacy_findings = _legacy_report(records, args.version)["findings"]
+        legacy_findings = _legacy_report(records, args.version, args.max_samples)["findings"]
         doc = {
             "language": "python",
             "project": args.project or args.project_dir,

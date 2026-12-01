@@ -433,6 +433,56 @@ HASH_STORE_CASES = (
         slots.store(:target, choose_value(slots))
         File.read(slots[:target])
         File.read(slots[:other])''', (8,)),
+    Case('hash_compose_copy_precedence', PATH, '''
+        first = {name: params[:path], other: 'fixed.txt'}
+        copy = first.merge({other: params[:other]}, {name: 'fixed.txt'})
+        File.read(copy[:name])
+        File.read(copy[:other])
+        File.read(first[:name])
+        File.read(first[:other])''', (4, 5)),
+    Case('hash_compose_shallow_value', PATH, '''
+        name = 'fixed.txt'
+        original = {name: name}
+        copy = original.merge({})
+        copy[:name].replace(params[:path])
+        File.read(original[:name])
+        copy.store(:name, 'local.txt')
+        File.read(copy[:name])
+        File.read(original[:name])''', (5, 8)),
+    Case('hash_compose_bang_returns_receiver', PATH, '''
+        original = {name: params[:path]}
+        alias_map = original
+        updated = alias_map.merge!({name: 'fixed.txt', other: params[:other]})
+        File.read(original[:name])
+        File.read(original[:other])
+        updated[:other] = 'local.txt'
+        File.read(alias_map[:other])''', (5,)),
+    Case('hash_compose_update_keywords', PATH, '''
+        name = params[:path]
+        original = {other: params[:other]}
+        original.update(name:, other: 'fixed.txt')
+        File.read(original[:name])
+        File.read(original[:other])''', (4,)),
+    Case('hash_compose_replace_in_helper', PATH, '''
+        def exchange(old, fresh)
+          old.replace(fresh)
+        end
+        old = {discard: params[:other], name: 'fixed.txt'}
+        fresh = {name: params[:path]}
+        alias_map = exchange(old, fresh)
+        File.read(old.fetch(:discard, 'fixed.txt'))
+        File.read(alias_map[:name])
+        fresh[:name] = 'local.txt'
+        File.read(old[:name])''', (8, 10)),
+    Case('hash_compose_later_argument_mutation', PATH, '''
+        def update_first(first)
+          first[:name] = params[:path]
+          {other: 'fixed.txt'}
+        end
+        first = {name: 'fixed.txt'}
+        result = {}.merge(first, update_first(first))
+        File.read(result[:name])
+        File.read(result[:other])''', (7,)),
 )
 HASH_STORE_BY_NAME = {case.name: case for case in HASH_STORE_CASES}
 HASH_STORE_RUNTIME_VALUES = {
@@ -463,8 +513,69 @@ HASH_STORE_RUNTIME_VALUES = {
     'hash_store_keys_are_not_values': ['target', '../outside.txt'],
     'hash_store_string_key_capture': ['../outside.txt', 'fixed.txt'],
     'hash_store_argument_effect_on_other_entry': ['fixed.txt', '../outside.txt'],
+    'hash_compose_copy_precedence': ['fixed.txt', '../other.txt', '../outside.txt', 'fixed.txt'],
+    'hash_compose_shallow_value': ['../outside.txt', 'local.txt', '../outside.txt'],
+    'hash_compose_bang_returns_receiver': ['fixed.txt', '../other.txt', 'local.txt'],
+    'hash_compose_update_keywords': ['../outside.txt', 'fixed.txt'],
+    'hash_compose_replace_in_helper': ['fixed.txt', '../outside.txt', '../outside.txt'],
+    'hash_compose_later_argument_mutation': ['../outside.txt', 'fixed.txt'],
 }
 HASH_STORE_BOUNDARIES = (
+    ('hash_compose_conflict_callback', '''
+        slots = {name: 'old.txt'}
+        slots.merge!({name: 'new.txt'}) do |key, old, fresh|
+          params[:path]
+        end
+        File.read(slots[:name])'''),
+    ('hash_compose_operand_coercion', '''
+        class Fields
+          def to_hash
+            {name: params[:path]}
+          end
+        end
+        slots = {name: 'old.txt'}
+        slots.update(Fields.new)
+        File.read(slots[:name])'''),
+    ('hash_compose_mixed_coercion', '''
+        class Fields
+          def to_hash
+            {name: params[:path]}
+          end
+        end
+        donor = {name: 'fixed.txt'}
+        if params[:choose]
+          donor = Fields.new
+        end
+        slots = {}
+        slots.update(donor)
+        File.read(slots[:name])'''),
+    ('hash_compose_mixed_nil', '''
+        donor = {name: 'fixed.txt', optional: nil}
+        if params[:choose]
+          donor = nil
+        end
+        slots = {name: params[:path]}
+        begin
+          slots.replace(donor)
+        rescue TypeError
+          File.read(slots[:name])
+        end'''),
+    ('hash_compose_frozen_write', '''
+        slots = {name: 'old.txt'}.freeze
+        begin
+          slots.update({name: params[:path]})
+        rescue FrozenError
+          File.read(slots[:name])
+        end'''),
+    ('hash_compose_override', '''
+        class Hash
+          def merge(other)
+            {name: params[:path]}
+          end
+        end
+        slots = {}
+        picked = slots.merge({name: 'old.txt'})
+        File.read(picked[:name])'''),
     ('hash_store_unknown_key', '''
         slots = {}
         result = slots.store(params[:key], 'fixed.txt')
@@ -4984,6 +5095,12 @@ STDOUT.write(JSON.generate($observed))
                             ('hash_store_branch_write', ['fixed.txt']),
                             ('hash_store_branch_clean_overwrites', ['right.txt'])))
         boundary_values = {
+            'hash_compose_conflict_callback': ['../before.txt', '../outside.txt'],
+            'hash_compose_operand_coercion': ['../before.txt', '../outside.txt'],
+            'hash_compose_mixed_coercion': ['../before.txt', '../outside.txt'],
+            'hash_compose_mixed_nil': ['../before.txt', '../outside.txt'],
+            'hash_compose_frozen_write': ['../before.txt', 'old.txt'],
+            'hash_compose_override': ['../before.txt', '../outside.txt'],
             'hash_store_unknown_key': ['../before.txt', 'fixed.txt'],
             'hash_store_unknown_receiver': ['../before.txt', 'fixed.txt'],
             'hash_store_custom_key_protocol': ['../before.txt'],
@@ -5117,7 +5234,8 @@ class RubyPublicTests(LoggedCase):
             'indexed_assignment_key_injects_rhs', 'indexed_assignment_key_cleans_rhs',
             'indexed_assignment_key_precedes_rhs_helper_sink',
             'indexed_assignment_key_raises_before_rhs'))
-        boundary_name, boundary_body = HASH_STORE_BOUNDARIES[0]
+        boundary_name, boundary_body = next(case for case in HASH_STORE_BOUNDARIES
+                                            if case[0] == 'hash_store_unknown_key')
         cases.append(Case(boundary_name, PATH, 'File.read(params[:prior])\n'
                           + textwrap.dedent(boundary_body).strip('\n') + '\n', (1,)))
         for case in cases:

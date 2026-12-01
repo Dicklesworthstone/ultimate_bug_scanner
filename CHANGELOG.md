@@ -10,6 +10,10 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Track per-key values and aliases through native Ruby `Hash#merge`,
+  `merge!`, `update` and `replace`. Report incomplete analysis when a branch
+  can supply a custom conversion or a non-Hash operand.
+
 - Trace Python’s original interpreter arguments and environment-derived
   executable search paths. An explicit mapping supplied to `os.get_exec_path`
   contributes its own values independently of the process environment.

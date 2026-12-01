@@ -105,6 +105,8 @@ REQUEST_VALUE_METHODS = frozenset({
 })
 REQUEST_MAP_SHAPES = frozenset({'request-params', 'request-headers', 'environment'})
 REQUEST_MAP_ITERATORS = frozenset({'each', 'each_pair', 'each_value', 'each_key'})
+HASH_COMPOSITION = frozenset({'merge', 'merge!', 'update', 'replace'})
+FOLLOWING_BLOCK = re.compile(r'\s*(?:\{|do\b|\\)')
 # ActiveRecord::ConnectionAdapters::DatabaseStatements: query text is the
 # first positional operand, independently of log names and value bindings.
 SQL_CONNECTION_ARITIES = {
@@ -1500,6 +1502,10 @@ class RubyEngine:
         tags = frozenset({'hash-layout-exact'}) | (frozenset({'hash-frozen'}) if frozen else frozenset())
         if not header_mapping:
             tags |= frozenset({'hash-header-unknown'})
+        # Keep aggregate member facts distinct from another possible receiver
+        # or operand. A Hash and an implicit to_hash object can meet at a CFG
+        # join even when only the Hash has an allocation trace.
+        members = retag(members, add=frozenset({'hash-entry-content'}))
         return join(members, shape('ruby-hash', identity[1]),
                     frozenset({Trace('object', identity), Trace('hash-layout', (identity, tuple(entries)), tags=tags)}))
 
@@ -1920,7 +1926,10 @@ class RubyEngine:
 
     def argument(self, tokens, state, depth):
         if len(tokens) >= 2 and tokens[0].kind == 'code' and tokens[1].value == ':' and re.fullmatch(r'[A-Za-z_]\w*', tokens[0].value):
-            return join(self.expression(tokens[2:], state, depth), frozenset({Trace('keyword', (tokens[0].value,))}))
+            # Ruby's omitted keyword value (`name:`) reads the binding at
+            # this argument position, before evaluation of later arguments.
+            return join(self.expression(tokens[2:] or tokens[:1], state, depth),
+                        frozenset({Trace('keyword', (tokens[0].value,))}))
         if self.policy in {'header', 'redirect'} and len(split_tokens(tokens, {'=>'})) == 2:
             return retag(self.header_mapping(tokens, state, depth), add=frozenset({'header-map-implicit'}))
         if tokens and tokens[0].value in {'*', '**', '&'}:
@@ -2441,7 +2450,7 @@ class RubyEngine:
                                                 frozen='hash-frozen' in layout.tags, header_mapping=False))
         return output if touched else None
 
-    def native_hash_call(self, name, receiver, arguments, token, state):
+    def native_hash_call(self, name, receiver, arguments, token, state, composition_site=None):
         method = name.rsplit('.', 1)[-1]
         roots = {trace.key[0] for trace in receiver if trace.kind == 'object'}
         if 'hash' not in roots:
@@ -2474,6 +2483,11 @@ class RubyEngine:
                     else frozenset(trace for trace in self.elements(receiver) if trace.kind != 'hash-layout'))
         if len(layouts) > 16:
             raise AnalysisLimit('Ruby Hash layout alternative limit exceeded; analysis is incomplete')
+        if method in HASH_COMPOSITION:
+            if composition_site is None:
+                incomplete('composition needs a direct call without a conflict block', writing=method != 'merge')
+                return CLEAN
+            return self.compose_hash(method, receiver, layouts, arguments, composition_site, state, incomplete)
         if any(trace.kind == 'keyword' for argument in arguments for trace in argument):
             incomplete('native arguments require positional binding', writing=True)
             return CLEAN
@@ -2513,6 +2527,68 @@ class RubyEngine:
                           arguments[1] if method == 'fetch' and arity == 2 else constant('nil', 'code'))
                           for layout in layouts))
         return self.native_hash_projection(method, receiver, arguments, token, state, layouts, incomplete)
+
+    def compose_hash(self, method, receiver, layouts, arguments, site, state, incomplete):
+        """Compose exact, shallow Hash storage in Ruby's argument order."""
+        writing = method != 'merge'
+        owners = (('Hash',), ('Object',), ('Kernel',))
+        if any(owner in self.process_mixin_scopes or (owner, False, method) in self.parser.aliases
+               for owner in owners):
+            incomplete('composition dispatch needs alias or mixin resolution', writing=writing)
+            return CLEAN
+        if writing and any('hash-frozen' in layout.tags for layout in layouts):
+            incomplete('composition targets a frozen receiver')
+            return CLEAN
+        def only_hash(value):
+            return all(trace.kind in {'object', 'hash-layout'}
+                       or 'hash-entry-content' in trace.tags
+                       or trace.kind == 'shape' and trace.key[0] == 'ruby-hash'
+                       for trace in value)
+
+        if not only_hash(receiver):
+            incomplete('composition receiver has non-Hash alternatives', writing=writing)
+            return CLEAN
+        operands, keywords = [], {}
+        for argument in arguments:
+            labels = [trace for trace in argument if trace.kind == 'keyword']
+            if labels:
+                value = argument.difference(labels)
+                if len(labels) != 1 or has_shape(value, 'ruby-hash'):
+                    incomplete('keyword values require resolved shallow storage', writing=writing)
+                    return CLEAN
+                keywords['symbol', labels[0].key[0]] = value
+            else:
+                source = self.hash_layouts(argument)
+                if source is None or not only_hash(argument) or keywords:
+                    incomplete('composition operand requires native Hash storage', writing=writing)
+                    return CLEAN
+                operands.append([layout.key[1] for layout in source])
+        if keywords:
+            if not self.native_guard_available((site,), ('Symbol',), 'hash', 'eql?'):
+                incomplete('keyword key protocol is overridden', writing=writing)
+                return CLEAN
+            operands.append([tuple(keywords.items())])
+        if method == 'replace' and len(operands) != 1:
+            incomplete('replace requires exactly one Hash', writing=True)
+            return CLEAN
+
+        choices = [(layout.key[0], () if method == 'replace' else layout.key[1]) for layout in layouts]
+        for alternatives in operands:
+            if len(choices) * len(alternatives) > 16:
+                raise AnalysisLimit('Ruby Hash composition alternative limit exceeded; analysis is incomplete')
+            combined = []
+            for identity, previous in choices:
+                for incoming in alternatives:
+                    self.budget.spend(1 + len(previous) + len(incoming))
+                    entries = dict(previous)
+                    entries.update(incoming)
+                    if len(entries) > 64:
+                        raise AnalysisLimit('Ruby Hash entry limit exceeded; analysis is incomplete')
+                    combined.append((identity, tuple(entries.items())))
+            choices = combined
+        result = join(*(self.hash_fact(identity if writing else ('hash', site.start, ()), entries,
+                                       header_mapping=False) for identity, entries in choices))
+        return self.hash_update(receiver, result, state) if writing else result
 
     def native_hash_projection(self, method, receiver, arguments, token, state, layouts, incomplete):
         if method in {'keys', 'values'} and not arguments:
@@ -2866,7 +2942,7 @@ class RubyEngine:
             return self.fresh(value, 'pathname', token.start)
         return None
 
-    def call(self, name, receiver, arguments, token, state):
+    def call(self, name, receiver, arguments, token, state, *, composition_site=None):
         self.budget.spend()
         process_arguments = arguments.snapshots if isinstance(arguments, RubyCallArguments) else arguments
         if '.' not in name and self.function.singleton and self.function.owner in NATIVE_INPUT_CONSTANTS:
@@ -3055,7 +3131,7 @@ class RubyEngine:
                 for argument in arguments:
                     if any(trace.kind == 'keyword' and trace.key == ('filename',) for trace in argument):
                         self.record(token.start, argument, name)
-        hash_result = self.native_hash_call(name, receiver, arguments, token, state)
+        hash_result = self.native_hash_call(name, receiver, arguments, token, state, composition_site)
         if hash_result is not None:
             return hash_result
         pathname_result = self.pathname_call(method, receiver, arguments, token)
@@ -3418,10 +3494,17 @@ class RubyEngine:
                     # reference, including a receiver returned by a helper.
                     capture = f'@call-receiver:{depth}:{member.start}'
                     state[capture] = atom
+                    composition_site = None
                     try:
                         arguments = []
                         if cursor < len(tokens) and tokens[cursor].value == '(':
                             end = closing_token(tokens, cursor)
+                            # The statement parser separates a trailing block
+                            # from its call. A conflict block can replace any
+                            # winning value, so require its proven absence.
+                            if member.value in HASH_COMPOSITION and not FOLLOWING_BLOCK.match(
+                                    self.text, tokens[end].end):
+                                composition_site = member
                             arguments = self.call_arguments(tokens[cursor + 1:end], state, depth + 1)
                             cursor = end + 1
                         elif cursor < len(tokens) and tokens[cursor].value not in {'.', '&.', '[', ',', ')', ']', '}'}:
@@ -3433,7 +3516,7 @@ class RubyEngine:
                     if member.value in {'filename', 'original_filename'} and self.policy == 'path':
                         atom = self.source(token.start, name)
                     else:
-                        atom = self.call(name, atom, arguments, token, state)
+                        atom = self.call(name, atom, arguments, token, state, composition_site=composition_site)
                 else:
                     break
             value = join(value, atom)

@@ -344,9 +344,12 @@ class FindingsMergeTests(unittest.TestCase):
                 sys.setprofile(previous_profile)
             self.assertEqual(reads, [f"source{i}.rs" for i in [*range(10), 0]])
             findings = self.read_report(combined)["findings"]
-            self.assertEqual([f["line"] for f in findings[-4:]], [100, 1, 0, -1])
-            expected_statements = ["_ID_ _ID_", "_ID_ _ID_", "_ID_._ID_", "_ID_._ID_"]
-            for finding, statement, ordinal in zip(findings[-4:], expected_statements, [0, 0, 0, 1]):
+            fallbacks = [f for f in findings if f["file"] == "absent.rs" or f["line"] != 1]
+            self.assertEqual([(f["file"], f["line"]) for f in fallbacks], [
+                ("absent.rs", 1), ("source0.rs", -1), ("source0.rs", 0), ("source0.rs", 100),
+            ])
+            expected_statements = ["_ID_ _ID_", "_ID_._ID_", "_ID_._ID_", "_ID_ _ID_"]
+            for finding, statement, ordinal in zip(fallbacks, expected_statements, [0, 1, 0, 0]):
                 normalized_path = Path(finding["file"]).name
                 expected = hashlib.sha256(
                     f"rust.test\x1f{normalized_path}\x1f{statement}\x1f{ordinal}".encode()
@@ -382,8 +385,8 @@ class FindingsMergeTests(unittest.TestCase):
                             ("src/deleted.py", "_ID_ = 2", 0), ("src/linked.py", "_ID_ = 3", 0),
                             ("src/unscanned.py", "_ID_ _ID_", 0),
                         ]]
-            self.assertEqual([f["fingerprint"] for f in findings], expected)
-            self.assertEqual([f["file"] for f in findings], paths)
+            self.assertEqual([(f["file"], f["fingerprint"]) for f in findings],
+                             sorted(zip(paths, expected)))
 
     def test_ordinal_spill_preserves_duplicates_before_and_after_baseline_filter(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ubs-fm-ordinals-") as tmp:
@@ -416,6 +419,66 @@ class FindingsMergeTests(unittest.TestCase):
             doc = self.read_report(combined)
             self.assertEqual([f["fingerprint"] for f in doc["findings"]], expected[4200:])
             self.assertEqual(doc["totals"]["warning"], 5)
+
+    def test_publication_orders_parallel_files_across_renderers_and_baseline_refresh(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ubs-fm-order-") as tmp:
+            root = Path(tmp)
+            sink = root / "python.findings.json"
+            combined = root / "combined.json"
+            baseline = root / "baseline.json"
+            full = root / "full.json"
+
+            def record(path, line, rule, col=1):
+                return {"path": path, "line": line, "col": col, "rule": rule, "message": rule}
+
+            first = [record("a.py", 10, "py.b"), record("a.py", 2, "py.z"),
+                     record("a.py", 10, "py.a", 9), record("a.py", 10, "py.a", 3),
+                     record("a.py", 10, "py.a", 3)]
+            last = [record("z.py", 10**20, "py.b")]
+            js = record("middle.js", 2, "js.a")
+            (root / "js.findings.json").write_text(json.dumps(js) + "\n", encoding="utf-8")
+            totals = {"warning": 7, "critical": 0, "info": 0}
+            summary = json.dumps({"scanners": [{"language": "js", **totals, "warning": 1},
+                                               {"language": "python", **totals, "warning": 6}],
+                                  "totals": totals})
+            expected = [first[1], first[3], first[4], first[2], first[0], js, last[0]]
+            canonical = None
+            for records in (last + first, first + last):
+                sink.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+                combined.write_text(summary, encoding="utf-8")
+                self.assertEqual(merge(root, combined), 7)
+                report = self.read_report(combined)
+                findings = report["findings"]
+                self.assertEqual([(f["file"], f["line"], f["rule_id"], f["col"]) for f in findings],
+                                 [(r["path"], r["line"], r["rule"], r["col"]) for r in expected])
+                if canonical is None:
+                    canonical = findings
+                self.assertEqual(findings, canonical)
+                self.assertNotEqual(findings[1]["fingerprint"], findings[2]["fingerprint"])
+                runs = to_sarif(report)["runs"]
+                py_results = next(run["results"] for run in runs if run["tool"]["driver"]["name"] == "ubs-python")
+                self.assertEqual([r["partialFingerprints"]["ubs/v1"] for r in py_results],
+                                 [f["fingerprint"] for f in findings if f["lang"] == "python"])
+                baseline.write_text(json.dumps({"findings": findings[1:2]}), encoding="utf-8")
+                combined.write_text(summary, encoding="utf-8")
+                self.assertEqual(merge(root, combined, baseline_path=baseline, new_only=True,
+                                       full_snapshot=full), 6)
+                self.assertEqual(self.read_report(combined)["findings"], findings[:1] + findings[2:])
+                self.assertEqual(self.read_report(full)["findings"], findings)
+
+    def test_position_order_accepts_coordinates_outside_sqlite_integer_range(self) -> None:
+        coordinates = [-2**256, -2**63 - 1, -129, -128, -1, 0, 1, 127, 128,
+                       255, 256, 2**63, 2**256]
+        with tempfile.TemporaryDirectory(prefix="ubs-fm-positions-") as tmp:
+            root = Path(tmp)
+            sink = root / "python.findings.json"
+            combined = root / "combined.json"
+            combined.write_text(json.dumps(SUMMARY_DOC), encoding="utf-8")
+            sink.write_text("".join(
+                json.dumps({"path": "missing.py", "line": value, "rule": "py.position"}) + "\n"
+                for value in reversed(coordinates)), encoding="utf-8")
+            self.assertEqual(merge(root, combined), len(coordinates))
+            self.assertEqual([f["line"] for f in self.read_report(combined)["findings"]], coordinates)
 
     def test_read_validation_and_publish_failures_preserve_original_summary(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ubs-fm-atomic-") as tmp:
@@ -846,13 +909,13 @@ class FindingsMergeTests(unittest.TestCase):
             self.assertEqual(merge(root, combined, project_dir=root), 2)
             source_findings = self.read_report(combined)["findings"]
             self.assertEqual([finding["rule_id"] for finding in source_findings],
-                             ["swift.concurrency.task-usages", "swift.packaging.no-manifest"])
+                             ["swift.packaging.no-manifest", "swift.concurrency.task-usages"])
             self.assertNotIn(nonmatching[0]["fingerprint"],
                              {finding["fingerprint"] for finding in source_findings})
             check_new_only("source plus note, empty", [], source_findings, 1)
             check_new_only("source plus note, nonmatching", nonmatching, source_findings, 1)
-            check_new_only("old notes, new Task", note_findings, source_findings[:1], 1)
-            check_new_only("known Task, new note", source_findings[:1], source_findings[1:], 0)
+            check_new_only("old notes, new Task", note_findings, source_findings[1:], 1)
+            check_new_only("known Task, new note", source_findings[1:], source_findings[:1], 0)
 
     def test_real_swift_project_aggregates_preserve_severity_and_new_only_counts(self) -> None:
         from ubs_core.swift_patterns.foundations import PATTERNS, _unawaited_async

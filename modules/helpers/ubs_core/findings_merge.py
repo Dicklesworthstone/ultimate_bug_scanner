@@ -19,7 +19,7 @@ import os
 import re
 import sqlite3
 from collections.abc import Callable, Iterator
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import lru_cache
@@ -348,7 +348,7 @@ def _open_spill_database(prefix: str) -> tuple[sqlite3.Connection, bool]:
 
     PERSIST retains the rollback journal; MEMORY temp storage prevents hidden
     disposable sort/materialization files. The ledger queries below are all
-    single-row primary-key operations, so that setting does not move the
+    primary-key lookups or ordered index scans, so that setting does not move the
     ledger into memory or replace the bounded disk-backed page cache.
     """
     if not keep_temp_enabled():
@@ -733,6 +733,41 @@ def _normalize(
     return normalized
 
 
+def _position_key(value: int) -> bytes:
+    """Encode an arbitrary-size coordinate in numeric order for SQLite BLOB comparison."""
+    width = (value.bit_length() + 8) // 8
+    # Longer negative integers come first, then shorter negatives, then
+    # positives in increasing width. Within each width, big-endian signed
+    # bytes already preserve order. The 4-byte prefix covers SQLite's BLOB limit.
+    length_key = (1 << 31) + (-width if value < 0 else width)
+    return length_key.to_bytes(4, "big") + value.to_bytes(width, "big", signed=True)
+
+
+@contextmanager
+def _ordered_spool(prefix):
+    db, retained = _open_spill_database(prefix)
+    try:
+        db.execute("PRAGMA cache_size = -2048")
+        # Cluster on the display order, so writing the report is a linear scan
+        # even when retention mode forbids SQLite from spilling a temp sort.
+        db.execute("CREATE TABLE records (file BLOB, line BLOB, "
+                   "rule BLOB, col BLOB, sequence INTEGER, payload TEXT, "
+                   "PRIMARY KEY (file, line, rule, col, sequence)) WITHOUT ROWID")
+        yield db
+    finally:
+        _close_spill_database(db, retained)
+
+
+def _spool_record(db, finding, sequence):
+    # Use bytes for paths and rules: escaped surrogate code points are legal
+    # in our JSON input but cannot be bound as ordinary SQLite text.
+    db.execute("INSERT INTO records VALUES (?, ?, ?, ?, ?, ?)", (
+        finding["file"].encode("utf-8", "surrogatepass"), _position_key(finding["line"]),
+        finding["rule_id"].encode("utf-8", "surrogatepass"), _position_key(finding["col"]),
+        sequence, json.dumps(finding),
+    ))
+
+
 def _write_combined(path, doc, findings):
     """Serialize summary metadata and the spooled canonical ledger."""
     with path.open("w", encoding="utf-8") as output:
@@ -744,11 +779,11 @@ def _write_combined(path, doc, findings):
             json.dump(value, output)
             output.write(", ")
         output.write('"findings": [')
-        findings.seek(0)
-        for index, line in enumerate(findings):
+        rows = findings.execute("SELECT payload FROM records ORDER BY file, line, rule, col, sequence")
+        for index, (payload,) in enumerate(rows):
             if index:
                 output.write(", ")
-            output.write(line.rstrip("\n"))
+            output.write(payload)
         output.write("]}")
 
 
@@ -799,9 +834,10 @@ def merge(
         # The normalized ledger can be much larger than its source tree. Keep
         # it on disk throughout: neither raw records, normalized records nor
         # the final serialized document need a whole-report in-memory copy.
-        full_spool = (temporary_file(mode="w+", encoding="utf-8", prefix="ubs-baseline-")
+        full_spool = (_ordered_spool("ubs-baseline-")
                       if full_snapshot is not None else nullcontext())
-        with temporary_file(mode="w+", encoding="utf-8", prefix="ubs-findings-") as findings, full_spool as full_findings:
+        sequence = 0
+        with _ordered_spool("ubs-findings-") as findings, full_spool as full_findings:
             for sink in sorted(Path(tmp_dir).glob("*.findings.json")):
                 lang = sink.name.split(".", 1)[0]
                 saw_record = False
@@ -809,8 +845,9 @@ def merge(
                     saw_record = True
                     finding = _normalize(rec, lang, source_lines, project_dir=project_dir,
                                          ordinals=ordinals, source_root=source_root)
+                    sequence += 1
                     if full_findings is not None:
-                        full_findings.write(json.dumps(finding) + "\n")
+                        _spool_record(full_findings, finding, sequence)
                     observed = observed_by_lang.setdefault(lang, {"critical": 0, "warning": 0, "info": 0})
                     # Summary counts are suppression-aware. A suppressed
                     # record cannot account for missing active diagnostics.
@@ -821,7 +858,7 @@ def merge(
                     finding = baseline.retain(finding)
                     if finding is None:
                         continue
-                    findings.write(json.dumps(finding) + "\n")
+                    _spool_record(findings, finding, sequence)
                     count += 1
                     if not finding["suppressed"] and finding["severity"] in ("critical", "warning", "info"):
                         counts = counts_by_lang.setdefault(lang, {"critical": 0, "warning": 0, "info": 0})

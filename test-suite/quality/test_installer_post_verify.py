@@ -12,7 +12,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -78,6 +80,72 @@ class InstallerWorkdirTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue((root / fresh.parent).is_dir())
             self.assertFalse((root / fresh).exists())
+
+
+class UninstallPreviewTests(unittest.TestCase):
+    def test_uninstall_preview_preserves_installed_and_absent_state(self):
+        for flags, populated, config, python in (
+            (['--uninstall', '--dry-run'], True, 'dry_run=0\n', sys.executable),
+            (['--dry-run', '--uninstall'], False, '', '/nonexistent/ubs-test-python'),
+            (['--uninstall'], True, 'dry_run=yes\n', '/nonexistent/ubs-test-python'),
+        ):
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                home, project = root / 'home', root / 'project'
+                home.mkdir()
+                project.mkdir()
+                binary_dir = root / 'bin'
+                work = root / 'work' / 'child'
+                # Running a broken implementation must never uninstall a real
+                # system runner, touch its installer lock or modify the crontab.
+                name = 'ubs-preview-' + root.name
+                source = InstallerWorkdirTests.installer.read_text()
+                self.assertIn('INSTALL_NAME="ubs"', source)
+                self.assertIn('LOCK_FILE="/tmp/ubs-install.lock"', source)
+                source = source.replace('INSTALL_NAME="ubs"', f'INSTALL_NAME="{name}"')
+                source = source.replace('LOCK_FILE="/tmp/ubs-install.lock"', 'LOCK_FILE="$HOME/installer.lock"')
+                installer = root / 'install.sh'
+                installer.write_text(source)
+                # Functions take precedence over external tools even when the
+                # temporary filesystem is mounted noexec.
+                shell_env = root / 'shell-env'
+                shell_env.write_text(''.join(
+                    f'{tool}() {{ echo {tool} >> "$HOME/tool-calls"; return 1; }}\n'
+                    for tool in ('crontab', 'curl', 'sudo')))
+                if populated:
+                    for path, contents in {
+                        binary_dir / name: '#!/bin/sh\n# UBS Meta-Runner\n',
+                        binary_dir / (name + '.update.lock'): '',
+                        home / '.bashrc': '# Ultimate Bug Scanner alias\nalias ubs="ubs"\n',
+                        home / '.config/ubs/install.conf': config,
+                        home / '.cache/ubs/result': 'persist cached results\n',
+                        project / '.claude/hooks/on-file-write.sh': 'project hook\n',
+                        project / 'AGENTS.md': '# Project instructions\n',
+                    }.items():
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_text(contents)
+                if flags == ['--uninstall']:
+                    work.mkdir(parents=True)
+                    (work / 'owner').write_text('occupied workdir\n')
+
+                def snapshot():
+                    return {p.relative_to(root): (p.read_bytes() if p.is_file() else None)
+                            for p in root.rglob('*')}
+
+                env = dict(HOME=str(home), SHELL='/bin/bash', CI='true', PATH=os.defpath,
+                           BASH_ENV=str(shell_env), GIT_CEILING_DIRECTORIES=str(root),
+                           XDG_DATA_HOME=str(home / '.local/share'),
+                           XDG_CONFIG_HOME=str(home / '.config'), XDG_CACHE_HOME=str(home / '.cache'),
+                           UBS_INSTALLER_WORKDIR=str(work), UBS_PYTHON=python)
+                before = snapshot()
+                run = subprocess.run([shutil.which('bash'), str(installer), *flags,
+                                      '--install-dir', str(binary_dir), '--non-interactive'],
+                                     cwd=project, env=env, capture_output=True, text=True,
+                                     timeout=15)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn('[dry-run]', run.stdout)
+                self.assertIn(str(binary_dir), run.stdout)
+                self.assertEqual(snapshot(), before)
 
 
 class InstallerPostVerifyTests(unittest.TestCase):

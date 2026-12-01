@@ -10,6 +10,10 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Make uninstall previews read-only for either flag order and for
+  `dry_run` in installer configuration. Show the planned removal before
+  creating a work directory, taking update locks or touching installed files.
+
 - Parse top-level C++ response-header concatenations in one pass. The SQL
   analyzer can now complete on this detector’s source at the default budget.
 

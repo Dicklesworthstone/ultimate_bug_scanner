@@ -36,6 +36,21 @@ ARTIFACT_BASE="${UBS_ARTIFACT_BASE:-$ARTIFACT_BASE_DEFAULT}"
 # stock macOS shell) dies on those with an unrelated error before it could
 # print the guidance below (test-suite/install/run_tests.sh checks the order).
 if ((BASH_VERSINFO[0] < 4)); then
+  # A preview (including config-driven uninstall) must not install Bash or
+  # edit shell profiles. Reuse an installed modern Bash for a local script.
+  for arg in "$@"; do
+    case "$arg" in
+      --dry-run|--uninstall)
+        if [[ -f "${BASH_SOURCE[0]:-}" ]] && command -v brew >/dev/null 2>&1; then
+          modern_bash="$(brew --prefix)/bin/bash"
+          if [[ -x "$modern_bash" ]] && "$modern_bash" -c '((BASH_VERSINFO[0] >= 4))'; then
+            exec "$modern_bash" "${BASH_SOURCE[0]}" "$@"
+          fi
+        fi
+        echo "Run this installer with Bash 4.0 or later (you have $BASH_VERSION)." >&2
+        exit 2 ;;
+    esac
+  done
   # Attempt macOS auto-remediation via Homebrew
   if [[ "$(uname -s)" == "Darwin" ]] && command -v brew >/dev/null 2>&1; then
     BREW_PREFIX="$(brew --prefix)"
@@ -670,31 +685,6 @@ verify_download_checksum() {
 trap 'exit 130' INT   # EXIT performs cleanup for signals too.
 trap 'exit 143' TERM
 trap cleanup_on_exit EXIT
-
-if [ -n "${UBS_INSTALLER_WORKDIR:-}" ]; then
-  if [[ "${UBS_INSTALLER_WORKDIR}" = /* ]]; then
-    requested_workdir="${UBS_INSTALLER_WORKDIR}"
-  else
-    requested_workdir="$PWD/${UBS_INSTALLER_WORKDIR}"
-  fi
-  if [[ -e "$requested_workdir" || -L "$requested_workdir" ]]; then
-    error "UBS_INSTALLER_WORKDIR path already exists: $requested_workdir"
-    error "Provide a non-existent directory so the installer can manage its lifecycle safely."
-    exit 1
-  fi
-  # Preserve missing-parent support. Only an exclusive mkdir of the leaf
-  # establishes ownership if two installers request the same directory.
-  if ! mkdir -p -- "$(dirname -- "$requested_workdir")" ||
-      ! mkdir -m 700 -- "$requested_workdir"; then
-    error "Unable to create installer work directory: $requested_workdir"
-    exit 1
-  fi
-  WORKDIR="$requested_workdir"
-else
-  # GNU mktemp requires X placeholders when using -t; macOS adds them automatically.
-  # Provide explicit template so both implementations succeed.
-  WORKDIR="$(mktemp -d 2>/dev/null || mktemp -d -t ubs-install.XXXXXX)"
-fi
 
 log_network_failure() {
   local context="$1"
@@ -2449,7 +2439,18 @@ except (OSError, ValueError, TypeError, KeyError) as exc:
 PYUNINSTALLLOCK
 }
 
+show_uninstall_preview() {
+  local directory
+  directory="$(determine_install_dir)" || return 1
+  log_dry_run "Would check $directory, $HOME/.local/bin and /usr/local/bin for the UBS runner and its verified companion."
+  log_dry_run "Would remove UBS shell, project and cron integrations, cached modules, scan cache and installer configuration where present."
+}
+
 uninstall_ubs() {
+  if dry_run_enabled; then
+    show_uninstall_preview
+    return $?
+  fi
   if [[ -z "${UBS_UNINSTALL_LOCKS:-}" ]]; then
     with_uninstall_update_locks acquire
     return $?
@@ -5003,74 +5004,7 @@ fi
 fi
 }
 
-main() {
-
-# Save original arguments for potential re-exec during update
-
-ORIGINAL_ARGS=("$@")
-
-# --help / --info answer from local state only: no lock, no config, no network.
-local _arg
-for _arg in "$@"; do
-  case "$_arg" in
-    --help|-h)
-      show_help
-      echo "Notes:"
-      echo "  --dry-run resolves config and detects agents so you can audit changes safely."
-      echo "  --self-test is ideal for CI but must run from a working tree that contains test-suite/install/run_tests.sh."
-      exit 0
-      ;;
-    --info)
-      echo "UBS installer info"
-      echo "  Version: ${VERSION}"
-      echo "  Artifact base: ${ARTIFACT_BASE}"
-      if [ -n "$MINISIGN_PUBKEY" ]; then
-        echo "  Minisign pubkey: ${MINISIGN_PUBKEY}"
-      else
-        echo "  Minisign pubkey: (not configured; set UBS_MINISIGN_PUBKEY)"
-      fi
-      exit 0
-      ;;
-  esac
-done
-
-# Pre-parse the flags that change how the steps *before* the main parse loop
-# behave (the update prompt, dry-run, colors): argument order must not matter.
-
-if [[ " ${ORIGINAL_ARGS[*]} " =~ " --skip-version-check " ]]; then SKIP_VERSION_CHECK=1; fi
-if [[ " ${ORIGINAL_ARGS[*]} " =~ " --update " ]]; then FORCE_REINSTALL=1; fi
-if [[ " ${ORIGINAL_ARGS[*]} " =~ " --quiet " ]]; then QUIET=1; fi
-if [[ " ${ORIGINAL_ARGS[*]} " =~ " --no-color " ]]; then COLOR_ENABLED=0; init_colors; fi
-if [[ " ${ORIGINAL_ARGS[*]} " =~ " --easy-mode " ]]; then EASY_MODE=1; NON_INTERACTIVE=1; fi
-if [[ " ${ORIGINAL_ARGS[*]} " =~ " --non-interactive " ]]; then NON_INTERACTIVE=1; fi
-if [[ " ${ORIGINAL_ARGS[*]} " =~ " --dry-run " ]]; then DRY_RUN=1; fi
-if [[ " ${ORIGINAL_ARGS[*]} " =~ " --insecure " ]]; then INSECURE=1; RUN_VERIFICATION=0; fi
-
-# Concurrent execution lock to prevent race conditions. A dry run reads and
-# reports only, so it takes no lock and cannot be blocked by (or leave) one.
-
-if ! dry_run_enabled; then
-  acquire_lock
-fi
-
-# Load configuration file (before argument parsing so CLI args can override)
-
-read_config_file
-
-# Resolve "main" once and pin all release downloads before checking updates.
-resolve_release_tag
-
-print_header
-
-# Check for updates (unless skipped or updating)
-
-if [ "$SKIP_VERSION_CHECK" -eq 0 ] && [ "$FORCE_REINSTALL" -eq 0 ]; then
-check_for_updates
-echo ""
-fi
-
-# Parse arguments
-
+parse_installer_args() {
 while [[ $# -gt 0 ]]; do
 case "$1" in
 --quiet)
@@ -5176,6 +5110,84 @@ exit 1
 ;;
 esac
 done
+}
+
+# Probe uninstall in a subshell. The ordinary path acquires its installer lock
+# before reading config and retains that ordering for every actual mutation.
+preview_uninstall() (
+  read_config_file >/dev/null || return 1
+  parse_installer_args "$@"
+  [[ "${INSTALLER_ACTION:-}" == --uninstall ]] && dry_run_enabled || return 3
+  show_uninstall_preview
+)
+
+main() {
+
+# Save original arguments for potential re-exec during update
+
+ORIGINAL_ARGS=("$@")
+
+# --help / --info answer from local state only: no lock, no config, no network.
+local _arg
+for _arg in "$@"; do
+  case "$_arg" in
+    --help|-h)
+      show_help
+      echo "Notes:"
+      echo "  --dry-run resolves config and detects agents so you can audit changes safely."
+      echo "  --self-test is ideal for CI but must run from a working tree that contains test-suite/install/run_tests.sh."
+      exit 0
+      ;;
+    --info)
+      echo "UBS installer info"
+      echo "  Version: ${VERSION}"
+      echo "  Artifact base: ${ARTIFACT_BASE}"
+      if [ -n "$MINISIGN_PUBKEY" ]; then
+        echo "  Minisign pubkey: ${MINISIGN_PUBKEY}"
+      else
+        echo "  Minisign pubkey: (not configured; set UBS_MINISIGN_PUBKEY)"
+      fi
+      exit 0
+      ;;
+  esac
+done
+
+# Pre-parse the flags that change how the steps *before* the main parse loop
+# behave (the update prompt, dry-run, colors): argument order must not matter.
+
+if [[ " ${ORIGINAL_ARGS[*]} " =~ " --skip-version-check " ]]; then SKIP_VERSION_CHECK=1; fi
+if [[ " ${ORIGINAL_ARGS[*]} " =~ " --update " ]]; then FORCE_REINSTALL=1; fi
+if [[ " ${ORIGINAL_ARGS[*]} " =~ " --quiet " ]]; then QUIET=1; fi
+if [[ " ${ORIGINAL_ARGS[*]} " =~ " --no-color " ]]; then COLOR_ENABLED=0; init_colors; fi
+if [[ " ${ORIGINAL_ARGS[*]} " =~ " --easy-mode " ]]; then EASY_MODE=1; NON_INTERACTIVE=1; fi
+if [[ " ${ORIGINAL_ARGS[*]} " =~ " --non-interactive " ]]; then NON_INTERACTIVE=1; fi
+if [[ " ${ORIGINAL_ARGS[*]} " =~ " --dry-run " ]]; then DRY_RUN=1; fi
+if [[ " ${ORIGINAL_ARGS[*]} " =~ " --insecure " ]]; then INSECURE=1; RUN_VERIFICATION=0; fi
+
+# Concurrent execution lock to prevent race conditions. A dry run reads and
+# reports only, so it takes no lock and cannot be blocked by (or leave) one.
+
+if ! dry_run_enabled; then
+  acquire_lock
+fi
+
+# Load configuration file (before argument parsing so CLI args can override)
+
+read_config_file
+
+# Resolve "main" once and pin all release downloads before checking updates.
+resolve_release_tag
+
+print_header
+
+# Check for updates (unless skipped or updating)
+
+if [ "$SKIP_VERSION_CHECK" -eq 0 ] && [ "$FORCE_REINSTALL" -eq 0 ]; then
+check_for_updates
+echo ""
+fi
+
+parse_installer_args "$@"
 
 case "${INSTALLER_ACTION:-}" in
   ""|--setup-claude-hook|--diagnose)
@@ -5504,5 +5516,47 @@ echo ""
 echo -e "${GREEN}${BOLD}Happy bug hunting! 🐛🔫${RESET}"
 echo ""
 }
+
+# Uninstall previews must reach option/config validation before setup can create
+# a workdir, acquire a lock or check for updates. Other actions keep their
+# existing startup path. --help and --info retain precedence over actions.
+check_uninstall_preview=0
+for arg in "$@"; do
+  case "$arg" in
+    --help|-h|--info) check_uninstall_preview=0; break ;;
+    --uninstall) check_uninstall_preview=1 ;;
+  esac
+done
+if [[ "$check_uninstall_preview" == 1 ]]; then
+  preview_status=0
+  preview_uninstall "$@" || preview_status=$?
+  # Status 3 requests normal locked startup. Any actual error is terminal.
+  [[ "$preview_status" == 3 ]] || exit "$preview_status"
+fi
+
+if [ -n "${UBS_INSTALLER_WORKDIR:-}" ]; then
+  if [[ "${UBS_INSTALLER_WORKDIR}" = /* ]]; then
+    requested_workdir="${UBS_INSTALLER_WORKDIR}"
+  else
+    requested_workdir="$PWD/${UBS_INSTALLER_WORKDIR}"
+  fi
+  if [[ -e "$requested_workdir" || -L "$requested_workdir" ]]; then
+    error "UBS_INSTALLER_WORKDIR path already exists: $requested_workdir"
+    error "Provide a non-existent directory so the installer can manage its lifecycle safely."
+    exit 1
+  fi
+  # Preserve missing-parent support. Only an exclusive mkdir of the leaf
+  # establishes ownership if two installers request the same directory.
+  if ! mkdir -p -- "$(dirname -- "$requested_workdir")" ||
+      ! mkdir -m 700 -- "$requested_workdir"; then
+    error "Unable to create installer work directory: $requested_workdir"
+    exit 1
+  fi
+  WORKDIR="$requested_workdir"
+else
+  # GNU mktemp requires X placeholders when using -t; macOS adds them automatically.
+  # Provide explicit template so both implementations succeed.
+  WORKDIR="$(mktemp -d 2>/dev/null || mktemp -d -t ubs-install.XXXXXX)"
+fi
 
 main "$@"

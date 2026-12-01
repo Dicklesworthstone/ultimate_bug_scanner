@@ -99,6 +99,10 @@ ubs_die(){
 # failed write never truncates an artifact that was already there.
 ubs_deliver_file(){
   local src="$1" dest="$2" label="${3:-artifact}" dir tmp
+  if [[ -d "$dest" ]]; then
+    printf '✗ cannot write the requested %s: %s is a directory\n' "$label" "$dest" >&2
+    return 1
+  fi
   dir="$(dirname -- "$dest")"
   if [[ ! -d "$dir" ]] && ! mkdir -p -- "$dir" 2>/dev/null; then
     printf '✗ cannot create the directory for the requested %s: %s\n' "$label" "$dir" >&2
@@ -123,6 +127,49 @@ ubs_deliver_file(){
     return 1
   fi
   return 0
+}
+
+
+# Render once for standalone modules that expose SARIF on stdout, as a
+# requested sidecar, or both. Publish files only after conversion succeeds.
+ubs_deliver_module_sarif(){
+  local helpers="$1" summary="$2" selected="$3" format="$4"
+  shift 4
+  local dest src staged status=0
+  local -a outputs=()
+  for dest in "$@"; do
+    [[ -z "$dest" ]] || outputs+=("$dest")
+  done
+  [[ "$format" == sarif || ${#outputs[@]} -gt 0 ]] || return 0
+  local -x PYTHONPATH="$helpers${PYTHONPATH:+:$PYTHONPATH}"
+  if [[ ${#outputs[@]} -eq 0 ]]; then
+    python3 -m ubs_core findings-sarif --combined "$summary" || return 2
+    return 0
+  fi
+
+  staged="$(mktemp 2>/dev/null || mktemp -t ubs-module-sarif.XXXXXX)" || {
+    printf 'Cannot stage the requested SARIF report\n' >&2
+    return 2
+  }
+  if python3 -m ubs_core findings-sarif --combined "$summary" >"$staged"; then
+    if [[ "$format" == sarif ]]; then cat -- "$staged" || status=2; fi
+    for dest in "${outputs[@]}"; do
+      if [[ -e "$dest" ]]; then
+        while IFS= read -r -d '' src; do
+          if [[ "$dest" -ef "$src" ]]; then
+            printf 'Requested SARIF report would overwrite a scan input: %s\n' "$dest" >&2
+            status=2
+            continue 2
+          fi
+        done <"$selected" || { status=2; continue; }
+      fi
+      ubs_deliver_file "$staged" "$dest" "SARIF report" || status=2
+    done
+  else
+    status=2
+  fi
+  ubs_remove_temp -f -- "$staged" 2>/dev/null || true
+  return "$status"
 }
 
 # ubs_with_timeout SECONDS CMD...: run CMD under `timeout` when available

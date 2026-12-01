@@ -15,7 +15,7 @@ set -Eeuo pipefail
 
 # Shared primitives (bead A1): locale export, json_escape, format contract,
 # NUL-safe file listing. Shipped and checksum-verified next to the modules.
-UBS_LIB_CHECKSUM="e57efb88d41d058cc63bcc91e8c4935e0c17505f1972d1d7235841bd1d636e2f"
+UBS_LIB_CHECKSUM="cb10cfa7a8f7b8e9fe13293a843f6fa8430a2e5e83e786caa4801e2d4765156b"
 UBS_MODULE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -n "${UBS_VERIFIED_ASSET_DIR:-}" ]]; then
   if [[ -f "${UBS_VERIFIED_ASSET_DIR}/lib/ubs-common.sh" ]]; then
@@ -475,7 +475,7 @@ generate(Path('$DUMP_RULES_DIR'), Path('$USER_RULE_DIR') if '$USER_RULE_DIR' els
   PYTHONPATH="$helpers_dir${PYTHONPATH:+:$PYTHONPATH}" python3 -m ubs_core.go_scan \
     "${scan_args[@]}" --version "$VERSION" || exit_code=$?
   if [[ "$FORMAT" == "sarif" ]]; then
-    PYTHONPATH="$helpers_dir${PYTHONPATH:+:$PYTHONPATH}" python3 -m ubs_core findings-sarif --combined "$v2_json_out" || exit_code=$?
+    ubs_deliver_module_sarif "$helpers_dir" "$v2_json_out" "$list_file" "$FORMAT" || exit_code=2
     ubs_remove_temp -f "$v2_json_out" 2>/dev/null || true
   else
     run_v2_legacy_parity_bridges_go "$sink" "$list_file" "$exit_code" "$text_out" \

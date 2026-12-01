@@ -16,7 +16,7 @@ set -Eeuo pipefail
 
 # Shared primitives (bead A1): locale export, json_escape, format contract,
 # NUL-safe file listing. Shipped and checksum-verified next to the modules.
-UBS_LIB_CHECKSUM="e57efb88d41d058cc63bcc91e8c4935e0c17505f1972d1d7235841bd1d636e2f"
+UBS_LIB_CHECKSUM="cb10cfa7a8f7b8e9fe13293a843f6fa8430a2e5e83e786caa4801e2d4765156b"
 UBS_MODULE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -n "${UBS_VERIFIED_ASSET_DIR:-}" ]]; then
   if [[ -f "${UBS_VERIFIED_ASSET_DIR}/lib/ubs-common.sh" ]]; then
@@ -677,7 +677,7 @@ run_contract_v2_elixir(){
     text)
       text_out="$(mktemp 2>/dev/null || mktemp -t ubs-exv2-text.XXXXXX)"
       scan_args+=(--text-out "$text_out" --project "${SOURCE_PROJECT_DIR:-$PROJECT_DIR}")
-      if [[ -n "$SUMMARY_JSON" ]]; then
+      if [[ -n "$SUMMARY_JSON" || -n "$SARIF_OUT" ]]; then
         v2_json_out="$(mktemp 2>/dev/null || mktemp -t ubs-exv2-json.XXXXXX)" || return 2
         scan_args+=(--json-out "$v2_json_out")
       fi
@@ -729,9 +729,8 @@ PY
   # Require completion for every format, including a child that exited 0/1.
   run_v2_legacy_parity_bridges_elixir "$sink" "$list_file" "$exit_code" "$text_out" \
     "$v2_skip" "$TOOL_COUNTS" "$completion_out" "$v2_json_out" || exit_code=$?
-  if [[ "$FORMAT" == "sarif" ]]; then
-    PYTHONPATH="$helpers_dir${PYTHONPATH:+:$PYTHONPATH}" python3 -m ubs_core findings-sarif --combined "$v2_json_out" || exit_code=2
-  elif [[ "$FORMAT" == "json" ]]; then
+  ubs_deliver_module_sarif "$helpers_dir" "$v2_json_out" "$list_file" "$FORMAT" "$SARIF_OUT" || exit_code=2
+  if [[ "$FORMAT" == "json" ]]; then
     cat "$v2_json_out"
   elif [[ -n "$text_out" ]]; then
     cat "$text_out" 2>/dev/null || true

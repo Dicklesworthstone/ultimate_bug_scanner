@@ -18,7 +18,7 @@ set -Eeuo pipefail
 
 # Shared primitives (bead A1): locale export, json_escape, format contract,
 # NUL-safe file listing. Shipped and checksum-verified next to the modules.
-UBS_LIB_CHECKSUM="e57efb88d41d058cc63bcc91e8c4935e0c17505f1972d1d7235841bd1d636e2f"
+UBS_LIB_CHECKSUM="cb10cfa7a8f7b8e9fe13293a843f6fa8430a2e5e83e786caa4801e2d4765156b"
 UBS_MODULE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -n "${UBS_VERIFIED_ASSET_DIR:-}" ]]; then
   if [[ -f "${UBS_VERIFIED_ASSET_DIR}/lib/ubs-common.sh" ]]; then
@@ -518,6 +518,10 @@ generate(Path('$DUMP_RULES_DIR'), Path('$USER_RULE_DIR') if '$USER_RULE_DIR' els
     text)
       text_out="$(mktemp 2>/dev/null || mktemp -t ubs-rbv2-text.XXXXXX)"
       scan_args+=(--text-out "$text_out" --project "${SOURCE_PROJECT_DIR:-$PROJECT_DIR}")
+      if [[ -n "$SARIF_OUT" ]]; then
+        v2_json_out="$(mktemp 2>/dev/null || mktemp -t ubs-rubyv2-json.XXXXXX)" || return 2
+        scan_args+=(--json-out "$v2_json_out")
+      fi
       ;;
     *) echo "ERROR: contract-v2 ruby path supports text|json|sarif (got $FORMAT)" >&2; return 2 ;;
   esac
@@ -527,12 +531,7 @@ generate(Path('$DUMP_RULES_DIR'), Path('$USER_RULE_DIR') if '$USER_RULE_DIR' els
   run_v2_legacy_parity_bridges_ruby "$sink" "$list_file" "$exit_code" "$text_out" \
     "$v2_skip" "$completion_out" "$v2_json_out" || exit_code=2
 
-  if [[ "$FORMAT" == "sarif" ]]; then
-    if [[ -n "$v2_json_out" && -f "$v2_json_out" ]]; then
-      PYTHONPATH="$helpers_dir${PYTHONPATH:+:$PYTHONPATH}" python3 -m ubs_core findings-sarif --combined "$v2_json_out" || exit_code=2
-    fi
-  fi
-
+  ubs_deliver_module_sarif "$helpers_dir" "$v2_json_out" "$list_file" "$FORMAT" "$SARIF_OUT" || exit_code=2
   if [[ -n "$text_out" ]]; then
     cat "$text_out" 2>/dev/null || true
     ubs_remove_temp -f "$text_out" 2>/dev/null || true
@@ -541,9 +540,6 @@ generate(Path('$DUMP_RULES_DIR'), Path('$USER_RULE_DIR') if '$USER_RULE_DIR' els
     cat "$v2_json_out" 2>/dev/null || true
   fi
 
-  if [[ -n "$SARIF_OUT" && -n "$v2_json_out" && -f "$v2_json_out" ]]; then
-    PYTHONPATH="$helpers_dir${PYTHONPATH:+:$PYTHONPATH}" python3 -m ubs_core findings-sarif --combined "$v2_json_out" > "$SARIF_OUT" 2>/dev/null || true
-  fi
   if [[ -n "$JSON_OUT" && -n "$v2_json_out" && -f "$v2_json_out" ]]; then
     cp "$v2_json_out" "$JSON_OUT" 2>/dev/null || true
   fi

@@ -458,5 +458,79 @@ os.execv(real, [real, *args])
         self.assertEqual(json.loads(result.stdout)["totals"]["critical"], 0)
 
 
+    def test_standalone_sarif_sidecar_is_independent_of_primary_format(self):
+        cases = (
+            ("bash", "sample.sh", UNSAFE),
+            ("java", "Sample.java", "class Sample {}\n"),
+            ("ruby", "sample.rb", "value = 1\n"),
+            ("elixir", "sample.ex", "defmodule Sample do\nend\n"),
+        )
+        for lang, filename, body in cases:
+            source = self.source(f"{lang}/{filename}", body)
+            module = ROOT / "modules" / f"ubs-{lang}.sh"
+            options = ["--no-bundler"] if lang == "ruby" else []
+            for fmt in ("text", "json", "sarif"):
+                with self.subTest(lang=lang, fmt=fmt):
+                    report = self.work / f"{lang}-{fmt}.sarif"
+                    result = subprocess.run(
+                        [str(module), *options, f"--format={fmt}", f"--sarif-out={report}", str(source)],
+                        cwd=source.parent, env=self.env, capture_output=True, text=True, timeout=90,
+                    )
+                    self.assertIn(result.returncode, (0, 1), result.stdout + result.stderr)
+                    sarif = json.loads(report.read_bytes())
+                    self.assertEqual(sarif["version"], "2.1.0")
+                    self.assertTrue(sarif["runs"])
+                    if lang == "bash":
+                        self.assertEqual(result.returncode, 1)
+                        records = [r for run in sarif["runs"] for r in run["results"]
+                                   if r["ruleId"] == "bash.security.eval_variable"]
+                        self.assertEqual([r["locations"][0]["physicalLocation"]["region"]["startLine"]
+                                          for r in records], [3])
+                    if fmt == "text":
+                        self.assertIn("Summary", result.stdout)
+                    elif fmt == "json":
+                        self.assertEqual(json.loads(result.stdout)["language"], lang)
+                    else:
+                        self.assertEqual(json.loads(result.stdout), sarif)
+
+    def test_standalone_sarif_failure_preserves_previous_report(self):
+        source = self.source("sample.sh", CLEAN)
+        report = self.work / "existing.sarif"
+        report.write_bytes(SENTINEL)
+        shim_dir = self.work / "bin"
+        shim_dir.mkdir()
+        python = shutil.which("python3", path=self.env["PATH"])
+        self.assertIsNotNone(python)
+        shim = shim_dir / "python3"
+        shim.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "-m" ] && [ "$2" = "ubs_core" ] && [ "$3" = "findings-sarif" ]; then\n'
+            "  echo 'partial converter output'\n  echo 'injected SARIF failure' >&2\n  exit 1\nfi\n"
+            f'exec {shlex.quote(python)} "$@"\n'
+        )
+        shim.chmod(0o755)
+        result = subprocess.run(
+            [str(ROOT / "modules/ubs-bash.sh"), "--format=sarif", f"--sarif-out={report}", str(source)],
+            cwd=self.work, env={**self.env, "PATH": str(shim_dir) + os.pathsep + self.env["PATH"]},
+            capture_output=True, text=True, timeout=90,
+        )
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("injected SARIF failure", result.stderr)
+        self.assertNotIn("partial converter output", result.stdout)
+        self.assertEqual(report.read_bytes(), SENTINEL)
+
+    def test_standalone_sarif_refuses_selected_input_and_directory_destinations(self):
+        source = self.source("input/clean.sh", CLEAN)
+        for dest in (source, self.work):
+            with self.subTest(dest=dest):
+                result = subprocess.run(
+                    [str(ROOT / "modules/ubs-bash.sh"), "--format=text", f"--sarif-out={dest}", str(source)],
+                    cwd=self.work, env=self.env, capture_output=True, text=True, timeout=90,
+                )
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("SARIF", result.stderr)
+                self.assertEqual(source.read_text(), CLEAN)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -3913,6 +3913,53 @@ class _Flow:
         self.replace_state(state, _join_states(*branches))
         return _Fact(refs=(result,))
 
+    def borrowed_projection(self, method, prepared, state, location, *, list_index):
+        """Ignore thisArg, but retain every argument's evaluated side effects."""
+        actual, uncertain, missing, kinds = prepared
+        values = [value for value, _absent in actual]
+        if uncertain is not None:
+            self.incomplete.add(f'Object.{method} requires known adapter argument positions')
+            return self.materialize(_join(*values), state)
+        if list_index is None:
+            shifted = (actual[1:], None, {i - 1 for i in missing if i > 0},
+                       {i - 1: kind for i, kind in kinds.items() if i > 0})
+            return self.object_projection(method, shifted, state, location)
+
+        # apply reads the array-like arguments after evaluating all outer
+        # arguments. A getter at a later index could mutate the first object
+        # before projection, even though the native ignores extra arguments.
+        if len(actual) <= list_index or kinds.get(list_index) in {'null', 'undefined'}:
+            self.throws.append((frozenset(), state.copy()))
+            raise _NoNormalCompletion
+        arglist = values[list_index]
+        refs = _refs(arglist)
+        if (refs and not frozenset(arglist) and not getattr(arglist, 'scalar_alternative', False)
+                and not getattr(arglist, 'absent', False) and self.ordinary_spread_iterator(refs, state)
+                # Engines impose implementation-specific call argument limits.
+                # Bound this proof rather than certifying that an enormous
+                # sparse arguments array reaches the target without throwing.
+                and all(state.array_lengths.get(ref) is not None and state.array_lengths[ref] <= 1024
+                        for ref in refs)):
+            sources = []
+            for ref in refs:
+                # Missing first arguments and sparse holes project undefined.
+                slots = state.heap[ref]
+                first = slots.get('0', _ABSENT)
+                if not state.array_lengths[ref] or first is _ABSENT:
+                    self.throws.append((frozenset(), state.copy()))
+                else:
+                    sources.append(first)
+            if not sources:
+                raise _NoNormalCompletion
+            source = _alternatives(*sources)
+            if (_refs(source) and not frozenset(source) and not getattr(source, 'absent', False)
+                    and not getattr(source, 'scalar_alternative', False)):
+                return self.object_projection(method, ([(source, False)], None, set(), {0: 'present'}),
+                                              state, location)
+        self.incomplete.add(f'Object.{method} apply requires a bounded ordinary argument array with a known object')
+        self.throws.append((frozenset(), state.copy()))
+        return self.materialize(arglist, state)
+
     @staticmethod
     def object_projection_target(value):
         refs = _refs(value)
@@ -3958,6 +4005,12 @@ class _Flow:
         refs = _refs(receiver)
         projection = self.object_projection_target(receiver)
         if projection is not None:
+            if projection[0] == 'object-projection' and method in {'call', 'apply'}:
+                # GetValue of the adapter precedes evaluation of all arguments.
+                owners = (*refs, ('builtin', 'Function.prototype'), ('builtin', 'Object.prototype'))
+                if not any(key in state.heap.get(owner, {}) for owner in owners
+                           for key in (method, None, '__proto__', *_HEAP_METADATA)):
+                    return 'projection-' + method, receiver, projection[2]
             return 'object-projection-unknown', receiver, projection[2]
         if _ARRAY_AT in refs:
             return 'array-at-unknown', receiver, 'at'
@@ -4024,6 +4077,10 @@ class _Flow:
         reflect_native = (refs == {('builtin', 'Reflect')} and not frozenset(receiver)
                           and method not in state.heap.get(('builtin', 'Reflect'), {})
                           and None not in state.heap.get(('builtin', 'Reflect'), {}))
+        if method == 'apply' and ('builtin', 'Reflect') in refs and (
+                not reflect_native or getattr(receiver, 'absent', False) or getattr(receiver, 'scalar_alternative', False)
+                or any(key in state.heap.get(('builtin', 'Reflect'), {}) for key in (*_HEAP_METADATA, '__proto__'))):
+            return 'reflect-unknown', receiver, method
         if reflect_native and method in {'defineProperty', 'preventExtensions', 'setPrototypeOf', 'apply'}:
             return 'reflect', receiver, method
         return self.native_array_target(receiver, method, state)
@@ -4062,6 +4119,9 @@ class _Flow:
             return _alternatives(returned, self.materialize(_join(*values), unchanged))
         if kind == 'object-projection':
             return self.object_projection(method, prepared, state, location)
+        if kind in {'projection-call', 'projection-apply'}:
+            return self.borrowed_projection(method, prepared, state, location,
+                                            list_index=None if kind == 'projection-call' else 1)
         if kind == 'object-projection-unknown':
             self.incomplete.add(f'Object.{method} requires a proven native callable and invocation')
             return self.materialize(_join(*values), state)
@@ -4098,7 +4158,16 @@ class _Flow:
                 {index - 1: item_kind for index, item_kind in kinds.items() if index > 0},
             )
             return self.array_fill(target, arguments[1:], shifted_prepared, state)
-        if kind == 'reflect' and method == 'apply':
+        if kind in {'reflect', 'reflect-unknown'} and method == 'apply':
+            targets = values if uncertain == 0 else values[:1]
+            projection = self.object_projection_target(_alternatives(*targets)) if targets else None
+            if projection is not None:
+                if kind == 'reflect' and projection[0] == 'object-projection' and uncertain != 0:
+                    return self.borrowed_projection(projection[2], prepared, state, location, list_index=2)
+                self.incomplete.add(f'Object.{projection[2]} requires a proven reflective invocation')
+                return self.materialize(_join(*values), state)
+            if kind == 'reflect-unknown':
+                return None
             if values and _ARRAY_FILL in _refs(values[0]):
                 self.incomplete.add('Array.fill borrowed callable requires supported native receiver semantics')
                 return self.materialize(_join(*values), state)
@@ -4601,7 +4670,8 @@ class _Flow:
             self.throws.append((frozenset(), state.copy()))
         # Integer-bound transfers read source literals at *actual* argument
         # positions. One spread at the call site can supply zero or many slots.
-        bounds = native and (native[0] == 'array-fill-call' or (
+        bounds = native and (native[0] in {'array-fill-call', 'projection-call', 'projection-apply'} or (
+            native[0] == 'reflect' and native[2] == 'apply') or (
             native[0] == 'array' and native[2] in {
                 'at', 'fill', 'splice', 'slice', 'copyWithin', 'toSpliced', 'with', 'flat'}))
         positions = [] if bounds and any(
@@ -4973,6 +5043,8 @@ class _Flow:
                         # Their deletion must not make lookup recreate them.
                         for member in (('at', 'fill') if key is None else (key,)):
                             slots[member] = _ABSENT
+                    if ref == ('builtin', 'Reflect') and key in {None, 'apply'}:
+                        slots['apply'] = _ABSENT
                     if ref == ('builtin', 'Function.prototype') and key in {None, 'call', 'apply', 'bind'}:
                         for member in (('call', 'apply', 'bind') if key is None else (key,)):
                             slots[member] = _ABSENT

@@ -5394,13 +5394,69 @@ class HeapTaintTests(unittest.TestCase):
                 self.scan_sort('res.send(req.query.html); ' + setup + ' Object.values(input);',
                                'xss', partial='Object.values')
 
+    def test_object_projection_adapters_preserve_shallow_aliases_and_clean_keys(self):
+        for method, path in (('values', '[0]'), ('entries', '[0][1]')):
+            for call in ('fn.call(null,{item:box})', 'fn.apply(null,[{item:box}])',
+                         'Reflect.apply(fn,null,[{item:box}])'):
+                with self.subTest(method=method, call=call):
+                    source = (f'const fn=Object.{method}; const box={{html:"safe"}}; const out={call};\n'
+                              f'box.html=req.query.html; res.send(out{path}.html);')
+                    self.scan_sort(source, 'xss')
+                    self.assert_runtime_sends(source, ['review-input'])
+        for call in ('Object.keys.call(null,input)', 'Object.keys.apply(null,[input])',
+                     'Reflect.apply(Object.keys,null,[input])'):
+            source = 'const input={item:req.query.html}; const out=' + call + '; res.send(out[0]);'
+            self.scan_sort(source)
+            self.assert_runtime_sends(source, ['item'])
+
+    def test_object_projection_apply_uses_live_argument_array_after_call_arguments(self):
+        for call in ('Object.values.apply(null,args,replace())',
+                     'Reflect.apply(Object.values,null,args,replace())'):
+            source = ('const box={html:"safe"}; const args=[{item:{html:"safe"}}]; '
+                      'function replace(){ args[0]={item:box}; return 0; } '
+                      f'const out={call}; box.html=req.query.html; res.send(out[0].html);')
+            self.scan_sort(source, 'xss')
+            self.assert_runtime_sends(source, ['review-input'])
+        for call in ('Object.values.apply(null,[])', 'Reflect.apply(Object.entries,null,[,])'):
+            source = 'try { ' + call + '; } catch (error) { res.send(req.query.html); }'
+            self.scan_sort(source, 'xss')
+            self.assert_runtime_sends(source, ['review-input'])
+
+    def test_object_projection_adapters_capture_callable_and_late_indexed_values(self):
+        for setup, call in (
+            ('function adapt(fn,input){return fn.apply(null,[input]);}', 'adapt(Object.values,{item:box})'),
+            ('const args=[Object.values,null,[{item:box}]];', 'Reflect.apply(...args)'),
+            ('const fn=Object.values; Object.values=undefined;', 'fn.call(null,{item:box})'),
+            ('function replace(){Object.values.apply=undefined; return [{item:box}];}',
+             'Object.values.apply(null,replace())'),
+        ):
+            source = ('const box={html:"safe"}; ' + setup + f' const out={call}; '
+                      'box.html=req.query.html; res.send(out[0].html);')
+            self.scan_sort(source, 'xss')
+            self.assert_runtime_sends(source, ['review-input'])
+
+    def test_object_projection_adapters_refuse_unknown_protocols(self):
+        for operation in (
+            'Object.values.apply(null,args);',
+            'Object.entries.apply(null,{0:{},length:1});',
+            'Function.prototype.call=unknown; Object.values.call(null,{item:"safe"});',
+            'delete Function.prototype.apply; Object.entries.apply(null,[{}]);',
+            'Object.values.apply=unknown; Object.values.apply(null,[{}]);',
+            'const args=[{}]; Object.defineProperty(args,"1",{get:unknown}); '
+            'Reflect.apply(Object.values,null,args);',
+            'delete Reflect.apply; Reflect.apply(Object.keys,null,[{}]);',
+            'const args=[{}]; args[1000000]=0; Reflect.apply(Object.values,null,args);',
+        ):
+            with self.subTest(operation=operation):
+                self.scan_sort('res.send(req.query.html); ' + operation, 'xss', partial='Object|Reflect')
+
     def test_object_projection_protocol_boundaries_keep_prior_findings(self):
         for operation in (
             'Object.values(unknown);',
             'Object.values({get html(){return req.query.html;}});',
             'const input={}; input[key]="fixed"; Object.values(input);',
             'const input={}; Object.defineProperty(input,"html",{get:external}); Object.values(input);',
-            'Object.values.call(Object,{html:"fixed"});',
+            'Object.values.bind(Object)({html:"fixed"});',
             'delete Object.values; Object.values({html:"fixed"});',
             'Object.values({__proto__:external,html:"fixed"});',
         ):

@@ -16,6 +16,7 @@ try {
 if (
   ts &&
   (typeof ts.createSourceFile !== "function" ||
+    typeof ts.createProgram !== "function" ||
     !ts.ScriptKind ||
     !ts.SyntaxKind ||
     typeof ts.forEachChild !== "function")
@@ -207,8 +208,35 @@ async function analyzeFileWithTs(filePath) {
     scriptKind,
   );
   const results = [];
-  const nextNavigationTerminators = new Set();
-  const nextNavigationNamespaces = new Set();
+  const nextNavigationTerminators = new Map();
+  const nextNavigationNamespaces = new Map();
+  let checker;
+  function symbolOf(identifier) {
+    if (!checker) {
+      // Binding needs only the parsed file. Keep library and dependency
+      // loading out of the scan, including projects with custom tsconfig.
+      const file = sourceFile.fileName;
+      const host = {
+        getSourceFile: name => name === file ? sourceFile : undefined,
+        fileExists: name => name === file,
+        readFile: name => name === file ? sourceText : undefined,
+        getCanonicalFileName: name => name,
+        getCurrentDirectory: () => "/",
+        getDefaultLibFileName: () => "lib.d.ts",
+        useCaseSensitiveFileNames: () => true,
+        getNewLine: () => "\n",
+        writeFile: () => {},
+      };
+      checker = ts.createProgram([file], {
+        noLib: true, noResolve: true, types: [], target: ts.ScriptTarget.Latest,
+      }, host).getTypeChecker();
+    }
+    return checker.getSymbolAtLocation(identifier);
+  }
+
+  function sameBinding(left, right) {
+    return ts.isIdentifier(left) && left.text === right.text && symbolOf(left) === symbolOf(right);
+  }
   const nextNavigationNoReturnExports = new Set([
     "redirect",
     "permanentRedirect",
@@ -223,19 +251,19 @@ async function analyzeFileWithTs(filePath) {
       if (!ts.isStringLiteral(stmt.moduleSpecifier)) continue;
       if (stmt.moduleSpecifier.text !== "next/navigation") continue;
       const clause = stmt.importClause;
-      if (!clause || !clause.namedBindings) continue;
+      if (!clause || clause.isTypeOnly || !clause.namedBindings) continue;
       const bindings = clause.namedBindings;
       if (ts.isNamedImports(bindings)) {
         for (const specifier of bindings.elements) {
           const imported = specifier.propertyName
             ? specifier.propertyName.text
             : specifier.name.text;
-          if (nextNavigationNoReturnExports.has(imported)) {
-            nextNavigationTerminators.add(specifier.name.text);
+          if (!specifier.isTypeOnly && nextNavigationNoReturnExports.has(imported)) {
+            nextNavigationTerminators.set(specifier.name.text, specifier.name);
           }
         }
       } else if (ts.isNamespaceImport(bindings)) {
-        nextNavigationNamespaces.add(bindings.name.text);
+        nextNavigationNamespaces.set(bindings.name.text, bindings.name);
       }
     }
   }
@@ -277,18 +305,20 @@ async function analyzeFileWithTs(filePath) {
   }
 
   function isUndefinedIdent(node) {
-    return ts.isIdentifier(node) && node.text === "undefined";
+    return ts.isIdentifier(node) && node.text === "undefined" && !symbolOf(node)?.declarations?.length;
   }
 
   function isKnownNoReturnCall(node) {
     if (!ts.isCallExpression(node)) return false;
     const callee = node.expression;
     if (ts.isIdentifier(callee)) {
-      return nextNavigationTerminators.has(callee.text);
+      const imported = nextNavigationTerminators.get(callee.text);
+      return !!imported && !!symbolOf(imported) && sameBinding(callee, imported);
     }
     if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)) {
+      const imported = nextNavigationNamespaces.get(callee.expression.text);
       return (
-        nextNavigationNamespaces.has(callee.expression.text) &&
+        !!imported && !!symbolOf(imported) && sameBinding(callee.expression, imported) &&
         nextNavigationNoReturnExports.has(callee.name.text)
       );
     }
@@ -313,7 +343,6 @@ async function analyzeFileWithTs(filePath) {
   }
 
   function findUsageAfter(statements, startIndex, identifier) {
-    const name = identifier.text;
     // Follow the paths reachable with a nullish guarded value. Unknown
     // predicates keep both branches, including strict tests that distinguish
     // null from undefined. Cache compound predicates shared by nested walks.
@@ -321,7 +350,7 @@ async function analyzeFileWithTs(filePath) {
     function truthWhenNullish(node) {
       if (outcomes.has(node)) return outcomes.get(node);
       let truth;
-      if (ts.isIdentifier(node) && node.text === name) {
+      if (sameBinding(node, identifier)) {
         truth = false;
       } else if (ts.isParenthesizedExpression(node)) {
         truth = truthWhenNullish(node.expression);
@@ -338,8 +367,8 @@ async function analyzeFileWithTs(filePath) {
             const skipRight = op === ts.SyntaxKind.AmpersandAmpersandToken ? !lhs : lhs;
             truth = skipRight ? lhs : truthWhenNullish(right);
           }
-        } else if ((ts.isIdentifier(left) && left.text === name && isNullish(right)) ||
-                   (ts.isIdentifier(right) && right.text === name && isNullish(left))) {
+        } else if ((sameBinding(left, identifier) && isNullish(right)) ||
+                   (sameBinding(right, identifier) && isNullish(left))) {
           if (op === ts.SyntaxKind.EqualsEqualsToken) truth = true;
           if (op === ts.SyntaxKind.ExclamationEqualsToken) truth = false;
         }
@@ -350,9 +379,6 @@ async function analyzeFileWithTs(filePath) {
 
     for (let i = startIndex + 1; i < statements.length; i++) {
       const stmt = statements[i];
-      if (ts.isVariableStatement(stmt) && stmt.declarationList.declarations.some(
-        d => ts.isIdentifier(d.name) && d.name.text === name,
-      )) return null;
       let found = null;
       // Return true when this receiver chain skips the rest of its expression
       // on a nullish guarded value, including arguments and computed keys.
@@ -383,7 +409,7 @@ async function analyzeFileWithTs(filePath) {
           ts.isElementAccessExpression(node);
         if (access || ts.isNonNullExpression(node)) {
           const receiver = node.expression;
-          if (access && ts.isIdentifier(receiver) && receiver.text === name) {
+          if (access && sameBinding(receiver, identifier)) {
             if (node.questionDotToken) return true;
             found = receiver;
             return false;
@@ -399,10 +425,20 @@ async function analyzeFileWithTs(filePath) {
         }
         return false;
       };
-      search(stmt);
-      if (found) return found;
+      // Each initializer runs before its binding is updated and before the
+      // next declarator. A bare var redeclaration leaves the value intact.
+      if (ts.isVariableStatement(stmt)) {
+        for (const declaration of stmt.declarationList.declarations) {
+          search(declaration);
+          if (found) return found;
+          if (declaration.initializer && sameBinding(declaration.name, identifier)) return null;
+        }
+      } else {
+        search(stmt);
+        if (found) return found;
+      }
       // A simple assignment evaluates its RHS using the previous binding.
-      if (statementAssigns(stmt, name)) return null;
+      if (statementAssigns(stmt, identifier)) return null;
       if (ts.isIfStatement(stmt)) {
         const truth = truthWhenNullish(stmt.expression);
         const arm = truth === true ? stmt.thenStatement : truth === false ? stmt.elseStatement : null;
@@ -412,26 +448,26 @@ async function analyzeFileWithTs(filePath) {
     return null;
   }
 
-  function statementAssigns(stmt, name) {
+  function statementAssigns(stmt, identifier) {
     if (ts.isExpressionStatement(stmt) && ts.isBinaryExpression(stmt.expression)) {
       if (
         stmt.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
         ts.isIdentifier(stmt.expression.left)
       ) {
-        return stmt.expression.left.text === name;
+        return sameBinding(stmt.expression.left, identifier);
       }
     }
     return false;
   }
 
-  function blockAssigns(node, name) {
-    if (statementAssigns(node, name)) return true;
+  function blockAssigns(node, identifier) {
+    if (statementAssigns(node, identifier)) return true;
     if (ts.isBlock(node)) {
-      return node.statements.some((s) => blockAssigns(s, name));
+      return node.statements.some((s) => blockAssigns(s, identifier));
     }
     if (ts.isIfStatement(node)) {
       return node.elseStatement
-        ? blockAssigns(node.thenStatement, name) && blockAssigns(node.elseStatement, name)
+        ? blockAssigns(node.thenStatement, identifier) && blockAssigns(node.elseStatement, identifier)
         : false;
     }
     return false;
@@ -454,7 +490,7 @@ async function analyzeFileWithTs(filePath) {
           // This logic seems correct for "guard clauses that fail to guard".
 
           if (guarded && !stmt.elseStatement && !blockHasExit(stmt.thenStatement)) {
-            if (blockAssigns(stmt.thenStatement, guarded.text)) return;
+            if (blockAssigns(stmt.thenStatement, guarded)) return;
             const usage = findUsageAfter(statements, idx, guarded);
             if (usage) {
               results.push({

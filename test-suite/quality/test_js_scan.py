@@ -647,6 +647,35 @@ class NarrowingGuardTests(unittest.TestCase):
         self.run_guard_cases({key: (prefix + tail + "\n}", lines)
                               for key, (tail, lines) in cases.items()})
 
+    def test_compiler_resolves_lexical_bindings_for_guards_and_uses(self):
+        self.require_compiler()
+        prefix = 'function f(v?: string) {\n  if (!v) warn();\n'
+        named = 'import { redirect as leave } from "next/navigation";\n'
+        namespace = 'import * as nav from "next/navigation";\n'
+        self.run_guard_cases({
+            "named-local": (named + 'function f(v: string | null, leave: () => void) {\n'
+                            '  if (!v) leave();\n  return v.length;\n}', [4]),
+            "namespace-local": (namespace + 'function f(v: string | null, nav: {redirect(): void}) {\n'
+                                '  if (!v) nav.redirect();\n  return v.length;\n}', [4]),
+            "named-import": (named + 'function f(v?: string) {\n  if (!v) leave("/login");\n'
+                             '  return v.length;\n}', []),
+            "namespace-import": (namespace + 'function f(v?: string) {\n  if (!v) nav.redirect("/login");\n'
+                                 '  return v.length;\n}', []),
+            "nested-parameter": (prefix + '  return ["hi"].map(v => v.length);\n}', []),
+            "destructured-parameter": (prefix + '  return [{k:"hi"}].map(({k:v}) => v.length);\n}', []),
+            "outer-after-shadow": (prefix + '  ["hi"].map(v => v.length);\n  return v.length;\n}', [4]),
+            "catch-binding": (prefix + '  try { run(); } catch(v: any) { log(v.message); }\n'
+                              '  return v.length;\n}', [4]),
+            "capture": (prefix + '  (() => log(v.length))();\n}', [3]),
+            "shadowed-write": ('function f(v?: string) {\n  if (!v) { { let v = "local"; v = "new"; } }\n'
+                               '  return v.length;\n}', [3]),
+            "undefined-local": ('function f(v: string, undefined: number) {\n  if (v === undefined) warn();\n'
+                                '  return v.length;\n}', []),
+            "bare-var": (prefix + '  var v;\n  return v.length;\n}', [4]),
+            "initializer-use": (prefix + '  var v = v.trim();\n  return v.length;\n}', [3]),
+            "ordered-declarators": (prefix + '  var v = "restored", n = v.length;\n  return n;\n}', []),
+        })
+
     def test_compiler_distinguishes_optional_receiver_from_optional_method(self):
         self.require_compiler()
         self.run_guard_cases({

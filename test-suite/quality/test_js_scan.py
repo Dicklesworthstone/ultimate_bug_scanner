@@ -540,6 +540,106 @@ class JsonReportMemoryTests(unittest.TestCase):
         return rss_kib
 
 
+@unittest.skipUnless(shutil.which("node"), "Node required")
+class NarrowingGuardTests(unittest.TestCase):
+    def run_guard_cases(self, cases, *, force_fallback=False):
+        artifacts = REPO_ROOT / "test-suite" / "artifacts"
+        artifacts.mkdir(exist_ok=True)
+        root = Path(tempfile.mkdtemp(prefix="js-guard-cases-", dir=artifacts))
+        files = root / "files.0"
+        selected = []
+        expected = []
+        for name, (body, lines) in cases.items():
+            path = root / (name if name.endswith(".tsx") else name + ".ts")
+            path.write_text(body + "\n", encoding="utf-8")
+            selected.append(os.fsencode(path))
+            expected.extend((str(path), line) for line in lines)
+        files.write_bytes(b"\0".join(selected) + b"\0")
+        args = ["node"]
+        if force_fallback:
+            preload = root / "without-compiler.cjs"
+            preload.write_text('const Module = require("module");\n'
+                               'const load = Module._load;\n'
+                               'Module._load = function(name, ...args) {\n'
+                               '  return name === "typescript" ? null : load.call(this, name, ...args);\n};\n')
+            args += ["--require", str(preload)]
+        run = subprocess.run([*args, str(HELPERS_DIR / "type_narrowing_ts.js"),
+                              str(root), f"--files-from={files}", "--jsonl"],
+                             cwd=HELPERS_DIR, capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        rows = [json.loads(line) for line in run.stdout.splitlines()]
+        self.assertEqual([(row["path"], row["line"]) for row in rows], expected)
+
+    def test_text_fallback_checks_immediate_use_after_guard(self):
+        self.run_guard_cases({
+            "inline": ('function render(value: string | null) {\n'
+                       '  if (!value) { console.warn("missing"); }\n  return value.length;\n}', [3]),
+            "multiline": ('function render(value: string | null) {\n  if (!value) {\n'
+                          '    console.warn("return } please"); // }\n  }\n  return value[0];\n}', [5]),
+            "optional": ('function render(value: string | null) {\n'
+                         '  if (!value) console.warn("missing");\n  return value?.length;\n}', []),
+            "recheck": ('function render(value: string | null) {\n'
+                        '  if (!value) console.warn("missing");\n  if (value) return value.length;\n}', []),
+            "repair": ('function render(value: string | null) {\n'
+                       '  if (!value) console.warn(value = "replacement");\n  return value.length;\n}', []),
+            "never": ('declare function fail(): never;\nfunction render(value?: string) {\n'
+                      '  if (!value) { fail(); }\n  return value.length;\n}', []),
+            "closure": ('function render(value?: string) {\n  function logger() { value = "fixed"; }\n'
+                        '  if (!value) logger();\n  return value.length;\n}', []),
+            "shadow": ('function render(value?: string) {\n  const console = {warn() { value = "fixed"; }};\n'
+                       '  if (!value) console.warn();\n  return value.length;\n}', []),
+            "member-write": ('function render(value?: string) {\n  console.warn = () => { value = "fixed"; };\n'
+                             '  if (!value) console.warn();\n  return value.length;\n}', []),
+            "nested": ('function render(value?: string) {\n  const repair = () => { value = "fixed"; };\n'
+                       '  if (!value) console.warn(repair());\n  return value.length;\n}', []),
+            "redirect": ('import { redirect as leave } from "next/navigation";\n'
+                         'function render(value: string | null) {\n'
+                         '  if (!value) { leave("/login"); }\n  return value.length;\n}', []),
+        }, force_fallback=True)
+
+    def test_text_fallback_refines_only_known_code_lines(self):
+        fake = 'if (!value) {}\nreturn value.length'
+        real = 'function show(value?: string) {\n  if (!value) {}\n  return value.length;\n}'
+        self.run_guard_cases({
+            "template": ('const doc = `\n' + fake + '\n`;\n' + real, [7]),
+            "comment": ('/*\n' + fake + '\n*/\n' + real, [7]),
+            "escaped": ('const doc = "continued\\\nif (!value) {}\\\nreturn value.length";\n' + real, [6]),
+            "nested": ('const doc = `${ `\n' + fake + '\n` }`;', []),
+            "view.tsx": (real + '\nconst view = <pre>\n' + fake + '\n</pre>;', [3]),
+            "line-separator": ('// text\u2028const doc = `\n' + fake + '\n`;', []),
+        }, force_fallback=True)
+
+    def test_compiler_distinguishes_optional_receiver_from_optional_method(self):
+        probe = subprocess.run(["node", "-e", "try { process.exit(typeof require('typescript').createSourceFile === 'function' ? 0 : 1) } catch { process.exit(1) }"],
+                               cwd=HELPERS_DIR, capture_output=True, timeout=10)
+        if probe.returncode:
+            self.skipTest("TypeScript compiler API required")
+        self.run_guard_cases({
+            "property": ('function render(value?: string) {\n  if (!value) console.warn("missing");\n'
+                         '  return value?.length;\n}', []),
+            "element": ('function render(value?: string) {\n  if (!value) console.warn("missing");\n'
+                        '  return value?.[0];\n}', []),
+            "call": ('function render(value?: () => void) {\n  if (!value) console.warn("missing");\n'
+                     '  return value?.();\n}', []),
+            "later": ('function render(value?: string) {\n  if (!value) console.warn("missing");\n'
+                      '  const maybe = value?.length;\n  return value.length;\n}', [4]),
+            "safe-index-argument": ('function render(v?: any) {\n  if (!v) console.warn("missing");\n'
+                                    '  return v?.[v.length];\n}', []),
+            "safe-call-argument": ('function render(v?: any) {\n  if (!v) console.warn("missing");\n'
+                                   '  return v?.(v.length);\n}', []),
+            "safe-method-argument": ('function render(v?: any) {\n  if (!v) console.warn("missing");\n'
+                                     '  return v?.f(v.length);\n}', []),
+            "grouped-call": ('function render(v?: any) {\n  if (!v) console.warn("missing");\n'
+                             '  return (v?.f)(v.length);\n}', [3]),
+            "other-chain": ('function render(v?: any, other?: any) {\n  if (!v) console.warn("missing");\n'
+                            '  return other?.f(v.length);\n}', [3]),
+            "asserted-member": ('function render(v?: any) {\n  if (!v) console.warn("missing");\n'
+                                '  return v?.f!(v.length);\n}', []),
+            "method": ('function render(value?: { f?: () => void }) {\n  if (!value) console.warn("missing");\n'
+                       '  return value.f?.();\n}', [3]),
+        })
+
+
 @unittest.skipUnless(shutil.which("ast-grep") and shutil.which("node"),
                      "real ast-grep and Node required")
 class NarrowingReportIntegrationTests(unittest.TestCase):

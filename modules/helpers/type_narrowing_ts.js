@@ -337,33 +337,29 @@ async function analyzeFileWithTs(filePath) {
         return null;
       }
       let found = null;
+      // Return true when this receiver chain skips the rest of its expression
+      // on a nullish guarded value, including arguments and computed keys.
       const search = (node) => {
-        if (found) return;
-        if (
-          ts.isCallExpression(node) &&
-          ts.isIdentifier(node.expression) &&
-          node.expression.text === name
-        ) {
-          found = node.expression;
-          return;
+        if (found) return false;
+        const access = ts.isCallExpression(node) || ts.isPropertyAccessExpression(node) ||
+          ts.isElementAccessExpression(node);
+        if (access || ts.isNonNullExpression(node)) {
+          const receiver = node.expression;
+          if (access && ts.isIdentifier(receiver) && receiver.text === name) {
+            if (node.questionDotToken) return true;
+            found = receiver;
+            return false;
+          }
+          if (search(receiver) && ts.isOptionalChain(node)) return true;
+          ts.forEachChild(node, child => {
+            if (child !== receiver) search(child);
+          });
+        } else {
+          // Parentheses end an optional chain. Their enclosing call still
+          // evaluates arguments even if the parenthesized value is undefined.
+          ts.forEachChild(node, child => { search(child); });
         }
-        if (
-          ts.isPropertyAccessExpression(node) &&
-          ts.isIdentifier(node.expression) &&
-          node.expression.text === name
-        ) {
-          found = node.expression;
-          return;
-        }
-        if (
-          ts.isElementAccessExpression(node) &&
-          ts.isIdentifier(node.expression) &&
-          node.expression.text === name
-        ) {
-          found = node.expression;
-          return;
-        }
-        ts.forEachChild(node, search);
+        return false;
       };
       search(stmt);
       if (found) return found;
@@ -433,6 +429,77 @@ async function analyzeFileWithTs(filePath) {
   return results;
 }
 
+// Mark line starts whose enclosing lexical context is known without a parser.
+// A regex/division slash, template substitution or possible JSX tag needs
+// expression context; leave the remaining lines to the original heuristic.
+function guardCodeLines(lines, jsx) {
+  const code = new Uint8Array(lines.length);
+  let state = "";
+  for (let line = 0; line < lines.length; line++) {
+    const source = lines[line];
+    if (/[\r\u2028\u2029]/.test(source)) return code;  // Additional ECMAScript line terminator.
+    code[line] = state === "" ? 1 : 0;
+    for (let i = 0; i < source.length; i++) {
+      const ch = source[i];
+      const next = source[i + 1];
+      if (state === "/*") {
+        if (ch === "*" && next === "/") {
+          state = "";
+          i++;
+        }
+      } else if (state) {
+        if (ch === "\\") i++;
+        else if (ch === state) state = "";
+        else if (state === "\x60" && ch === "$" && next === "{") return code;
+      } else if (ch === "/" && next === "/") {
+        break;
+      } else if (ch === "/" && next === "*") {
+        state = "/*";
+        i++;
+      } else if (ch === "/" || (jsx && ch === "<")) {
+        return code;
+      } else if (ch === "'" || ch === '"' || ch === "\x60") {
+        state = ch;
+      }
+    }
+  }
+  return code;
+}
+
+// Only empty guards and ordinary console logging have a known fallthrough.
+// A project helper may throw or repair a captured variable before returning.
+function loggingGuardEnd(lines, start, tail, plainConsole) {
+  let braced = false;
+  let started = false;
+  for (let line = start; line < Math.min(lines.length, start + 25); line++) {
+    // Hide delimiters inside complete strings and ignore trailing comments.
+    // Templates, regexes, multiline strings and block comments are outside
+    // this proof. Never infer scope from a brace in one of those constructs.
+    let code = (line === start ? tail : lines[line])
+      .replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\/.*$/g, token =>
+        token.startsWith("//") ? "" : "0").trim();
+    if (!code) continue;
+    if (/['"\x60/\\]/.test(code)) return null;
+    if (!started) {
+      started = true;
+      braced = code.startsWith("{");
+      if (braced) code = code.slice(1).trim();
+    }
+    const closes = braced && code.endsWith("}");
+    if (closes) code = code.slice(0, -1).trim();
+    if (/[{}]/.test(code)) return null;
+    for (const statement of code.split(";").map(s => s.trim()).filter(Boolean)) {
+      if (!plainConsole || !/^console\.(?:debug|info|log|warn|error|trace)\s*\(\s*[\d.,\s]*\)$/.test(statement)) {
+        return null;
+      }
+    }
+    if (closes || !braced) {
+      return line;
+    }
+  }
+  return null;
+}
+
 async function analyzeFileFallback(filePath) {
   const text = await fs.readFile(filePath, "utf8");
   const lines = text.split(/\r?\n/);
@@ -441,6 +508,10 @@ async function analyzeFileFallback(filePath) {
     /from\s+['"]next\/navigation['"]/.test(text) ||
     /require\(\s*['"]next\/navigation['"]\s*\)/.test(text);
   const noReturnCall = /\b(?:redirect|permanentRedirect|notFound|forbidden|unauthorized)\s*\(/;
+  // A binding declaration, assignment or escape of console (or one of its
+  // methods) prevents treating a logging call as the ordinary built-in.
+  let guardLines;
+  const plainConsole = !/\bconsole\b(?!\s*\.\s*(?:debug|info|log|warn|error|trace)\s*\()/.test(text);
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     // Match both loose (==) and strict (===) equality to be consistent with AST analyzer
@@ -457,6 +528,28 @@ async function analyzeFileFallback(filePath) {
     // A single-line guard puts its terminator on the guard line itself
     // (`if (!value) continue;`), after the closing parenthesis.
     const guardTail = line.slice(guard.index + guard[0].length);
+    if (!guardLines) guardLines = guardCodeLines(lines, /\.tsx$/i.test(filePath));
+    const bodyEnd = guardLines[i] && !line.slice(0, guard.index).trim()
+      ? loggingGuardEnd(lines, i, guardTail, plainConsole) : null;
+    if (bodyEnd !== null) {
+      // Only override the old lookahead when the next statement evaluates a
+      // direct dereference. A recheck, reassignment, optional chain or new
+      // control-flow construct cannot be treated as that witness.
+      let next = bodyEnd + 1;
+      while (next < Math.min(lines.length, i + 25) && !lines[next].trim()) next++;
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const direct = new RegExp(
+        "^\\s*(?:return\\s+|(?:const|let|var)\\s+[\\w$]+\\s*=\\s*|" +
+        "(?:[\\w$]+\\.)*[\\w$]+\\s*\\(\\s*)?" + escaped + "(?:\\.|\\s*\\[)"
+      );
+      if (next < Math.min(lines.length, i + 25) && guardLines[next] && direct.test(lines[next])) {
+        results.push({
+          location: { path: filePath, line: next + 1, col: 1 },
+          message: `Value '${name}' checked earlier but used without return (text heuristic)`,
+        });
+        continue;
+      }
+    }
     if (terminator.test(guardTail) || (nextNavigationImport && noReturnCall.test(guardTail))) {
       exits = true;
     }

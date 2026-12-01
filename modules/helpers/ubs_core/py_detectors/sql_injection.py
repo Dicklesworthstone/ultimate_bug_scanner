@@ -3599,6 +3599,15 @@ class SQLInjectionAnalyzer(ast.NodeVisitor):
             return None if truth is None else not truth
         if isinstance(node, ast.Compare):
             return self._evaluated_comparison_truths.get(node)
+        if isinstance(node, ast.Call):
+            target = self.ownership_call_target(node)
+            if target and target[0] == 'function' and target[1] in self._sealed_closures:
+                body = target[1].body
+                if len(body) == 1 and isinstance(body[0], ast.Return):
+                    # A sealed constant-return predicate has already run its
+                    # eager arguments. Its exact truth can stop the consumer
+                    # before an unreachable SQL call or generator iteration.
+                    return self.literal_truth(body[0].value)
         return self.literal_truth(node)
 
     def visit_For(self, node):
@@ -7105,15 +7114,20 @@ class SQLInjectionAnalyzer(ast.NodeVisitor):
                              and self.has_collection_key_callbacks()
                              and self.collection_key_effects_unmodeled()
                              or self._short_circuiting
-                             and target[1] in self.ownership_bindings().local_sql_effects())):
+                             and (target[1] in self.ownership_bindings().local_sql_effects()
+                                  or isinstance(target[1], ast.FunctionDef)
+                                  and len(target[1].body) == 1
+                                  and isinstance(target[1].body[0], ast.Return)))):
                     # A return-shape proof alone is not a text-provenance
                     # proof. Interpret a stable local string or SQL helper
                     # with its actual inputs, even with no enclosing list.
                     # A nonlocal receiver/callable write can also introduce a
                     # set.update path; the cell model must interpret or refuse
                     # that alias instead of discarding its deferred effects.
-                    # SQL effects inside a predicate need the same guarded
-                    # closure transfer as explicit calls to cursor.execute.
+                    # A single-expression predicate can use the same guarded
+                    # transfer as a SQL-bearing helper. Its actual argument
+                    # shapes and every expression callback still need proof;
+                    # this does not certify arbitrary statement protocols.
                     self.sealed_list_captures(target[1], allow_empty=True)
                     if (target[1] not in self._sealed_closures
                             and self.declared_closure_cells(target[1])

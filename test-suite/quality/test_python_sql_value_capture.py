@@ -1204,6 +1204,87 @@ class SQLValueCaptureTests(unittest.TestCase):
                 with self.subTest(consumer=consumer, unreachable=shape):
                     self.inspect(f'boolean-helper-{consumer}-{shape}', source, ())
 
+    def test_boolean_generator_local_expression_predicates(self):
+        unsafe = 'f"SELECT count(*) FROM users WHERE name = \'{user}\'"'
+        bound = '"SELECT count(*) FROM users WHERE name = ?", (user,)'
+        predicates = (
+            ('numeric', 'value', 'value > 0', 'ready(item)', '(1, 2)', False),
+            ('captured', 'value', 'value > threshold', 'ready(item)', '(1, 2)', False),
+            ('keyword', 'value, *, threshold=0', 'value > threshold',
+             'ready(value=item)', '(1, 2)', False),
+            ('length', 'value', 'len(value) > 0', 'ready(item)', '("a", "b")', False),
+            ('tuple', 'value', 'value[0] > 0', 'ready(item)', '((1,), (2,))', False),
+            ('filter', 'value', 'value > 0', 'ready(item)', '(1, 2)', True),
+        )
+        for consumer in ('all', 'any'):
+            for label, parameters, result, call, iterable, is_filter in predicates:
+                for safety, statement, expected_rows in (('unsafe', unsafe, 2), ('bound', bound, 0)):
+                    expression = (f'cursor.execute({statement}) is None for item in {iterable} if {call}'
+                                  if is_filter else
+                                  f'{call} and cursor.execute({statement}) is None for item in {iterable}')
+                    source = program('    threshold = 0\n'
+                                     f'    def ready({parameters}):\n        return {result}\n'
+                                     '    cursor.execute("SELECT count(*) FROM users WHERE name = \'alice\'")\n'
+                                     f'    {consumer}({expression})\n'
+                                     '    return cursor.fetchone()[0]\n')
+                    name = f'expression-predicate-{consumer}-{label}-{safety}'
+                    with self.subTest(case=name):
+                        self.assertEqual(sqlite_witness(self.artifacts, name, source)['rows'], expected_rows)
+                        self.inspect(name, source, ((CRITICAL, 6),) if safety == 'unsafe' else ())
+
+    def test_boolean_generator_constant_helpers_keep_short_circuit_and_eager_arguments(self):
+        unsafe = 'f"SELECT count(*) FROM users WHERE name = \'{user}\'"'
+        for consumer in ('all', 'any'):
+            for label, result, operation in (
+                    ('false', 'False', 'and'), ('zero', '0', 'and'),
+                    ('empty', '""', 'and'), ('none', 'None', 'and'), ('true', 'True', 'or')):
+                source = program(f'    def ready(value):\n        return {result}\n'
+                                 '    cursor.execute("SELECT count(*) FROM users WHERE name = \'alice\'")\n'
+                                 f'    {consumer}(ready(item) {operation} cursor.execute({unsafe}) is None'
+                                 ' for item in (1, 2))\n'
+                                 '    return cursor.fetchone()[0]\n')
+                name = f'constant-predicate-{consumer}-{label}'
+                with self.subTest(case=name):
+                    self.assertEqual(sqlite_witness(self.artifacts, name, source)['rows'], 1)
+                    self.inspect(name, source, ())
+            source = program('    def ready(value):\n        return False\n'
+                             f'    {consumer}(ready(cursor.execute({unsafe})) and False for item in (1, 2))\n'
+                             '    return cursor.fetchone()[0]\n')
+            name = 'constant-predicate-eager-argument-' + consumer
+            self.assertEqual(sqlite_witness(self.artifacts, name, source)['rows'], 2)
+            self.inspect(name, source, ((CRITICAL, 4),))
+
+    def test_boolean_generator_expression_helpers_keep_effect_boundaries(self):
+        helpers = (
+            ('overloaded', '    def ready(value):\n        return value > 0\n', 'ready(user)', 'item'),
+            ('property', '    def ready(value):\n        return value.ready\n', 'ready(user)', 'item'),
+            ('opaque', '    def ready(value):\n        return callback(value)\n', 'ready(item)', 'item'),
+            ('variadic', '    def ready(*values):\n        return True\n', 'ready(item)', 'item'),
+            ('decorated', '    @decorate\n    def ready(value):\n        return True\n', 'ready(item)', 'item'),
+            ('escaped', '    def ready(value):\n        return True\n    expose(ready)\n', 'ready(item)', 'item'),
+            ('default-effects', '    def ready(value=callback()):\n        return value > 0\n', 'ready()', 'item'),
+            ('context', '    def ready(value):\n        with value:\n            return True\n', 'ready(user)', 'item'),
+            ('rebound', '    def ready(value):\n        return True\n    ready = lambda value: True\n',
+             'ready(item)', 'item'),
+            ('changed-default', '    def ready(value=0):\n        return value > 0\n'
+             '    ready.__defaults__ = (user,)\n', 'ready()', 'item'),
+            ('captured-shadow', '    item = 0\n    def ready(value):\n        return value > item\n',
+             'ready(item)', 'item'),
+        )
+        for consumer in ('all', 'any'):
+            for label, helper, call, target in helpers:
+                source = program('    cursor.execute(f"SELECT {user}")\n' + helper
+                                 + f'    {consumer}({call} and cursor.execute("SELECT 1") is None'
+                                 + f' for {target} in (1, 2))\n')
+                path = self.artifacts / f'expression-predicate-refusal-{consumer}-{label}.py'
+                path.write_text(source, encoding='utf-8')
+                found = []
+                with self.subTest(consumer=consumer, boundary=label):
+                    with self.assertRaisesRegex(detector.SQLFlowLimit, 'incomplete'):
+                        for rule, _, line, _, _ in detector.find([path]):
+                            found.append((rule, line))
+                    self.assertEqual(found, [(CRITICAL, 2)])
+
     def test_boolean_generator_local_sql_helper_boundaries(self):
         unsafe = 'f"SELECT {user}"'
         for label, helper in (

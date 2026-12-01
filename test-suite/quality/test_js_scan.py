@@ -609,11 +609,46 @@ class NarrowingGuardTests(unittest.TestCase):
             "line-separator": ('// text\u2028const doc = `\n' + fake + '\n`;', []),
         }, force_fallback=True)
 
-    def test_compiler_distinguishes_optional_receiver_from_optional_method(self):
+    def require_compiler(self):
         probe = subprocess.run(["node", "-e", "try { process.exit(typeof require('typescript').createSourceFile === 'function' ? 0 : 1) } catch { process.exit(1) }"],
                                cwd=HELPERS_DIR, capture_output=True, timeout=10)
         if probe.returncode:
             self.skipTest("TypeScript compiler API required")
+
+    def test_compiler_checks_only_reachable_nullish_reads(self):
+        self.require_compiler()
+        prefix = ('function render(value: string | null | undefined, next: string, enabled: boolean, '
+                  'undefined: unknown, obj: any) {\n  if (!value) console.warn("missing");\n')
+        cases = {
+            "truthy": ("if (value) return value.length;", []),
+            "truthyElse": ("if (value) return value.length;\nelse return value.length;", [4]),
+            "short": ("return value && value.length && value.toString();", []),
+            "or": ("return value || value.length;", [3]),
+            "falseAnd": ("return !value && value.length;", [3]),
+            "falseOr": ("return !value || value.length;", []),
+            "coalesce": ("return value ?? value.length;", [3]),
+            "ternary": ("return (value != null) ? value.length : 0;", []),
+            "ternaryBad": ("return value ? 0 : value.length;", [3]),
+            "unknown": ("if (enabled) return value.length;", [3]),
+            "repair": ("value = next;\nreturn value.length;", []),
+            "rhs": ("value = value.trim();\nreturn value.length;", [3]),
+            "rhsChain": ("value = value?.trim() ?? next;\nreturn value.length;", []),
+            "exit": ("if (null == value) return;\nreturn value.length;", []),
+            "continuing": ("if (null == value) console.warn('again');\nreturn value.length;", [4,4]),
+            "elseExit": ("if (value) consume(value.length); else throw Error();\nreturn value.length;", []),
+            "strict": ("if (value !== null) return value.length;", [3]),
+            "shadowUndefined": ("if (value != undefined) return value.length;", [3]),
+            "conditionRead": ("if (value.length || enabled) return;\nreturn value;", [3]),
+            "nextUnsafe": ("if (value) consume(value.length);\nreturn value.length;", [4]),
+            "negativeParentheses": ("return (!(value)) || value.length;", []),
+            "unevaluatedPositive": ("return null != value && value?.trim().length;", []),
+            "propertyDecoy": ("if (obj.value) return value.length;", [3]),
+        }
+        self.run_guard_cases({key: (prefix + tail + "\n}", lines)
+                              for key, (tail, lines) in cases.items()})
+
+    def test_compiler_distinguishes_optional_receiver_from_optional_method(self):
+        self.require_compiler()
         self.run_guard_cases({
             "property": ('function render(value?: string) {\n  if (!value) console.warn("missing");\n'
                          '  return value?.length;\n}', []),

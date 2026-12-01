@@ -295,52 +295,90 @@ async function analyzeFileWithTs(filePath) {
     return false;
   }
 
-  function blockHasExit(node) {
+  function blockHasExit(node, includeCalls = true) {
     if (ts.isReturnStatement(node) || ts.isThrowStatement(node)) return true;
     // `continue`/`break` end the current iteration or the enclosing
     // loop/switch, so the statements that follow in this block are only
     // reached when the guard did not fire (GH #76).
     if (ts.isContinueStatement(node) || ts.isBreakStatement(node)) return true;
-    if (ts.isExpressionStatement(node) && isKnownNoReturnCall(node.expression)) return true;
-    if (ts.isCallExpression(node) && isKnownNoReturnCall(node)) return true;
-    if (ts.isBlock(node)) return node.statements.some(blockHasExit);
+    if (includeCalls && ts.isExpressionStatement(node) && isKnownNoReturnCall(node.expression)) return true;
+    if (includeCalls && ts.isCallExpression(node) && isKnownNoReturnCall(node)) return true;
+    if (ts.isBlock(node)) return node.statements.some(stmt => blockHasExit(stmt, includeCalls));
     if (ts.isIfStatement(node)) {
       return node.elseStatement
-        ? blockHasExit(node.thenStatement) && blockHasExit(node.elseStatement)
+        ? blockHasExit(node.thenStatement, includeCalls) && blockHasExit(node.elseStatement, includeCalls)
         : false;
-    }
-    return false;
-  }
-
-  function statementRedefines(stmt, name) {
-    if (ts.isVariableStatement(stmt)) {
-      return stmt.declarationList.declarations.some(
-        (d) => ts.isIdentifier(d.name) && d.name.text === name,
-      );
-    }
-    if (ts.isExpressionStatement(stmt) && ts.isBinaryExpression(stmt.expression)) {
-      if (
-        stmt.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-        ts.isIdentifier(stmt.expression.left)
-      ) {
-        return stmt.expression.left.text === name;
-      }
     }
     return false;
   }
 
   function findUsageAfter(statements, startIndex, identifier) {
     const name = identifier.text;
+    // Follow the paths reachable with a nullish guarded value. Unknown
+    // predicates keep both branches, including strict tests that distinguish
+    // null from undefined. Cache compound predicates shared by nested walks.
+    const outcomes = new WeakMap();
+    function truthWhenNullish(node) {
+      if (outcomes.has(node)) return outcomes.get(node);
+      let truth;
+      if (ts.isIdentifier(node) && node.text === name) {
+        truth = false;
+      } else if (ts.isParenthesizedExpression(node)) {
+        truth = truthWhenNullish(node.expression);
+      } else if (ts.isPrefixUnaryExpression(node) &&
+                 node.operator === ts.SyntaxKind.ExclamationToken) {
+        const inner = truthWhenNullish(node.operand);
+        if (inner !== undefined) truth = !inner;
+      } else if (ts.isBinaryExpression(node)) {
+        const { left, right, operatorToken } = node;
+        const op = operatorToken.kind;
+        if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken) {
+          const lhs = truthWhenNullish(left);
+          if (lhs !== undefined) {
+            const skipRight = op === ts.SyntaxKind.AmpersandAmpersandToken ? !lhs : lhs;
+            truth = skipRight ? lhs : truthWhenNullish(right);
+          }
+        } else if ((ts.isIdentifier(left) && left.text === name && isNullish(right)) ||
+                   (ts.isIdentifier(right) && right.text === name && isNullish(left))) {
+          if (op === ts.SyntaxKind.EqualsEqualsToken) truth = true;
+          if (op === ts.SyntaxKind.ExclamationEqualsToken) truth = false;
+        }
+      }
+      outcomes.set(node, truth);
+      return truth;
+    }
+
     for (let i = startIndex + 1; i < statements.length; i++) {
       const stmt = statements[i];
-      if (statementRedefines(stmt, name)) {
-        return null;
-      }
+      if (ts.isVariableStatement(stmt) && stmt.declarationList.declarations.some(
+        d => ts.isIdentifier(d.name) && d.name.text === name,
+      )) return null;
       let found = null;
       // Return true when this receiver chain skips the rest of its expression
       // on a nullish guarded value, including arguments and computed keys.
       const search = (node) => {
         if (found) return false;
+        if (ts.isIfStatement(node) || ts.isConditionalExpression(node)) {
+          const isIf = ts.isIfStatement(node);
+          const condition = isIf ? node.expression : node.condition;
+          search(condition);
+          const truth = truthWhenNullish(condition);
+          if (truth !== false) search(isIf ? node.thenStatement : node.whenTrue);
+          const other = isIf ? node.elseStatement : node.whenFalse;
+          if (truth !== true && other) search(other);
+          return false;
+        }
+        if (ts.isBinaryExpression(node)) {
+          const op = node.operatorToken.kind;
+          if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken) {
+            search(node.left);
+            const truth = truthWhenNullish(node.left);
+            if (op === ts.SyntaxKind.AmpersandAmpersandToken ? truth !== false : truth !== true) {
+              search(node.right);
+            }
+            return false;
+          }
+        }
         const access = ts.isCallExpression(node) || ts.isPropertyAccessExpression(node) ||
           ts.isElementAccessExpression(node);
         if (access || ts.isNonNullExpression(node)) {
@@ -363,6 +401,13 @@ async function analyzeFileWithTs(filePath) {
       };
       search(stmt);
       if (found) return found;
+      // A simple assignment evaluates its RHS using the previous binding.
+      if (statementAssigns(stmt, name)) return null;
+      if (ts.isIfStatement(stmt)) {
+        const truth = truthWhenNullish(stmt.expression);
+        const arm = truth === true ? stmt.thenStatement : truth === false ? stmt.elseStatement : null;
+        if (arm && blockHasExit(arm, false)) return null;
+      }
     }
     return null;
   }

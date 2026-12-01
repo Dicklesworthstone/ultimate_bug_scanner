@@ -10,6 +10,10 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Follow short-circuit and conditional evaluation in TypeScript null checks.
+  A guarded dereference is reported at the first reachable use, including
+  the right-hand side of a reassignment.
+
 - Publish a combined report only after its findings and completion status are
   assembled. A report writer failure now produces an error and preserves an
   existing report and baseline.

@@ -10,6 +10,10 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Trace environment variables expanded by Python `os.path.expandvars`,
+  `posixpath.expandvars` and `ntpath.expandvars`, including byte strings and
+  imported aliases. Respect each platform’s placeholder and escape rules.
+
 - Track per-key values and aliases through native Ruby `Hash#merge`,
   `merge!`, `update` and `replace`. Report incomplete analysis when a branch
   can supply a custom conversion or a non-Hash operand.

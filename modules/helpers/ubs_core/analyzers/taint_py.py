@@ -89,7 +89,13 @@ _STDIN_PARSER_CARRIERS = (_STDIN_EAGER_PARSERS | _STDIN_CSV_PARSERS | _STDIN_STR
 _STDIN_OPAQUE_ARGUMENTS = '@stdin:opaque-arguments'
 _TEXT_SOURCE_CALLS = frozenset({'os.getenv', 'os.environ.get', 'os.environ.__getitem__'})
 _TEXT_SOURCE_CARRIERS = _TEXT_SOURCE_CALLS | frozenset({'os', 'os.environ', 'os.environb', 'os._Environ'})
-_SOURCE_MEMBERS = {'os': frozenset({'getenv', 'getenvb', 'environ', 'environb', 'get_exec_path'}),
+_ENV_PATH_CALLS = frozenset({'os.get_exec_path', 'os.path.expandvars', 'posixpath.expandvars', 'ntpath.expandvars'})
+_POSIX_VARIABLE = re.compile(r'\$(\w+|\{[^}]*\}?)', re.ASCII)
+# Single quotes, $$, %% and unterminated percent/braced fields are consumed
+# by ntpath without reading an environment value.
+_WINDOWS_VARIABLE = re.compile(r"'[^']*'?|%(%|[^%]*%?)|\$(\$|[-\w]+|\{[^}]*\}?)", re.ASCII)
+_SOURCE_MEMBERS = {'os': frozenset({'getenv', 'getenvb', 'environ', 'environb', 'get_exec_path', 'path'}),
+                   **{module: frozenset({'expandvars'}) for module in ('os.path', 'ntpath', 'posixpath')},
                    'sys': frozenset({'argv', 'orig_argv', 'stdin', '__stdin__'}),
                    'builtins': frozenset({'iter', 'list', 'tuple', 'next', 'zip', 'enumerate', 'filter', 'map', 'len', 'bytearray'}),
                    'json': frozenset({'load', 'loads', 'JSONDecoder', '_default_decoder'}),
@@ -1499,6 +1505,37 @@ def _literal_text(node):
     if isinstance(node, _LiteralString):
         return node.value
     return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def _expands_environment(path, api):
+    """Whether a native path template can read an environment variable."""
+    if isinstance(path, bytes):
+        path = path.decode('latin-1')  # Only ASCII punctuation controls either grammar.
+    patterns = ((_POSIX_VARIABLE,) if api == 'posixpath.expandvars' else
+                (_WINDOWS_VARIABLE,) if api == 'ntpath.expandvars' else
+                (_POSIX_VARIABLE, _WINDOWS_VARIABLE))
+    for pattern in patterns:
+        for match in pattern.finditer(path):
+            if match.lastindex is None:
+                continue
+            name = match[match.lastindex]
+            if pattern is _WINDOWS_VARIABLE and match.lastindex == 1:
+                name = name[:-1] if name.endswith('%') else ''
+            elif name.startswith('{'):
+                # Earlier posixpath versions continue scanning an unclosed
+                # braced field for later bare variables. Check once at EOF.
+                if (pattern is _POSIX_VARIABLE and not name.endswith('}')
+                        and re.search(r'\$\w+', name, re.ASCII)):
+                    return True
+                name = name[1:-1] if name.endswith('}') else ''
+            elif name == '$':
+                continue
+            # Windows may expose a drive's current directory through =C:.
+            if (name and '\0' not in name
+                    and ('=' not in name or pattern is _WINDOWS_VARIABLE
+                         and name.startswith('=') and '=' not in name[1:])):
+                return True
+    return False
 
 
 def _interpreter_kind(program):
@@ -8423,24 +8460,42 @@ class _Flow:
             if isinstance(value, _SymbolicValue):
                 self.value_parameters.add(value.parameter)
 
-    def exec_path_reads_environment(self, node, keyword_nodes):
-        """os.get_exec_path reads the process PATH only when env can be None."""
+    def environment_path_source(self, name, node, keyword_nodes):
+        search_path = name == 'os.get_exec_path'
+        parameter = 'env' if search_path else 'path'
         positional = [arg for arg in node.args if not isinstance(arg, ast.Starred)]
-        if (len(positional) > 1 or any(key not in {'env', None} for key in keyword_nodes)
-                or positional and 'env' in keyword_nodes):
-            return False
-        env = positional[0] if positional else keyword_nodes.get('env')
-        if env is None:
-            return True  # Omitted, or unpacking may have supplied None.
-        if isinstance(env, ast.Dict):
-            return False
-        binding = self.expression_bindings.get(env)
-        self.require_value(binding)
-        # An explicit mapping supplies its own PATH. Its argument provenance
-        # already flows through the result. Unknown values may instead be None.
-        return any(not isinstance(choice, (_LiteralMapping, _LiteralString, ast.Constant))
-                   or isinstance(choice, ast.Constant) and choice.value is None
-                   for choice in _binding_choices(binding))
+        if (len(positional) > 1 or any(key not in {None, parameter} for key in keyword_nodes)
+                or positional and parameter in keyword_nodes):
+            return CLEAN
+        argument = positional[0] if positional else keyword_nodes.get(parameter)
+        if argument is None:
+            reads_environment = search_path or bool(node.args) or None in keyword_nodes
+        else:
+            binding = self.expression_bindings.get(argument)
+            self.require_value(binding)
+            reads_environment = False
+            for choice in _binding_choices(binding):
+                if search_path:
+                    # A supplied mapping replaces os.environ wholesale. Its own
+                    # contents already flow through the ordinary argument facts.
+                    if isinstance(argument, ast.Dict) or isinstance(choice, _LiteralMapping):
+                        continue
+                    if (isinstance(choice, _LiteralString)
+                            or isinstance(choice, ast.Constant) and choice.value is not None):
+                        continue
+                else:
+                    literal = choice.value if isinstance(choice, (_LiteralString, ast.Constant)) else None
+                    if isinstance(literal, (str, bytes)):
+                        if not _expands_environment(literal, name):
+                            continue
+                    elif isinstance(choice, ast.Constant):
+                        continue
+                reads_environment = True
+                break
+        if not reads_environment:
+            return CLEAN
+        source = name + '('
+        return frozenset({TaintTrace(source, path=(source,))})
 
     def literal_value(self, node):
         binding = self.expression_bindings.get(node, node)
@@ -10071,9 +10126,8 @@ class _Flow:
         if not exception_constructor:
             self.possible_exception(state)
         fact = join_facts(receiver, *arguments, *keywords.values(), self.source(node, state, name + '('))
-        if native_name == 'os.get_exec_path' and self.exec_path_reads_environment(node, keyword_nodes):
-            origin = 'os.get_exec_path('
-            fact = join_facts(fact, frozenset({TaintTrace(origin, path=(origin,))}))
+        if native_name in _ENV_PATH_CALLS:
+            fact = join_facts(fact, self.environment_path_source(native_name, node, keyword_nodes))
         first = arguments[0] if arguments else CLEAN
 
         def source_argument(*names):

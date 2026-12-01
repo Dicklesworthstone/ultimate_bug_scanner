@@ -142,6 +142,89 @@ class EnvironmentSourceTests(SourceTest):
         with self.assertRaisesRegex(taint_py.AnalysisLimit, 'stdlib source member mutation'):
             self.scan("import os\nos.get_exec_path = lambda: ['fixed']\n")
 
+    def test_environment_paths_and_original_argv_reach_native_sinks(self):
+        sources = (
+            ('from sys import orig_argv as args', 'args[-1]'),
+            ('import sys\nlast = sys.orig_argv.__getitem__', 'last(-1)'),
+            ('from os import get_exec_path as directories', 'directories(env=None)[0]'),
+            ('import os.path as paths', 'paths.expandvars("$UBS_DEMO")'),
+            ('from posixpath import expandvars as expand', 'expand(b"${UBS_DEMO}").decode()'),
+            ('import ntpath\nexpand = ntpath.expandvars', 'expand(path="%UBS_DEMO%")'),
+        )
+        sinks = (('os.system(value)', 'command'), ('eval(value)', 'eval'),
+                 ('cursor.execute(value)', 'sql'), ('HttpResponse(value)', 'xss'),
+                 ('requests.get(value)', 'ssrf'))
+        for setup, expression in sources:
+            for sink, rule in sinks:
+                with self.subTest(source=expression, sink=sink):
+                    self.assert_rules(f'import os, requests\n{setup}\nvalue = {expression}\n{sink}', rule)
+
+    def test_path_sources_keep_native_grammar_and_fixed_environment_controls(self):
+        for template in ('plain', '$', '${UNFINISHED', '%WINDOWS_ONLY%', 'price: $ 5'):
+            with self.subTest(posix=template):
+                self.assert_rules(f'import posixpath\nHttpResponse(posixpath.expandvars({template!r}))')
+        for template in ('%%ESCAPED%%', '$$ESCAPED', "'%QUOTED%' and '$QUOTED'", '%UNFINISHED'):
+            with self.subTest(windows=template):
+                self.assert_rules(f'import ntpath\nHttpResponse(ntpath.expandvars({template!r}))')
+        self.assert_rules('''
+            import os
+            def expand(template):
+                return os.path.expandvars(template)
+            def directories(env):
+                return os.get_exec_path(env)[0]
+            cursor.execute(expand("SELECT 1"))
+            HttpResponse(directories({"PATH": "/fixed"}))
+            cursor.execute("SELECT ?", (expand("$UBS_DEMO"),))
+            HttpResponse(directories(None))
+            HttpResponse(expand("$UBS_DEMO"))
+        ''', 'xss', 'xss')
+
+    def test_path_variable_recognition_matches_native_posix_and_windows(self):
+        import ntpath
+        import posixpath
+        from unittest.mock import patch
+
+        templates = ("fixed", "$", "%%", "$$UBS_DEMO", "$UBS_DEMO/data",
+                     "${UBS_DEMO}", "%UBS_DEMO%", "'$UBS_DEMO'", "%unfinished",
+                     "%%UBS_DEMO%%", "x${UBS_DEMO}", "'%UBS_DEMO%' and $UBS_DEMO",
+                     "${}", "$é", "${illegal=name}", "%illegal=name%", "'$UBS_DEMO",
+                     "${unfinished", "%%%UBS_DEMO%")
+        with patch.dict(os.environ, {"UBS_DEMO": "ubs-native-witness"}):
+            for module in (ntpath, posixpath):
+                for template in templates:
+                    for value in (template, template.encode()):
+                        marker = "ubs-native-witness" if isinstance(value, str) else b"ubs-native-witness"
+                        with self.subTest(module=module.__name__, value=value):
+                            self.assertEqual(
+                                taint_py._expands_environment(value, module.__name__ + '.expandvars'),
+                                marker in module.expandvars(value))
+
+    def test_unterminated_posix_brace_preserves_possible_older_python_expansion(self):
+        # Older CPython releases search the suffix for a bare variable after
+        # an unclosed brace. Recent releases consume the suffix unchanged.
+        for value in ('${unfinished $UBS_DEMO', b'${unfinished $UBS_DEMO'):
+            with self.subTest(value=value):
+                self.assertTrue(taint_py._expands_environment(value, 'posixpath.expandvars'))
+                self.assertFalse(taint_py._expands_environment(value, 'ntpath.expandvars'))
+
+    def test_path_source_identity_and_replacement(self):
+        for source in (
+                "from .os.path import expandvars\nHttpResponse(expandvars('$UBS_DEMO'))",
+                "from unrelated import ntpath\nHttpResponse(ntpath.expandvars('%UBS_DEMO%'))",
+                "import os\nos = object()\nHttpResponse(os.get_exec_path()[0])",
+                "from sys import orig_argv as v\nv = ['fixed']\nHttpResponse(v[-1])",
+                "from posixpath import expandvars\nexpandvars = lambda p: 'fixed'\n"
+                "HttpResponse(expandvars('$UBS_DEMO'))"):
+            with self.subTest(source=source):
+                self.assert_rules(source)
+        for source in ("import os\nos.get_exec_path = lambda: []",
+                       "import sys\ndel sys.orig_argv",
+                       "import posixpath\nposixpath.expandvars = lambda p: p",
+                       "import os\nos.path.expandvars = lambda p: p"):
+            with self.subTest(source=source), self.assertRaisesRegex(
+                    taint_py.AnalysisLimit, 'stdlib source member mutation'):
+                self.scan(source)
+
     def test_getters_reach_each_sink_domain(self):
         sinks = (("os.system(value)", 'command'),
                  ("eval(value)", 'eval'),

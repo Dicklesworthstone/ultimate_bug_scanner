@@ -68,7 +68,7 @@ class ArchiveEngine(RubyEngine):
             witness = advance(unsafe, self.step(offset, 'sink', operation + ' destination'))
             self.effects[site] = join(self.effects.get(site, CLEAN), witness)
 
-    def call(self, name, receiver, arguments, token, state):
+    def call(self, name, receiver, arguments, token, state, *, composition_site=None):
         canonical = self.constant_call(name)
         method = name.rsplit('.', 1)[-1]
         constant_receiver = '.' in name and re.fullmatch(
@@ -80,7 +80,7 @@ class ArchiveEngine(RubyEngine):
                 or any(not function.scope and not function.singleton
                        and function.name == method and function.owner in instances
                        for function in self.parser.functions.values())):
-            return super().call(name, receiver, arguments, token, state)
+            return super().call(name, receiver, arguments, token, state, composition_site=composition_site)
         self.pending_raises = join(self.pending_raises, self.exception_value(join(receiver, *arguments), '*'))
         owner = canonical.rsplit('.', 1)[0] if '.' in canonical else ''
         builtin_owner = owner in ARCHIVE_READERS or owner == 'Zip::InputStream'
@@ -148,7 +148,7 @@ class ArchiveEngine(RubyEngine):
             self.unresolved_calls.add(
                 f'{self.path}:{self.step(token.start, "call", name).line}: '
                 'Ruby archive object method needs a supported value contract; analysis is incomplete')
-        return super().call(name, receiver, arguments, token, state)
+        return super().call(name, receiver, arguments, token, state, composition_site=composition_site)
 
     def block_call(self, tokens):
         expression = ungroup(split_tokens(tokens, {'=', '+=', '-=', '||=', '&&='})[-1])

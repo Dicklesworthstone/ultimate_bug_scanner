@@ -10,6 +10,8 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Preserve archive extraction checks when Ruby calls receive composed hashes.
+
 - Trace environment variables expanded by Python `os.path.expandvars`,
   `posixpath.expandvars` and `ntpath.expandvars`, including byte strings and
   imported aliases. Respect each platform’s placeholder and escape rules.

@@ -10,6 +10,9 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Parse top-level C++ response-header concatenations in one pass. The SQL
+  analyzer can now complete on this detector’s source at the default budget.
+
 - Uninstall Claude hooks from the same Git project root used by setup.
   Preserve custom scripts and registrations, user-level settings, and
   symlinked hook directories when uninstalling from a subdirectory.

@@ -165,16 +165,21 @@ class HeaderEngine(Engine):
             low, high = start, end
             while self.parser.value(low) == '(' and self.parser.pairs.get(low) == high - 1:
                 low, high = low + 1, high - 1
-            top = list(self.top_tokens(low, high))
-            operators = {self.parser.value(index) for index in top}
-            if '+' in operators and not operators & {'?', '=', '+=', '||', '&&', '==', '!='}:
+            split = None
+            for index in self.top_tokens(low, high):
+                token = self.parser.value(index)
+                if token in {'?', '=', '+=', '||', '&&', '==', '!='}:
+                    split = None
+                    break
+                if token == '+':
+                    split = index  # Top-level tokens arrive in source order.
+            if split is not None:
                 # Concatenating two established strings cannot introduce a
                 # control character absent from both operands. Arbitrary
                 # transformations continue to invalidate the proof.
                 self.budget.spend()
                 if depth > 64:
                     raise AnalysisLimit('C/C++ expression depth exceeded; analysis is incomplete')
-                split = max(index for index in top if self.parser.value(index) == '+')
                 left = self.expression(low, split, state, bindings, depth + 1)
                 right = self.expression(split + 1, high, state, bindings, depth + 1)
                 value = self.without_proof(join(left, right))

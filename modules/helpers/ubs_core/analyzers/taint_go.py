@@ -46,7 +46,7 @@ _NATIVE_PACKAGES = {'encoding/json': 'json', 'encoding/xml': 'xml',
 _NATIVE_MEMBERS = {'json': {'NewDecoder', 'Unmarshal'}, 'xml': {'NewDecoder', 'Unmarshal'},
                    'io': {'ReadAll', 'ReadFull', 'ReadAtLeast'}, 'ioutil': {'ReadAll'},
                    'html': {'EscapeString'}, 'template': {'HTMLEscapeString', 'HTMLEscaper'},
-                   'os': {'Getenv', 'LookupEnv', 'Stdin'},
+                   'os': {'Getenv', 'LookupEnv', 'Environ', 'ExpandEnv', 'Stdin'},
                    'exec': {'Command', 'CommandContext'},
                    'fmt': {'Scan', 'Scanln', 'Scanf', 'Fscan', 'Fscanln', 'Fscanf',
                            'Sscan', 'Sscanln', 'Sscanf'},
@@ -54,7 +54,9 @@ _NATIVE_MEMBERS = {'json': {'NewDecoder', 'Unmarshal'}, 'xml': {'NewDecoder', 'U
                    'bufio': {'NewReader', 'NewReaderSize', 'NewScanner',
                              'ScanLines', 'ScanWords', 'ScanBytes', 'ScanRunes'}}
 _HTML_SANITIZERS = frozenset({('html', 'EscapeString'), ('template', 'HTMLEscapeString'), ('template', 'HTMLEscaper')})
-_ENVIRONMENT_OPERATIONS = frozenset({('os', 'Getenv'), ('os', 'LookupEnv')})
+_ENVIRONMENT_OPERATIONS = frozenset({('os', 'Getenv'), ('os', 'LookupEnv'),
+                                    ('os', 'Environ'), ('os', 'ExpandEnv')})
+_ENVIRONMENT_REFERENCE = re.compile(r'\$(?:\{[^}]+\}|[A-Za-z0-9_*#$@!?-])')
 _COMMAND_OPERATIONS = frozenset({('exec', 'Command'), ('exec', 'CommandContext')})
 _READ_INTO_OPERATIONS = frozenset({('io', 'ReadFull'), ('io', 'ReadAtLeast')})
 _SCAN_OPERATIONS = frozenset(('fmt', member) for member in _NATIVE_MEMBERS['fmt'])
@@ -1986,16 +1988,29 @@ class _Analysis:
             self.read_into(reading_into, raw_arguments, values, state, scope)
             return finish(end, (_CLEAN, _CLEAN))
         if environment:
-            if len(values) != 1:
+            applicable = {operation for operation in environment
+                          if len(values) == (0 if operation == ('os', 'Environ') else 1)}
+            if not applicable:
                 return finish(end, (fallback,))
             # Reading a native environment value introduces provenance even
             # when its key is literal. Merely taking the function's address
             # introduces none. A possible getter branch must also survive a
             # join with an escaper or an unknown callback of the same type.
+            # ExpandEnv preserves the supplied text and inserts fresh values
+            # at native variable references. An earlier HTML escape cannot
+            # sanitize those later insertions. A literal without references
+            # contributes only its already evaluated input facts.
+            expanded = _CLEAN
+            if ('os', 'ExpandEnv') in applicable:
+                expanded = values[0]
+                literal = _string_literal(self.unparenthesize(raw_arguments[0][0])[0])
+                if literal is not None and not _ENVIRONMENT_REFERENCE.search(literal):
+                    applicable.remove(('os', 'ExpandEnv'))
             sources = frozenset(_Trace(package + '.' + operation,
                                        path=(package + '.' + operation,))
-                                for package, operation in environment)
-            payload = _join(sources, fallback if native.unknown or operations != environment else _CLEAN)
+                                for package, operation in applicable)
+            payload = _join(sources, expanded,
+                            fallback if native.unknown or operations != environment else _CLEAN)
             if operations == {('os', 'LookupEnv')}:
                 return finish(end, (payload, fallback if native.unknown else _CLEAN))
             return finish(end, (payload,))

@@ -972,6 +972,53 @@ class GoEnvironmentSourceTests(unittest.TestCase):
                                   (('query', 'sql', 'db.Query'), ('output', 'xss', 'fmt.Fprint'),
                                    ('command', 'command', 'exec.Command')))
 
+    def test_enumerated_environment_contents_reach_sinks_through_helpers(self):
+        self.check_source('import (environment "os"; "os/exec")',
+                          'read := entries()\nvalues := read()\n'
+                          'db.Query(values[0]) // query\n'
+                          'for _, value := range values { fmt.Fprint(w, value) } // output\n'
+                          'exec.Command("sh", "-c", values[1]) // command\n'
+                          'fmt.Fprint(w, len(values))\n'
+                          'db.Query("SELECT $1", values[0])',
+                          (('query', 'sql', 'db.Query'), ('output', 'xss', 'fmt.Fprint'),
+                           ('command', 'command', 'exec.Command')),
+                          'func entries() func() []string { return environment.Environ }')
+
+    def test_expanded_environment_sources_keep_callable_and_sanitizer_identity(self):
+        self.check_source('import (environment "os"; "os/exec"; "html")',
+                          'expand := factory()\nvalue := expand("${UBS_INPUT}")\n'
+                          'db.Query(value) // query\n'
+                          'fmt.Fprint(w, value) // output\n'
+                          'exec.Command("sh", "-c", value) // command\n'
+                          'fmt.Fprint(w, html.EscapeString(value))\n'
+                          'fmt.Fprint(w, environment.ExpandEnv(html.EscapeString(r.FormValue("q")))) // escaped-first\n'
+                          'db.Query("SELECT $1", value)',
+                          (('query', 'sql', 'db.Query'), ('output', 'xss', 'fmt.Fprint'),
+                           ('command', 'command', 'exec.Command'), ('escaped-first', 'xss', 'fmt.Fprint')),
+                          'func factory() func(string) string { return environment.ExpandEnv }')
+
+    def test_expansion_literals_follow_native_variable_syntax(self):
+        for literal in ('"$UBS_INPUT"', '`prefix/${UBS_INPUT}`', '"$1"', '"${name.with.dots}"',
+                        '"$$"', '"${?}"', '"${unterminated $UBS_INPUT"'):
+            with self.subTest(literal=literal):
+                self.check_source('import "os"', 'db.Query(os.ExpandEnv(' + literal + ')) // query',
+                                  (('query', 'sql', 'db.Query'),))
+        for literal in ('"SELECT 1"', '`$`', '"${}"', '"${unterminated"', '"$:"', '"$é"'):
+            with self.subTest(literal=literal):
+                self.check_source('import "os"', 'db.Query(os.ExpandEnv(' + literal + '))')
+
+    def test_environment_expansion_lookalikes_and_saved_functions_are_scoped(self):
+        self.check_source('import "os"',
+                          'saved := os.ExpandEnv\nexpand := saved\nexpand = fixed\n'
+                          'db.Query(expand("$UBS_INPUT"))\n'
+                          '{ os := local; db.Query(os.ExpandEnv("$UBS_INPUT")) }\n'
+                          'db.Query(saved("$UBS_INPUT")) // saved\n'
+                          'fmt.Fprint(w, os.ExpandEnv)\nfmt.Fprint(w, os.Environ)',
+                          (('saved', 'sql', 'db.Query'),),
+                          'func fixed(value string) string { return "fixed" }')
+        self.check_source('import os "example.org/config"',
+                          'db.Query(os.ExpandEnv("$UBS_INPUT"))\ndb.Query(os.Environ()[0])')
+
     def test_lookupenv_preserves_payload_and_presence_result_positions(self):
         for name in ('os', 'environment'):
             with self.subTest(name=name):
@@ -1425,6 +1472,10 @@ class GoEnvironmentSourceTests(unittest.TestCase):
                 fmt.Fprint(w, present)
                 fmt.Fprint(w, html.EscapeString(value))
                 fmt.Fprint(w, value) // raw-output
+                db.Query(environment.ExpandEnv("prefix:${UBS_GO_ENV_VALUE}")) // expanded-query
+                db.Query(environment.ExpandEnv("SELECT fixed"))
+                entries := environment.Environ()
+                for _, entry := range entries { db.Query(entry) } // enumerated-query
                 value = "fixed"
                 fmt.Fprint(w, value)
                 observed := map[string]any{"rendered": w.Body.String(), "queries": db.Queries}
@@ -1442,13 +1493,15 @@ class GoEnvironmentSourceTests(unittest.TestCase):
         (self.root / 'build.stderr.log').write_text(build.stderr)
         self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
         native = subprocess.run([str(executable)], cwd=self.root, text=True, capture_output=True,
-                                timeout=30, env=environment, preexec_fn=prevent_child_deletion)
+                                timeout=30, env={'UBS_GO_ENV_VALUE': environment['UBS_GO_ENV_VALUE']},
+                                preexec_fn=prevent_child_deletion)
         (self.root / 'runtime.stdout.log').write_text(native.stdout)
         (self.root / 'runtime.stderr.log').write_text(native.stderr)
         self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
         self.assertEqual(json.loads(native.stdout), {
             'rendered': 'true&lt;b&gt;external&lt;/b&gt;<b>external</b>fixed',
-            'queries': ['<b>external</b>', 'SELECT fixed', '<b>external</b>', 'SELECT $1'],
+            'queries': ['<b>external</b>', 'SELECT fixed', '<b>external</b>', 'SELECT $1',
+                        'prefix:<b>external</b>', 'SELECT fixed', 'UBS_GO_ENV_VALUE=<b>external</b>'],
         })
         findings = list(taint_go.run(RunContext(lang='go', files=[path])))
         expected = sorted(
@@ -1456,6 +1509,8 @@ class GoEnvironmentSourceTests(unittest.TestCase):
             for number, line in enumerate(source.splitlines(), 1)
             for marker, rule, sink in [('saved-query', 'sql', 'db.Query'),
                                        ('lookup-query', 'sql', 'db.Query'),
+                                       ('expanded-query', 'sql', 'db.Query'),
+                                       ('enumerated-query', 'sql', 'db.Query'),
                                        ('raw-output', 'xss', 'fmt.Fprint')]
             if '// ' + marker in line
         )
@@ -1566,6 +1621,17 @@ class GoEnvironmentModuleTests(unittest.TestCase):
              'db.Query("SELECT $1", value)\nfmt.Fprint(w, present)', []),
             ('lookalike', 'import os "example.test/settings"', 'db.Query(os.Getenv("UBS_INPUT"))', []),
             ('local-shadow', 'import "os"', 'os := settings\ndb.Query(os.Getenv("UBS_INPUT"))', []),
+            ('environment-enumeration', 'import environment "os"',
+             'values := environment.Environ()\ndb.Query(values[0])\nfmt.Fprint(w, len(values))',
+             [('go.taint.sql', 5, 1)]),
+            ('environment-expansion', 'import environment "os"',
+             'expand := environment.ExpandEnv\ndb.Query(expand("${UBS_INPUT}"))',
+             [('go.taint.sql', 5, 1)]),
+            ('fixed-expansion', 'import "os"', 'db.Query(os.ExpandEnv("SELECT 1"))', []),
+            ('expansion-sanitization', 'import ("os"; "html")',
+             'fmt.Fprint(w, html.EscapeString(os.ExpandEnv("$UBS_INPUT")))\n'
+             'fmt.Fprint(w, os.ExpandEnv(html.EscapeString(r.FormValue("q"))))',
+             [('go.taint.xss', 5, 1)]),
         )
         artifacts = ROOT / 'test-suite' / 'artifacts'
         artifacts.mkdir(parents=True, exist_ok=True)

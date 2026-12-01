@@ -917,9 +917,6 @@ class _UnprovedProducer:
 
 
 _GENERATOR_CURSOR = '@generator:cursor'
-_GENERATOR_CREATED = '@generator:created'
-_GENERATOR_SUSPENDED = '@generator:suspended'
-_GENERATOR_EXHAUSTED = '@generator:exhausted'
 _PREDICATE_RESULTS = (ast.Constant(value=False), ast.Constant(value=True))
 
 
@@ -1092,8 +1089,8 @@ def _native_text_source_escapes(nodes, parents):
     return frozenset(escaped)
 
 
-def _terminal_generator(function):
-    """One direct yield has a finite continuation with no source suffix.
+def _direct_generator_yields(function):
+    """Direct read-only yields form a finite sequence of resume points.
 
     Reads are checked again at resumption. Assignments, calls, iteration,
     delegation and cleanup require additional suspension/effect semantics.
@@ -1101,22 +1098,24 @@ def _terminal_generator(function):
     if (not isinstance(function, ast.FunctionDef) or function.decorator_list
             or getattr(function, 'type_params', ()) or function.type_comment
             or function.returns is not None):
-        return False
+        return ()
     signature = function.args
     if (signature.vararg is not None or signature.kwarg is not None
             or any(argument.annotation is not None for argument in
                    (*signature.posonlyargs, *signature.args, *signature.kwonlyargs))):
-        return False
-    body = function.body
-    if not (body and isinstance(body[-1], ast.Expr)
-            and isinstance(body[-1].value, ast.Yield)
-            and (body[-1].value.value is None
-                 or isinstance(body[-1].value.value, (ast.Name, ast.Constant)))):
-        return False
-    return all(isinstance(statement, (ast.Pass, ast.Global, ast.Nonlocal))
-               or index == 0 and isinstance(statement, ast.Expr)
-               and isinstance(statement.value, ast.Constant) and isinstance(statement.value.value, str)
-               for index, statement in enumerate(body[:-1]))
+        return ()
+    yields = []
+    for index, statement in enumerate(function.body):
+        if (isinstance(statement, (ast.Pass, ast.Global, ast.Nonlocal))
+                or index == 0 and isinstance(statement, ast.Expr)
+                and isinstance(statement.value, ast.Constant) and isinstance(statement.value.value, str)):
+            continue
+        if (not isinstance(statement, ast.Expr) or not isinstance(statement.value, ast.Yield)
+                or statement.value.value is not None
+                and not isinstance(statement.value.value, (ast.Name, ast.Constant))):
+            return ()
+        yields.append(statement.value)
+    return tuple(yields)
 
 
 def _capture_metadata(value):
@@ -4765,7 +4764,7 @@ class _Flow:
             parent = self.engine.parents.get(parent)
         if ref in cells.contents:
             cells.multiple.add(ref)
-        state.put_cell(ref, _CellContents(binding=_GENERATOR_CREATED), written=True)
+        state.put_cell(ref, _CellContents(binding=0), written=True)
         return _DeferredGenerator(function, node,
                                   tuple((name, bound[name]) for name in parameters),
                                   tuple((name, references.get(name, NO_REFERENCES)) for name in parameters),
@@ -4779,18 +4778,20 @@ class _Flow:
             raise AnalysisLimit('generator cursor has ambiguous allocation; analysis is incomplete')
         contents = state.cells.contents[cursor]
         phases = _binding_choices(contents.binding)
+        function = generator.function
+        owner = self.engine.owner(function)
+        yields = owner.generator_yields[function]
         if (contents.bound is not True or not phases
-                or not phases <= {_GENERATOR_CREATED, _GENERATOR_SUSPENDED, _GENERATOR_EXHAUSTED}):
+                or not all(isinstance(phase, int) and 0 <= phase <= len(yields) for phase in phases)):
             raise AnalysisLimit('generator cursor state is unresolved; analysis is incomplete')
         yielded, exhausted = [], []
         for phase in phases:
+            self.engine.budget.spend()
             branch = state.copy()
-            if phase != _GENERATOR_CREATED:
-                branch.put_cell(cursor, _CellContents(binding=_GENERATOR_EXHAUSTED), written=True)
+            if phase == len(yields):
                 exhausted.append(branch)
                 continue
-            function = generator.function
-            expression = function.body[-1].value.value
+            expression = yields[phase].value
             binding, refs, fact = None, NO_REFERENCES, CLEAN
             if isinstance(expression, ast.Constant):
                 binding = (_LiteralString(expression.value) if isinstance(expression.value, str) else expression)
@@ -4801,7 +4802,6 @@ class _Flow:
                     refs = dict(generator.references).get(expression.id, NO_REFERENCES)
                     binding = dict(generator.values).get(expression.id)
                 else:
-                    owner = self.engine.owner(function)
                     module_ref = owner.project.module_reference(owner) if owner.project is not None else None
                     if owner is not self.engine and module_ref is not None and module_ref in branch.mutated:
                         raise AnalysisLimit('generator defining module namespace was mutated; analysis is incomplete')
@@ -4816,7 +4816,7 @@ class _Flow:
                     else:
                         binding = _implicit_identity(expression.id)
                         if binding is None:
-                            branch.put_cell(cursor, _CellContents(binding=_GENERATOR_EXHAUSTED), written=True)
+                            branch.put_cell(cursor, _CellContents(binding=len(yields)), written=True)
                             self.pending.append(_Completion('raise', branch, exception_type='NameError'))
                             continue
                         if not self.generator_builtins_stable(owner):
@@ -4825,19 +4825,27 @@ class _Flow:
                     # branch. Preserve that failure before yielding a value.
                     if None in _binding_choices(binding):
                         failed = branch.copy()
-                        failed.put_cell(cursor, _CellContents(binding=_GENERATOR_EXHAUSTED), written=True)
+                        failed.put_cell(cursor, _CellContents(binding=len(yields)), written=True)
                         self.pending.append(_Completion('raise', failed, exception_type='NameError'))
             fact = join_facts(fact, *(branch.heap.get(ref, CLEAN) for ref in refs))
             if refs & branch.mutated:
                 binding = _without_object_contract(binding)
-            branch.put_cell(cursor, _CellContents(binding=_GENERATOR_SUSPENDED), written=True)
+            branch.put_cell(cursor, _CellContents(binding=phase + 1), written=True)
             yielded.append((branch, fact, binding, refs))
         return yielded, _join_states(*exhausted)
 
-    def next_generator(self, node, state, generator):
-        yielded, exhausted = self.generator_step(node, state, generator)
-        if exhausted is not None:
-            self.pending.append(_Completion('raise', exhausted, exception_type='StopIteration'))
+    def next_generator(self, node, state, generators, default=None):
+        yielded = []
+        for generator in generators:
+            resumed, exhausted = self.generator_step(node, state, generator)
+            yielded.extend(resumed)
+            if exhausted is not None:
+                if default is None:
+                    self.pending.append(_Completion('raise', exhausted, exception_type='StopIteration'))
+                else:
+                    yielded.append((exhausted, self.expression_facts.get(default, CLEAN),
+                                    self.expression_bindings.get(default),
+                                    self.expression_references.get(default, NO_REFERENCES)))
         state.replace(_join_states(*(branch for branch, _fact, _binding, _refs in yielded)))
         self.expression_bindings[node] = _join_bindings(*(binding for _branch, _fact, binding, _refs in yielded))
         self.expression_references[node] = frozenset().union(*(refs for _branch, _fact, _binding, refs in yielded))
@@ -4849,20 +4857,20 @@ class _Flow:
             raise AnalysisLimit('generator iteration protocol is unmodeled; analysis is incomplete')
         finished, broken, outgoing = [], [], []
         for generator in generators:
-            yielded, exhausted = self.generator_step(node, state, generator)
-            finished.append(exhausted)
-            for branch, fact, binding, refs in yielded:
-                self.write_name(branch, node.target.id, _advance(fact, node.target.id), binding, refs)
-                normal, pending = self.capture(node.body, branch)
-                broken.extend(item.state for item in pending if item.kind == 'break')
-                outgoing.extend(item for item in pending if item.kind not in {'break', 'continue'})
-                for continuation in [normal, *(item.state for item in pending if item.kind == 'continue')]:
-                    if continuation is None:
-                        continue
-                    more, exhausted = self.generator_step(node, continuation, generator)
-                    if more:
-                        raise AnalysisLimit('generator cursor restarted during iteration; analysis is incomplete')
-                    finished.append(exhausted)
+            continuations = [state]
+            while continuations:
+                current = _join_states(*continuations)
+                yielded, exhausted = self.generator_step(node, current, generator)
+                finished.append(exhausted)
+                continuations = []
+                for branch, fact, binding, refs in yielded:
+                    self.write_name(branch, node.target.id, _advance(fact, node.target.id), binding, refs)
+                    normal, pending = self.capture(node.body, branch)
+                    broken.extend(item.state for item in pending if item.kind == 'break')
+                    outgoing.extend(item for item in pending if item.kind not in {'break', 'continue'})
+                    if normal is not None:
+                        continuations.append(normal)
+                    continuations.extend(item.state for item in pending if item.kind == 'continue')
         self.pending.extend(_merge_completions(outgoing))
         normal = self.block(node.orelse, _join_states(*finished))
         return _join_states(normal, *broken)
@@ -9470,7 +9478,19 @@ class _Flow:
             generator = dict(target.values).get(_GENERATOR_CURSOR)
             if not isinstance(generator, _DeferredGenerator):
                 raise AnalysisLimit('generator method lost its cursor; analysis is incomplete')
-            return self.next_generator(node, state, generator)
+            return self.next_generator(node, state, (generator,))
+        if (target in {'next', 'builtins.next'} and node.args
+                and any(isinstance(value, _DeferredGenerator)
+                        for value in _binding_choices(self.expression_bindings.get(node.args[0])))):
+            generators = _binding_choices(self.expression_bindings.get(node.args[0]))
+            if (node.keywords or len(node.args) not in {1, 2}
+                    or any(isinstance(argument, (ast.Starred, _ArgumentExpansion)) for argument in node.args)
+                    or not all(isinstance(value, _DeferredGenerator) for value in generators)):
+                raise AnalysisLimit('generator next argument binding is unresolved; analysis is incomplete')
+            default = node.args[1] if len(node.args) == 2 else None
+            if default is not None and not self.materialized_generator_inert(default, state):
+                raise AnalysisLimit('generator next default lifetime is unresolved; analysis is incomplete')
+            return self.next_generator(node, state, generators, default)
         if isinstance(target, _DeferredGenerator):
             raise AnalysisLimit('generator called as a function; analysis is incomplete')
         for expression in (*(node.args if isinstance(node, ast.Call) else ()), *keyword_nodes.values()):
@@ -9809,7 +9829,7 @@ class _Flow:
                 receiver_keys = None
                 summary_keys = None
             self.bind_method_receivers(bound, references, values, state, receiver_keys)
-            if resumed is None and _terminal_generator(function):
+            if resumed is None and owner.generator_yields.get(function):
                 generator = self.generator_value(captured_defaults or function, node, inputs,
                                                  bound, references, values, state, closure)
                 if generator is not None:
@@ -10072,7 +10092,7 @@ class _Flow:
         for expression in (*node.args, *keyword_nodes.values()):
             for value in _binding_choices(self.expression_bindings.get(expression)):
                 function = value.function if isinstance(value, (_FunctionValue, _ClosureValue)) else value
-                if (isinstance(function, ast.FunctionDef) and _terminal_generator(function)
+                if (isinstance(function, ast.FunctionDef) and self.engine.owner(function).generator_yields.get(function)
                         and name not in _DEPENDENCY_MARKERS):
                     raise AnalysisLimit('generator function passed to an unresolved consumer; analysis is incomplete')
         awaitable = node.args[0] if node.args else keyword_nodes.get('main')
@@ -12105,6 +12125,7 @@ class _Analysis:
         self.partial_calls = {}
         self.functions = [node for node in nodes if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))]
         self.generators = set()
+        self.generator_yields = {}
         self.generator_peers = (self,)
         self.generator_helper_escapes = {}
         self.generator_predicate_shapes = {}
@@ -12227,6 +12248,7 @@ class _Analysis:
                     self.direct_global_functions.add(scope)
                 if any(isinstance(node, (ast.Yield, ast.YieldFrom)) for node in body):
                     self.generators.add(scope)
+                    self.generator_yields[scope] = _direct_generator_yields(scope)
         self.allow_job_reordering = not self.definition_writers
         for node in nodes:
             if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):

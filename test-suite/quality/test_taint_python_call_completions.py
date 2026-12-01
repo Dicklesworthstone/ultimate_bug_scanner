@@ -1163,7 +1163,7 @@ class GeneratorResumeTests(SourceTest):
 
     def test_unsupported_protocols_keep_explicit_incompleteness(self):
         sources = (
-            "code='fixed'\ndef values():\n    yield code\n    yield code\n"
+            "code='fixed'\ndef values():\n    yield code\n    yield code + ''\n"
             "g=values()\ncode=input()\neval(g.__next__())\n",
             "code='fixed'\ndef read(): return code\ndef values():\n    yield read()\n"
             "g=values()\ncode=input()\neval(g.__next__())\n",
@@ -1171,7 +1171,7 @@ class GeneratorResumeTests(SourceTest):
             "def run():\n    code='fixed'\n    g=(code for unused in [0])\n"
             "    code=input()\n    eval(g.__next__())\nrun()\n",
             "def values():\n    yield 'fixed'\ng=values()\nlist(g)\n",
-            "def values():\n    yield 'fixed'\ng=values()\nnext(g)\n",
+            "def values():\n    yield 'fixed'\ng=values()\nnext(g, unknown())\n",
             "def values():\n    yield 'fixed'\ng=values()\n[g]\n",
             "def values():\n    yield 'fixed'\ng=values()\na,b=g\n",
             "def values():\n    yield 'fixed'\ng=values()\n[x for x in g]\n",
@@ -1210,7 +1210,7 @@ class GeneratorResumeTests(SourceTest):
 
     def test_a_single_later_global_initialization_is_not_stable(self):
         for declaration in (
-            "def values():\n    yield code\n    yield code\ng=values()\n",
+            "def values():\n    yield code\n    yield code + ''\ng=values()\n",
             "def read(): return code\ndef values():\n    yield read()\ng=values()\n",
             "g=(code for unused in [0])\n",
         ):
@@ -1681,6 +1681,140 @@ class NextGeneratorCompletionTests(SourceTest):
         self.assertEqual(sorted((item['rule'], item['line']) for item in self.scan(source)),
                          [('python.taint.eval', line) for line in sorted({
                              line for line, value in observed if 'UNTRUSTED' in str(value)})])
+
+    def test_named_generator_reads_globals_at_each_resume(self):
+        for advance in ('next(iterator)', 'iterator.__next__()', 'advance(iterator)'):
+            with self.subTest(advance=advance):
+                self.assert_native(f'''
+                    advance = next
+                    code = 'fixed'
+                    def values():
+                        yield code
+                        yield code
+                    iterator = values()
+                    eval({advance})
+                    code = input()
+                    eval({advance})
+                    eval(next(iterator, 'exhausted'))
+                ''', ['fixed', 'UNTRUSTED', 'exhausted'])
+        self.assert_native('''
+            def values():
+                yield code
+                yield code
+            iterator = values()
+            code = input()
+            eval(next(iterator))
+            code = 'fixed'
+            eval(next(iterator))
+        ''', ['UNTRUSTED', 'fixed'])
+
+    def test_named_generator_keeps_captured_arguments_and_defaults(self):
+        for signature, creation in (('saved', 'values(code)'), ('saved=code', 'values()')):
+            with self.subTest(default='=' in signature):
+                self.assert_native(f'''
+                    code = input()
+                    def values({signature}):
+                        yield saved
+                        yield code
+                        yield saved
+                    iterator = {creation}
+                    code = 'fixed'
+                    eval(next(iterator))
+                    eval(next(iterator))
+                    eval(next(iterator))
+                ''', ['UNTRUSTED', 'fixed', 'UNTRUSTED'])
+
+    def test_named_generator_next_default_is_eager_and_only_used_on_exhaustion(self):
+        self.assert_native('''
+            code = 'fixed'
+            def values():
+                yield code
+                yield code
+                yield
+            iterator = values()
+            eval(next(iterator, (code := input())))
+            eval(next(iterator, (code := 'fixed')))
+            eval(next(iterator, input()))
+            eval(next(iterator, input()))
+        ''', ['UNTRUSTED', 'fixed', None, 'UNTRUSTED'])
+
+    def test_named_generator_loop_resumes_after_body_writes(self):
+        self.assert_native('''
+            code = 'fixed'
+            def values():
+                yield code
+                yield code
+                yield code
+            iterator = values()
+            for value in iterator:
+                eval(value)
+                code = input()
+            else:
+                eval(next(iterator, 'exhausted'))
+        ''', ['fixed', 'UNTRUSTED', 'UNTRUSTED', 'exhausted'])
+        self.assert_native('''
+            code = 'fixed'
+            def values():
+                yield code
+                yield code
+            iterator = values()
+            for value in iterator:
+                eval(value)
+                break
+            code = input()
+            eval(next(iterator))
+            eval(next(iterator, 'exhausted'))
+        ''', ['fixed', 'UNTRUSTED', 'exhausted'])
+
+    def test_named_generator_loop_and_next_share_the_original_cursor(self):
+        self.assert_native('''
+            def values():
+                yield 'first'
+                yield code
+                yield 'last'
+            code = input()
+            iterator = values()
+            alias = iterator
+            for value in iterator:
+                iterator = None
+                eval(value)
+                eval(next(alias, 'exhausted'))
+        ''', ['first', 'UNTRUSTED', 'last', 'exhausted'])
+
+    def test_named_generator_name_failure_closes_every_alias(self):
+        self.assert_native('''
+            code = input()
+            def values():
+                yield code
+                yield code
+                yield code
+            iterator = values()
+            alias = iterator
+            eval(next(iterator))
+            del code
+            try:
+                next(alias, 'default cannot catch NameError')
+            except NameError:
+                code = input()
+                eval(next(iterator, 'closed'))
+        ''', ['UNTRUSTED', 'closed'])
+
+    def test_named_generator_factory_instances_have_distinct_positions(self):
+        self.assert_native('''
+            code = input()
+            def values():
+                yield 'fixed'
+                yield code
+            def factory():
+                return values()
+            first = factory()
+            second = factory()
+            eval(next(first))
+            eval(next(first))
+            eval(next(second))
+            eval(next(first, 'exhausted'))
+            eval(next(second))
+        ''', ['fixed', 'UNTRUSTED', 'fixed', 'exhausted', 'UNTRUSTED'])
 
     def test_first_yield_preserves_result_and_last_executed_write(self):
         cases = (("['fixed', input()]", ['fixed', 'fixed']),

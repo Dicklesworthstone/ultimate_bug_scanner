@@ -2247,6 +2247,42 @@ class FunctionSummary:
     global_writes: tuple = ()
 
 
+class _GlobalOverrides:
+    """Inspect only global identities requested by this call's summary.
+
+    Module-level calls can have thousands of globals in their bound argument
+    map. A summary reads a much smaller set, which may grow as helper or cell
+    dependencies are discovered. Compare against the original caller bindings
+    when that name is requested, before any contextual normalization.
+    """
+
+    def __init__(self, owner, values, candidates, inherited):
+        self.owner = owner
+        self.values = values
+        self.candidates = None if candidates is None else frozenset(candidates)
+        self.inherited = inherited
+
+    def __contains__(self, name):
+        if name in self.inherited:
+            return True
+        owner = self.owner
+        if not owner.namespace_ready or name not in owner.rebound_globals:
+            return False
+        key = '@global:' + name
+        if key not in self.values or self.candidates is not None and key not in self.candidates:
+            return False
+        binding = self.values[key]
+        nominal = owner.globals.bindings.get(name)
+        if isinstance(binding, _SymbolicValue) or _same_witness(binding, nominal):
+            return False
+        return any(isinstance(value, (str, _LiteralString, _GeneratorString, _UnprovedProducer,
+                                      _LiteralMapping, _NativeSequence, _ArgumentVector, _ProcessInput, _ByteBuffer,
+                                      _StdinCallableIterator, _LiteralMethodInstance, _FunctionValue, _ClosureValue,
+                                      ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.Constant,
+                                      _BoundClassMethod))
+                   for value in (*_binding_choices(binding), *_binding_choices(nominal)))
+
+
 class _CallSubstitution:
     """Reuse immutable trace expansions within one call's summary projection."""
 
@@ -9787,32 +9823,8 @@ class _Flow:
                     tuple(sorted(values.items())), closure.cells if closure is not None else ())
                 self.expression_references[node] = NO_REFERENCES
                 return CLEAN
-            overrides = set(self.context_globals) if owner is self.engine else set()
-            # A temporary callable replacement must survive intervening
-            # helpers even when they do not lexically name that global.
-            # Stable raw helper definitions need no transitive context entry.
-            for key in summary_keys if summary_keys is not None else values:
-                if not owner.namespace_ready:
-                    break
-                if not key.startswith('@global:'):
-                    continue
-                gname = key[8:]
-                if gname not in owner.rebound_globals:
-                    continue
-                binding = values.get(key)
-                nominal = owner.globals.bindings.get(gname)
-                if (isinstance(binding, _SymbolicValue)
-                        or _same_witness(binding, nominal)):
-                    continue
-                if any(isinstance(value, (str, _LiteralString, _GeneratorString, _UnprovedProducer,
-                                          _LiteralMapping, _NativeSequence, _ArgumentVector, _ProcessInput, _ByteBuffer,
-                                          _StdinCallableIterator,
-                                          _LiteralMethodInstance,
-                                          _FunctionValue, _ClosureValue,
-                                          ast.FunctionDef, ast.AsyncFunctionDef,
-                                          ast.Lambda, ast.Constant, _BoundClassMethod))
-                       for value in (*_binding_choices(binding), *_binding_choices(nominal))):
-                    overrides.add(gname)
+            overrides = _GlobalOverrides(owner, values, summary_keys,
+                                         self.context_globals if owner is self.engine else ())
             prepared = []
 
             def cell_context(required):
@@ -13914,7 +13926,11 @@ class _Analysis:
                 solved.clear()  # Every job of this module starts from the namespace.
                 readers.clear()
                 namespace_inputs.clear()
-            self.refresh_globals(globals_)
+            # A reused module result is the very state whose alias indexes
+            # were published on the prior sweep. Fresh evaluations still
+            # publish, even when lattice equality hides a different witness.
+            if not reuse_module or globals_ is not self.globals:
+                self.refresh_globals(globals_)
             # Type coercion belongs to framework entry, not the callable's
             # ordinary summary. Request only demanded primitive contexts and
             # let their helper dependencies settle on this same worklist.
@@ -14057,7 +14073,6 @@ class _Analysis:
                     # every base function and callback still runs afterward.
                     initializing = False
                     continue
-                self.refresh_globals(globals_)
                 effects = {}
                 framework_bound = self.framework_bound(globals_)
                 self.framework_values = framework_bound

@@ -2575,7 +2575,20 @@ class CapturedDefaultValueTests(unittest.TestCase):
                         lines += [f'def caller{index}():', f'    eval(identity({actual}))']
                         if dirty:
                             expected.add(('eval', len(lines), 5))
-                    engine = self.assert_sites('\n'.join(lines) + '\n', expected)
+                    # Work units alone do not count comparisons of immutable
+                    # default witnesses. Comparing every saved callback at
+                    # every module-level call makes this case quadratic.
+                    comparisons = 0
+                    same_witness = taint_py._same_witness
+
+                    def compare(left, right):
+                        nonlocal comparisons
+                        comparisons += 1
+                        return same_witness(left, right)
+
+                    with patch.object(taint_py, '_same_witness', compare):
+                        engine = self.assert_sites('\n'.join(lines) + '\n', expected)
+                    self.assertLessEqual(comparisons, 12 * count + 50)
                     self.assertLessEqual(engine.work_limit - engine.budget.remaining,
                                          40 * count + 100)
                     contexts = sum(isinstance(key, tuple) and key[0].name == 'factory'

@@ -4640,8 +4640,6 @@ class SwiftEngine:
         def condition(tokens, yes, no, bindings, reads=None, throw_to=None):
             tokens = swift_ungroup(tokens)
             commas = swift_parts(tokens, {','})
-            conjunction = swift_parts(tokens, {'&&'})
-            disjunction = swift_parts(tokens, {'||'})
             if len(commas) > 1:
                 snapshots, local = [], dict(bindings if reads is None else reads)
                 for part in commas:
@@ -4651,14 +4649,18 @@ class SwiftEngine:
                 for part, (local, before) in reversed(list(zip(commas, snapshots))):
                     yes = condition(part, yes, no, local, before, throw_to)
                 return yes
-            if len(conjunction) > 1:
-                for part in reversed(conjunction):
-                    yes = condition(part, yes, no, bindings, throw_to=throw_to)
-                return yes
+            # Build the outermost (lowest-precedence) operation first. A
+            # successful left disjunct skips the entire conjunction to its right.
+            disjunction = swift_parts(tokens, {'||'})
             if len(disjunction) > 1:
                 for part in reversed(disjunction):
-                    no = condition(part, yes, no, bindings, throw_to=throw_to)
+                    no = condition(part, yes, no, bindings, reads, throw_to)
                 return no
+            conjunction = swift_parts(tokens, {'&&'})
+            if len(conjunction) > 1:
+                for part in reversed(conjunction):
+                    yes = condition(part, yes, no, bindings, reads, throw_to)
+                return yes
             if tokens and tokens[0].value == '!':
                 return condition(tokens[1:], no, yes, bindings, reads, throw_to)
             exceptional = (throw_to,) if throw_to is not None and throwing(tokens) else ()

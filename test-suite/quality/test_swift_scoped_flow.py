@@ -2486,6 +2486,35 @@ class SwiftStoredRequestReceiverTests(unittest.TestCase):
                              ('sink', finding['line']), finding)
         return findings
 
+    def test_mixed_boolean_guards_preserve_reachable_sinks(self):
+        for policy, (_rule, sink) in self.POLICIES.items():
+            for index, (condition, reachable) in enumerate((
+                ('allowed || enabled && false', True),
+                ('allowed || (enabled && false)', True),
+                ('(allowed || enabled) && false', False),
+                ('(allowed || enabled && false), false', False),
+            )):
+                with self.subTest(policy=policy, condition=condition):
+                    body = ('let target = incoming.query["value"] ?? ""\n'
+                            f'guard {condition} else {{ return }}\n'
+                            + sink + (' // unsafe' if reachable else ''))
+                    source = self.program(body, parameters='allowed: Bool, enabled: Bool')
+                    self.probe(source, policy, f'{policy}-{index}')
+
+    def test_header_validation_on_one_disjunct_cannot_protect_the_other(self):
+        checks = r'!target.contains("\r") && !target.contains("\n")'
+        sink = self.POLICIES['header'][1]
+        for index, (condition, unsafe) in enumerate((
+            ('allowed || enabled && ' + checks, True),
+            ('(allowed || enabled) && ' + checks, False),
+        )):
+            with self.subTest(condition=condition):
+                body = ('let target = incoming.query["value"] ?? ""\n'
+                        f'if {condition} {{\n    ' + sink
+                        + (' // unsafe' if unsafe else '') + '\n}')
+                source = self.program(body, parameters='allowed: Bool, enabled: Bool')
+                self.probe(source, 'header', str(index))
+
     def test_stored_request_name_type_and_self_preserve_all_policy_findings(self):
         cases = (
             ('named', 'request', 'Request', 'request'),

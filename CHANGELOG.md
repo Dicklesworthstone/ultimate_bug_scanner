@@ -10,6 +10,9 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Follow Swift short-circuit evaluation in mixed `&&` and `||` conditions
+  when checking request-derived paths, redirects, headers and outbound URLs.
+
 - Use the staged copy of the default `.ubsignore` in `ubs --staged` so local
   edits to ignore rules cannot hide findings from a pre-commit scan. An
   explicit `--ignore-file` continues to select the caller’s policy.

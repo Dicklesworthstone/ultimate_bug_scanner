@@ -2079,6 +2079,32 @@ class LDAPFlowTests(unittest.TestCase):
                 self.assertTrue(all(p == target and col > 0 for p, _, col, _ in actual), actual)
                 print(f'[ldap-{name}] PASS ({time.monotonic() - started:.3f}s)', flush=True)
 
+    def test_qualified_and_captured_django_ldap_search_constructor(self):
+        self.check_cases({
+            'qualified-django-search': '''
+                import django_auth_ldap.config as config
+                config.LDAPSearch('dc=fixed', 2, request.args['filter'])  # ldap-finding
+            ''',
+            'captured-django-search': '''
+                from django_auth_ldap import config
+                make_search = config.LDAPSearch
+                make_search(base_dn=request.args['base'], scope=2, filterstr='(uid=fixed)')  # ldap-finding
+                make_search(base_dn='dc=fixed', scope=request.args['scope'], filterstr='(uid=fixed)')
+            ''',
+            'qualified-django-search-filter-escape': '''
+                import django_auth_ldap.config as config
+                from ldap.filter import escape_filter_chars
+                config.LDAPSearch('dc=fixed', 2, escape_filter_chars(request.args['filter']))
+                config.LDAPSearch(escape_filter_chars(request.args['base']), 2, '(uid=fixed)')  # ldap-finding
+            ''',
+            'local-django-search-lookalike': '''
+                class Local:
+                    @staticmethod
+                    def LDAPSearch(base, scope, value): return value
+                Local.LDAPSearch('dc=fixed', 2, request.args['value'])
+            ''',
+        })
+
     def test_native_search_operand_positions_and_metadata(self):
         self.check_cases({
             'python-ldap-search': '''

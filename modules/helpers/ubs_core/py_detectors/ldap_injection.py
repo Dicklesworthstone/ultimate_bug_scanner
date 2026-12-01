@@ -32,6 +32,7 @@ LDAP_DN_METHODS = {
     'simple_bind', 'simple_bind_s', 'bind', 'bind_s', 'rebind', 'rebind_s',
 }
 _SINK_METHODS = LDAP_SEARCH_METHODS | LDAP_DN_METHODS
+_SINK_NAMES = _SINK_METHODS | {'LDAPSearch'}
 _FILTER, _DN, _RESET = 'ldap:filter', 'ldap:dn', 'ldap:reset'
 _PROOFS = frozenset({_FILTER, _DN})
 _IMPORT, _MODULE_REF = '@ldap-import:', '@ldap-module:'
@@ -98,8 +99,8 @@ def _has_sink(tree, receiver_proof=None):
     # A saved method still contains its original attribute read. Keep the
     # prefilter syntactic and broad, before the semantic receiver proof.
     candidates = (node for node in ast.walk(tree)
-                  if isinstance(node, ast.Attribute) and node.attr in _SINK_METHODS
-                  or isinstance(node, ast.Name) and node.id in _SINK_METHODS | {'LDAPSearch'}
+                  if isinstance(node, ast.Attribute) and node.attr in _SINK_NAMES
+                  or isinstance(node, ast.Name) and node.id in _SINK_NAMES
                   or isinstance(node, ast.ImportFrom) and any(alias.name == 'LDAPSearch' for alias in node.names))
     return any(receiver_proof is None or not receiver_proof.non_directory(node)
                for node in candidates)

@@ -10,6 +10,10 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Publish a combined report only after its findings and completion status are
+  assembled. A report writer failure now produces an error and preserves an
+  existing report and baseline.
+
 - Preserve archive extraction checks when Ruby calls receive composed hashes.
 
 - Trace environment variables expanded by Python `os.path.expandvars`,

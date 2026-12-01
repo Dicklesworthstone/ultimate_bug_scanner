@@ -1679,6 +1679,49 @@ class FindingsMergeFailureIntegrationTests(unittest.TestCase):
             self.assertEqual(unchanged.returncode, 0, unchanged.stdout + unchanged.stderr)
             self.assertEqual(decode_report(self, unchanged.stdout)["findings"], [])
 
+    def test_failed_combined_report_is_never_published_or_reused(self) -> None:
+        real_jq = shutil.which("jq")
+        self.assertIsNotNone(real_jq)
+        with tempfile.TemporaryDirectory(prefix="ubs-combined-writer-") as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            (project / "sample.py").write_text("value = 1\n", encoding="utf-8")
+            shim = root / "jq"
+            shim.write_text(
+                '#!/bin/sh\nprevious=""\nfor arg do\n'
+                '  if [ "$previous" = "--slurpfile" ] && [ "$arg" = "$UBS_TEST_WRITE_FAILURE" ]; then\n'
+                """    printf '{"incomplete":'\n    exit 5\n  fi\n  previous="$arg"\ndone\n"""
+                'exec "$UBS_TEST_REAL_JQ" "$@"\n', encoding="utf-8")
+            shim.chmod(0o755)
+            env = {**os.environ, "PATH": f"{root}{os.pathsep}{os.environ['PATH']}",
+                   "UBS_TEST_REAL_JQ": real_jq, "UBS_NO_AUTO_UPDATE": "1",
+                   "UBS_ENABLE_AUTO_UPDATE": "0", "UBS_NO_CACHE": "1", "UBS_ALLOW_PARTIAL": "1"}
+            for failed_stage in ("previews", "failures"):
+                for fmt in ("json", "jsonl", "sarif"):
+                    with self.subTest(stage=failed_stage, format=fmt):
+                        report = root / "report.json"
+                        baseline = root / "baseline.json"
+                        for target in (report, baseline):
+                            target.write_bytes(b'{"sentinel":true}\n')
+                        proc = subprocess.run(
+                            [str(REPO_ROOT / "ubs"), "--only=python", "--ci", f"--format={fmt}",
+                             f"--report-json={report}", f"--save-baseline={baseline}", str(project)],
+                            cwd=root, env={**env, "UBS_TEST_WRITE_FAILURE": failed_stage},
+                            text=True, capture_output=True, timeout=120)
+                        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                        doc = decode_report(self, proc.stdout, proc.stderr)
+                        if fmt == "jsonl":
+                            self.assertEqual(doc["type"], "error")
+                        elif fmt == "sarif":
+                            invocation = doc["runs"][0]["invocations"][0]
+                            self.assertFalse(invocation["executionSuccessful"])
+                            doc = invocation["properties"]
+                        self.assertEqual(doc["reason"], "report-assembly-failed")
+                        self.assertEqual(doc["exit_code"], 2)
+                        for target in (report, baseline):
+                            self.assertEqual(target.read_bytes(), b'{"sentinel":true}\n')
+
     def test_failed_ledger_cannot_pass_or_replace_a_baseline(self) -> None:
         stub_source = r'''#!/usr/bin/env bash
 if [[ "${1:-}" == "--help" ]]; then echo "contract: v2"; exit 0; fi

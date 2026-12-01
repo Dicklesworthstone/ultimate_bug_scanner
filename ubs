@@ -101,7 +101,7 @@ if [[ "$UBS_KEEP_TEMP" == "1" ]]; then
   unset _ubs_arg
 fi
 
-UBS_VERSION="5.5.193"
+UBS_VERSION="5.5.194"
 # Installed releases prepare a complete, version-bound cache before publication.
 # This literal marker is parsed as data by the updater, never evaluated remotely.
 UBS_RELEASE_GENERATIONS=1
@@ -10400,8 +10400,8 @@ merge_json_scanners(){
 # of replacing the whole result and throwing away the healthy scanners'
 # evidence (issue #105).
 qualify_combined_json(){
-  [[ -s "$COMBINED_JSON_FILE" ]] || return 0
-  need_cmd jq || return 0
+  [[ -s "$COMBINED_JSON_FILE" ]] || return 1
+  need_cmd jq || return 1
   local run_status="${RUN_STATUS:-ok}"
   local failed="${FAILED_MODULES_JSON:-[]}"
   local reason="" message="" exit_code="null"
@@ -10418,7 +10418,7 @@ qualify_combined_json(){
       exit_code=2
     fi
   fi
-  jq -c --arg status "$run_status" --slurpfile failures <(printf '%s' "$failed") \
+  jq -ec --arg status "$run_status" --slurpfile failures <(printf '%s' "$failed") \
         --arg reason "$reason" --arg message "$message" \
         --argjson exit_code "$exit_code" \
         --argjson env_error "${HAS_ENV_ERROR:-0}" --argjson analysis_error "${HAS_ANALYSIS_ERROR:-0}" '
@@ -10430,14 +10430,18 @@ qualify_combined_json(){
                elif $analysis_error == 1 then {error: "analysis"} else {} end)
        end)
   ' "$COMBINED_JSON_FILE" >"$COMBINED_JSON_FILE.qualified" 2>/dev/null \
+    && [[ -s "$COMBINED_JSON_FILE.qualified" ]] \
     && mv "$COMBINED_JSON_FILE.qualified" "$COMBINED_JSON_FILE"
-  return 0
 }
 
 generate_combined_json(){
   [[ -n "$COMBINED_JSON_FILE" ]] || return 1
   if [[ -s "$COMBINED_JSON_FILE" ]]; then return 0; fi
   if ! need_cmd jq; then return 1; fi
+  # Only the final rename makes a report reusable by other output formats
+  # and baseline saves. A failed writer can leave a nonempty partial file.
+  local published="$COMBINED_JSON_FILE"
+  local COMBINED_JSON_FILE="$TMPDIR_RUN/combined.pending.json"
   local t0; t0="$(now_ms)"
   merge_json_scanners >"$COMBINED_JSON_FILE" 2>/dev/null || return 1
   # K2 findings parity: merge any contract-v2 module's NDJSON findings sink
@@ -10483,7 +10487,8 @@ generate_combined_json(){
       fi
     fi
   fi
-  qualify_combined_json
+  qualify_combined_json || return 1
+  mv -f -- "$COMBINED_JSON_FILE" "$published" || return 1
   PROFILE_MERGE_MS=$(( PROFILE_MERGE_MS + $(now_ms) - t0 ))
   return 0
 }
@@ -10530,94 +10535,6 @@ emit_combined_sarif(){
   # to their absent SARIF files would silently replace findings with runs:[].
   emit_error_envelope "environment" "error" "sarif-render-failed" "Could not render the combined findings as SARIF"
   return 2
-}
-
-merge_sarif_runs(){
-  local sarifs=( "$TMPDIR_RUN"/*.sarif )
-  # Check if any sarif files exist (glob might expand to literal if no matches)
-  if [[ ${#sarifs[@]} -eq 0 ]] || [[ ! -f "${sarifs[0]}" ]]; then
-    say "${YELLOW}${WARN}${RESET} No SARIF files found to merge"
-    echo '{"version":"2.1.0","runs":[]}'
-    return 0
-  fi
-  if ! need_cmd jq; then
-    say "${YELLOW}${WARN}${RESET} jq not found; cannot merge SARIF; printing first artifact"; cat "${sarifs[0]}"; return 0
-  fi
-  # Filter to only valid JSON files
-  local valid_sarifs=()
-  for f in "${sarifs[@]}"; do
-    if [[ -f "$f" ]] && jq -e . "$f" >/dev/null 2>&1; then
-      valid_sarifs+=("$f")
-    else
-      say_err "${DIM}Skipping invalid SARIF: $f${RESET}"
-    fi
-  done
-  if [[ ${#valid_sarifs[@]} -eq 0 ]]; then
-    say "${YELLOW}${WARN}${RESET} No valid SARIF files to merge"
-    echo '{"version":"2.1.0","runs":[]}'
-    return 0
-  fi
-  # Accept either raw SARIF root or wrapped under "sarifLog"
-  # Note: (... | add) // [] handles the case where add returns null (empty/null arrays)
-  local jq_err="$TMPDIR_RUN/sarif-merge.err"
-  if jq -s --arg repo "$GIT_REMOTE_HTTP" --arg rev "$GIT_COMMIT_SHA" --arg auto "$SARIF_AUTOMATION_ID" '
-      def toRuns(x):
-        if x.sarifLog? then (x.sarifLog.runs // [])
-        elif x.version? and x.runs? then (x.runs // [])
-        else [] end;
-      def attachMeta(run):
-        (if ($repo|length) > 0 then run + {versionControlProvenance:[{repositoryUri:$repo, revisionId:$rev}]}
-         else run end)
-        | (if ($auto|length) > 0 then . + {automationDetails:{id:$auto}} else . end);
-      {"version":"2.1.0","runs": ((map(toRuns(.)) | add) // [] | map(attachMeta(.)))}' "${valid_sarifs[@]}" 2>"$jq_err" >"$TMPDIR_RUN/combined.sarif"; then
-    if [[ -n "${GIT_BLOB_BASE:-}" ]]; then
-      # Same permalinks as the text/JSON reports, on each result location.
-      local proj_real top_real prefix
-      proj_real="$(cd "$SOURCE_PROJECT_DIR" 2>/dev/null && pwd -P)" || proj_real="$SOURCE_PROJECT_DIR"
-      top_real="$(cd "${GIT_TOPLEVEL:-$SOURCE_PROJECT_DIR}" 2>/dev/null && pwd -P)" || top_real="$proj_real"
-      prefix="${proj_real#"$top_real"}"
-      prefix="${prefix#/}"
-      if jq --arg blob "$GIT_BLOB_BASE" --arg top "$top_real" --arg prefix "$prefix" '
-        def rel(u): (u | ltrimstr("file://")) as $f
-          | if $f | startswith("/") then ($f | ltrimstr($top + "/"))
-            elif ($prefix|length) > 0 then $prefix + "/" + ($f | ltrimstr("./"))
-            else ($f | ltrimstr("./")) end;
-        .runs |= map(.results |= map(
-          if .locations == null then . else .locations |= map(
-            if (.physicalLocation.artifactLocation.uri|type) == "string" and (.physicalLocation.region.startLine|type) == "number"
-            then . + {properties: ((.properties // {}) + {permalink: ($blob + "/" + rel(.physicalLocation.artifactLocation.uri) + "#L" + (.physicalLocation.region.startLine|tostring))})}
-            else . end) end))' "$TMPDIR_RUN/combined.sarif" >"$TMPDIR_RUN/combined.sarif.tmp" 2>>"$jq_err"; then
-        mv "$TMPDIR_RUN/combined.sarif.tmp" "$TMPDIR_RUN/combined.sarif"
-      fi
-    fi
-    if [[ "${RUN_STATUS:-ok}" == "partial" && -n "${FAILED_MODULES_JSON:-}" ]]; then
-      # SARIF consumers must not read a partial run as a clean one: every run
-      # gets invocations[].executionSuccessful=false plus one notification per
-      # failed module (SARIF 2.1.0 §3.20.21 toolExecutionNotifications).
-      jq --slurpfile failures <(printf '%s' "$FAILED_MODULES_JSON") '
-        .runs |= map(. + {invocations: [{
-          executionSuccessful: false,
-          toolExecutionNotifications: ($failures[0] | map({
-            level: "error",
-            descriptor: {id: ("ubs/module-" + .status)},
-            message: {text: (.language + ": " + .status + " — " + (.message // .module_error // "module did not complete"))}
-          }))
-        }]})' "$TMPDIR_RUN/combined.sarif" 2>>"$jq_err" || cat "$TMPDIR_RUN/combined.sarif"
-    else
-      cat "$TMPDIR_RUN/combined.sarif"
-    fi
-    return 0
-  fi
-
-  # Common when the user truncates output: `ubs --format=sarif ... | head -n 20`.
-  # Do not treat SIGPIPE/EPIPE as a fatal error.
-  if grep -q "Broken pipe" "$jq_err" 2>/dev/null; then
-    return 0
-  fi
-
-  say_err "${YELLOW}${WARN}${RESET} Failed to merge SARIF runs"
-  cat "$jq_err" >&2 || true
-  return 1
 }
 
 write_jsonl_summary(){
@@ -11294,6 +11211,18 @@ incomplete_run_message(){
 # REPORT_FAILED: the requested output itself could not be produced, which
 # UBS_ALLOW_PARTIAL=1 never turns into a findings-based exit. `desired` (the
 # findings-based exit) stays empty unless the totals were actually read.
+report_assembly_error(){
+  if [[ "$RUN_STATUS" != "ok" ]]; then
+    emit_error_envelope "environment" "error" "$(incomplete_run_reason)" "$(incomplete_run_message)" \
+      "\"failed_modules\":$(env_error_langs_json)"
+  else
+    emit_error_envelope "environment" "error" "report-assembly-failed" "Could not assemble the requested findings report"
+  fi
+  say_err "${RED}${X}${RESET} Could not assemble the requested findings report"
+  status=2
+  REPORT_FAILED=1
+}
+
 REPORT_FAILED=0
 desired=""
 case "$FORMAT" in
@@ -11308,16 +11237,7 @@ case "$FORMAT" in
     else
       # No combined document at all (no scanner JSON, or jq missing): the
       # minimal envelope is the only honest thing left to print.
-      if [[ "$RUN_STATUS" != "ok" ]]; then
-        emit_error_envelope "environment" "error" "$(incomplete_run_reason)" "$(incomplete_run_message)" \
-          "\"failed_modules\":$(env_error_langs_json)"
-        status=2
-        REPORT_FAILED=1
-      elif ! merge_json_scanners; then
-        say "${RED}$X could not produce combined JSON${RESET}"
-        status=2
-        REPORT_FAILED=1
-      fi
+      report_assembly_error
     fi
     ;;
   jsonl)
@@ -11325,16 +11245,7 @@ case "$FORMAT" in
     if write_jsonl_summary ""; then
       :
     else
-      if [[ "$RUN_STATUS" != "ok" ]]; then
-        emit_error_envelope "environment" "error" "$(incomplete_run_reason)" "$(incomplete_run_message)" \
-          "\"failed_modules\":$(env_error_langs_json)"
-        status=2
-        REPORT_FAILED=1
-      else
-        say "${RED}$X could not produce JSONL output${RESET}"
-        status=2
-        REPORT_FAILED=1
-      fi
+      report_assembly_error
     fi
     ;;
   sarif)
@@ -11342,14 +11253,7 @@ case "$FORMAT" in
     if generate_combined_json; then
       emit_combined_sarif || { status=2; REPORT_FAILED=1; }
     else
-      if [[ "$RUN_STATUS" != "ok" ]]; then
-        emit_error_envelope "environment" "error" "$(incomplete_run_reason)" "$(incomplete_run_message)" \
-          "\"failed_modules\":$(env_error_langs_json)"
-        status=2
-        REPORT_FAILED=1
-      else
-        merge_sarif_runs || { status=2; REPORT_FAILED=1; }
-      fi
+      report_assembly_error
     fi
     ;;
   toon)
@@ -11369,16 +11273,7 @@ case "$FORMAT" in
         REPORT_FAILED=1
       fi
     else
-      if [[ "$RUN_STATUS" != "ok" ]]; then
-        emit_error_envelope "environment" "error" "$(incomplete_run_reason)" "$(incomplete_run_message)" \
-          "\"failed_modules\":$(env_error_langs_json)"
-        status=2
-        REPORT_FAILED=1
-      elif ! merge_json_scanners | "$TOON_BIN" --encode; then
-        say "${RED}$X could not produce TOON output${RESET}"
-        status=2
-        REPORT_FAILED=1
-      fi
+      report_assembly_error
     fi
     ;;
   text|*)

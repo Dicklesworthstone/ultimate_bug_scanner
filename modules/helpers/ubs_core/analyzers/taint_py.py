@@ -89,8 +89,8 @@ _STDIN_PARSER_CARRIERS = (_STDIN_EAGER_PARSERS | _STDIN_CSV_PARSERS | _STDIN_STR
 _STDIN_OPAQUE_ARGUMENTS = '@stdin:opaque-arguments'
 _TEXT_SOURCE_CALLS = frozenset({'os.getenv', 'os.environ.get', 'os.environ.__getitem__'})
 _TEXT_SOURCE_CARRIERS = _TEXT_SOURCE_CALLS | frozenset({'os', 'os.environ', 'os.environb', 'os._Environ'})
-_SOURCE_MEMBERS = {'os': frozenset({'getenv', 'getenvb', 'environ', 'environb'}),
-                   'sys': frozenset({'argv', 'stdin', '__stdin__'}),
+_SOURCE_MEMBERS = {'os': frozenset({'getenv', 'getenvb', 'environ', 'environb', 'get_exec_path'}),
+                   'sys': frozenset({'argv', 'orig_argv', 'stdin', '__stdin__'}),
                    'builtins': frozenset({'iter', 'list', 'tuple', 'next', 'zip', 'enumerate', 'filter', 'map', 'len', 'bytearray'}),
                    'json': frozenset({'load', 'loads', 'JSONDecoder', '_default_decoder'}),
                    'tomllib': frozenset({'load', 'loads'}),
@@ -162,8 +162,8 @@ SOURCE_PATTERNS = [
     re.compile(r"django\.http\.request", re.IGNORECASE),
     re.compile(r"input\s*\(", re.IGNORECASE),
     re.compile(r"raw_input\s*\(", re.IGNORECASE),
-    re.compile(r"^sys\.argv$"),
-    re.compile(r"^sys\.argv\.(?:pop|copy|__getitem__)\($"),
+    re.compile(r"^sys\.(?:orig_)?argv$"),
+    re.compile(r"^sys\.(?:orig_)?argv\.(?:pop|copy|__getitem__)\($"),
     re.compile(r"^os\.environb?$"),
     re.compile(r"^os\.environb?\.(?:get|pop|setdefault|popitem|copy|values|items|keys|__getitem__)\($"),
     re.compile(r"^os\.(?:getenv|getenvb)\($"),
@@ -8423,6 +8423,25 @@ class _Flow:
             if isinstance(value, _SymbolicValue):
                 self.value_parameters.add(value.parameter)
 
+    def exec_path_reads_environment(self, node, keyword_nodes):
+        """os.get_exec_path reads the process PATH only when env can be None."""
+        positional = [arg for arg in node.args if not isinstance(arg, ast.Starred)]
+        if (len(positional) > 1 or any(key not in {'env', None} for key in keyword_nodes)
+                or positional and 'env' in keyword_nodes):
+            return False
+        env = positional[0] if positional else keyword_nodes.get('env')
+        if env is None:
+            return True  # Omitted, or unpacking may have supplied None.
+        if isinstance(env, ast.Dict):
+            return False
+        binding = self.expression_bindings.get(env)
+        self.require_value(binding)
+        # An explicit mapping supplies its own PATH. Its argument provenance
+        # already flows through the result. Unknown values may instead be None.
+        return any(not isinstance(choice, (_LiteralMapping, _LiteralString, ast.Constant))
+                   or isinstance(choice, ast.Constant) and choice.value is None
+                   for choice in _binding_choices(binding))
+
     def literal_value(self, node):
         binding = self.expression_bindings.get(node, node)
         self.require_value(binding)
@@ -10052,6 +10071,9 @@ class _Flow:
         if not exception_constructor:
             self.possible_exception(state)
         fact = join_facts(receiver, *arguments, *keywords.values(), self.source(node, state, name + '('))
+        if native_name == 'os.get_exec_path' and self.exec_path_reads_environment(node, keyword_nodes):
+            origin = 'os.get_exec_path('
+            fact = join_facts(fact, frozenset({TaintTrace(origin, path=(origin,))}))
         first = arguments[0] if arguments else CLEAN
 
         def source_argument(*names):
@@ -11592,7 +11614,7 @@ class _Flow:
                 # callable imports stay clean until invoked. Relative and
                 # similarly named imports cannot identify these stdlib values.
                 fact = (self.source(node, state, binding)
-                        if binding in {'os.environ', 'os.environb', 'sys.argv'} else CLEAN)
+                        if binding in {'os.environ', 'os.environb', 'sys.argv', 'sys.orig_argv'} else CLEAN)
                 self.write_name(state, local, fact, binding, refs)
         elif isinstance(node, (ast.Assign, ast.AnnAssign)):
             if node.value is None:

@@ -110,6 +110,38 @@ class SinkArgumentTests(SourceTest):
 
 
 class EnvironmentSourceTests(SourceTest):
+    def test_original_argv_and_its_bound_methods_retain_the_process_source(self):
+        cases = (
+            ('import sys\n', 'sys.orig_argv[-1]'),
+            ('from sys import orig_argv as args\n', 'args.pop()'),
+            ('import sys as runtime\n', 'runtime.orig_argv.copy()[-1]'),
+            ('from sys import orig_argv as args\nget = args.__getitem__\n', 'get(-1)'),
+        )
+        for setup, expression in cases:
+            with self.subTest(setup=setup, expression=expression):
+                self.assert_rules(setup + f'HttpResponse({expression})\n', 'xss')
+        self.assert_rules("from sys import orig_argv as args\nargs = ['fixed']\n"
+                          "HttpResponse(args[-1])\n")
+        self.assert_rules("from .sys import orig_argv as args\nHttpResponse(args[-1])\n")
+        with self.assertRaisesRegex(taint_py.AnalysisLimit, 'stdlib source member mutation'):
+            self.scan("import sys\nsys.orig_argv = ['fixed']\nHttpResponse(sys.orig_argv[-1])\n")
+
+    def test_exec_path_uses_process_path_only_for_omitted_or_none_env(self):
+        prelude = "import os\ndef env(mapping):\n    return os.get_exec_path(mapping)[0]\n"
+        cases = (
+            ('os.get_exec_path()[0]', ('xss',)),
+            ('os.get_exec_path({})[0]', ()),
+            ('env({})', ()),
+            ('env(None)', ('xss',)),
+        )
+        for expression, expected in cases:
+            with self.subTest(expression=expression):
+                self.assert_rules(prelude + f'HttpResponse({expression})\n', *expected)
+        self.assert_rules("from os import get_exec_path as lookup\n"
+                          "lookup = lambda: ['fixed']\nHttpResponse(lookup()[0])\n")
+        with self.assertRaisesRegex(taint_py.AnalysisLimit, 'stdlib source member mutation'):
+            self.scan("import os\nos.get_exec_path = lambda: ['fixed']\n")
+
     def test_getters_reach_each_sink_domain(self):
         sinks = (("os.system(value)", 'command'),
                  ("eval(value)", 'eval'),

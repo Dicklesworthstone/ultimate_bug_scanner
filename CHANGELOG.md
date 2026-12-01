@@ -10,6 +10,10 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Trace Python’s original interpreter arguments and environment-derived
+  executable search paths. An explicit mapping supplied to `os.get_exec_path`
+  contributes its own values independently of the process environment.
+
 - Follow Swift short-circuit evaluation in mixed `&&` and `||` conditions
   when checking request-derived paths, redirects, headers and outbound URLs.
 

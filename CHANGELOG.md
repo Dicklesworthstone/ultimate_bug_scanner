@@ -10,6 +10,10 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Use the staged copy of the default `.ubsignore` in `ubs --staged` so local
+  edits to ignore rules cannot hide findings from a pre-commit scan. An
+  explicit `--ignore-file` continues to select the caller’s policy.
+
 - Preserve source locations in JSON, NDJSON and SARIF reports when workspace
   or source paths contain quotes, backslashes or escaped Unicode.
 

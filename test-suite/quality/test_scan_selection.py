@@ -567,6 +567,37 @@ class GitIndexSelectionTest(unittest.TestCase):
         self.assert_report(self.scan(), files=["sample.py"], buggy=["sample.py"])
         self.assert_report(self.scan("diff", mode="--diff"), files=["sample.py"])
 
+    def test_staged_selection_uses_the_index_ignore_file(self) -> None:
+        self.initial_commit({"scope/.ubsignore": "previous.py\n"})
+        for name in ("commit.py", "ignore.py"):
+            self.write("scope/" + name, FINDING_SOURCE)
+        self.write("scope/.ubsignore", "/ignore.py\n")
+        self.git("add", "-A")
+        self.write("scope/.ubsignore", "/commit.py\n")
+        for keep in ("0", "1"):
+            with self.subTest(keep=keep):
+                self.assert_report(
+                    self.scan("snapshot-" + keep, target="scope", env={"UBS_KEEP_TEMP": keep}),
+                    files=["scope/commit.py"], buggy=["scope/commit.py"])
+
+    def test_worktree_only_ignore_file_cannot_hide_a_staged_source(self) -> None:
+        self.initial_commit()
+        self.write("sample.py", FINDING_SOURCE)
+        self.git("add", "sample.py")
+        self.write(".ubsignore", "sample.py\n")
+        self.assert_report(self.scan(), files=["sample.py"], buggy=["sample.py"])
+
+    def test_staged_scan_honours_an_explicit_external_ignore_file(self) -> None:
+        self.write(".ubsignore", "include.py\n")
+        for name in ("include.py", "omit.py"):
+            self.write(name, FINDING_SOURCE)
+        self.git("add", "-A")
+        external = Path(self._tmp.name) / "policy"
+        external.write_text("omit.py\n", encoding="utf-8")
+        result = run_ubs(["--staged", "--only=python", "--ci", "--ignore-file", str(external),
+                          "."], self.root, {"UBS_NO_CACHE": "1"})
+        self.assert_report(result, files=["include.py"], buggy=["include.py"])
+
     def test_unstaged_hazard_is_not_part_of_staged_scan(self) -> None:
         self.initial_commit()
         self.write("sample.py", self.CLEAN)

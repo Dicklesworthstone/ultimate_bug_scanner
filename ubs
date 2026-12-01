@@ -101,7 +101,7 @@ if [[ "$UBS_KEEP_TEMP" == "1" ]]; then
   unset _ubs_arg
 fi
 
-UBS_VERSION="5.5.187"
+UBS_VERSION="5.5.188"
 # Installed releases prepare a complete, version-bound cache before publication.
 # This literal marker is parsed as data by the updater, never evaluated remotely.
 UBS_RELEASE_GENERATIONS=1
@@ -3741,7 +3741,7 @@ unset _rules_origin
 
 # Load ignore patterns early so size checks can respect .ubsignore
 if [[ "$MODE" != "doctor" && "$UPDATE_ONLY" -eq 0 ]]; then
-  if [[ -z "$IGNORE_FILE" && -f "$SOURCE_PROJECT_DIR/.ubsignore" ]]; then
+  if [[ "$GIT_MODE" != "staged" && -z "$IGNORE_FILE" && -f "$SOURCE_PROJECT_DIR/.ubsignore" ]]; then
     IGNORE_FILE="$SOURCE_PROJECT_DIR/.ubsignore"
   fi
   if [[ -n "$IGNORE_FILE" ]]; then
@@ -4905,6 +4905,38 @@ report_rsync_failure(){
   fi
 }
 
+# Read the default policy from the same snapshot as the selected sources.
+# An explicitly requested --ignore-file remains an external policy input.
+load_index_ignore_patterns(){
+  local repo="$1" policy_path="$2" tree="${3:-}"
+  local listing="$TMPDIR_RUN/index_ignore.0" policy="$TMPDIR_RUN/index.ubsignore"
+  local entry mode object type_or_oid oid
+  [[ -z "$IGNORE_FILE" ]] || return 0
+  if [[ -n "$tree" ]]; then
+    git --literal-pathspecs -C "$repo" ls-tree -z "$tree" -- "$policy_path" >"$listing" ||
+      refuse_scan "git-index-failed" "Could not locate the staged ignore file" ""
+  else
+    # The caller verifies the index fingerprint around this lookup.
+    git --literal-pathspecs -C "$repo" ls-files --stage -z -- "$policy_path" >"$listing" ||
+      refuse_scan "git-index-failed" "Could not locate the staged ignore file" ""
+  fi
+  while IFS= read -r -d '' entry; do
+    [[ "${entry#*$'\t'}" == "$policy_path" ]] || continue
+    IFS=' ' read -r mode type_or_oid object <<< "${entry%%$'\t'*}"
+    case "$mode" in 100644|100755) ;; *) continue;; esac
+    if [[ -n "$tree" ]]; then
+      oid="$object"
+    else
+      [[ "$object" == 0 ]] || refuse_scan "git-index-failed" "Unmerged staged ignore file" ""
+      oid="$type_or_oid"
+    fi
+    git -C "$repo" cat-file blob "$oid" >"$policy" ||
+      refuse_scan "git-index-failed" "Could not read the staged ignore file" ""
+    load_ignore_patterns "$policy"
+    break
+  done <"$listing"
+}
+
 # Stage the immutable index tree, without checkout filters, worktree reads, or
 # symlink traversal. A pre-commit scan must inspect the bytes being committed:
 # an unstaged fix must never make a staged vulnerability disappear.
@@ -4941,6 +4973,7 @@ prepare_index_workspace(){
     snapshot="$(git -C "$repo_root" rev-parse --verify 'HEAD^{tree}' 2>/dev/null)" || snapshot=""
     [[ "$base" == "$snapshot" ]] || \
       refuse_scan "git-index-failed" "Git HEAD changed while preparing the scan; retry --staged" ""
+    load_index_ignore_patterns "$repo_root" "${scan_rel:+$scan_rel/}.ubsignore"
     index_after="missing"
     if [[ -f "$index_path" ]]; then
       index_after="$(compute_sha256 "$index_path")" || \
@@ -4970,6 +5003,7 @@ prepare_index_workspace(){
     if ! git -C "$repo_root" ls-tree -r -z "$snapshot" >"$entries" 2>"$err"; then
       refuse_scan "git-index-failed" "Could not enumerate the Git index snapshot" ""
     fi
+    load_index_ignore_patterns "$repo_root" "${scan_rel:+$scan_rel/}.ubsignore" "$snapshot"
   fi
   ensure_ignore_matcher
   ensure_dir "$dest"

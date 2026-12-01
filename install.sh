@@ -3827,8 +3827,12 @@ PY
 # Earlier installers wrote exactly this, and idempotency means they would never
 # replace it, so the repair has to be explicit or affected machines stay broken.
 repair_user_scope_claude_hooks() {
-  local settings="$HOME/.claude/settings.json"
+  local settings="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
   [ -f "$settings" ] || return 0
+  if [[ -L "$settings" ]]; then
+    warn "Skipping user-scope Claude hook repair through symlink: $settings"
+    return 0
+  fi
   installer_python_available || return 0
   if dry_run_enabled; then
     log_dry_run "Would remove any \$CLAUDE_PROJECT_DIR UBS hook entries from $settings."
@@ -3836,7 +3840,7 @@ repair_user_scope_claude_hooks() {
   fi
   local result
   result="$(installer_python - "$settings" << 'PY'
-import json, os, shutil, sys, time
+import json, os, shlex, shutil, stat, sys, tempfile
 
 path = sys.argv[1]
 try:
@@ -3853,59 +3857,78 @@ except json.JSONDecodeError:
 if not isinstance(data, dict):
     sys.exit(0)
 
-OURS = {"on-file-write.sh", "git_safety_guard.py"}
-
-
-def broken(command):
-    return (
-        isinstance(command, str)
-        and "$CLAUDE_PROJECT_DIR" in command
-        and os.path.basename(command) in OURS
-    )
+def broken_hook(hook, event, name):
+    if not isinstance(hook, dict) or hook.get("type") != "command":
+        return False
+    command = hook.get("command")
+    if not isinstance(command, str):
+        return False
+    legacy = "$CLAUDE_PROJECT_DIR/.claude/hooks/" + name
+    quoted = '"' + legacy + '"'
+    if command in (legacy, quoted):
+        return True
+    # Recent installers may prefix the guard with the absolute selected Python
+    # executable and (-3) -I -S. Match exactly what the registrar serializes.
+    if event != "PreToolUse" or not command.endswith(" " + quoted):
+        return False
+    prefix = command[:-(len(quoted) + 1)]
+    try:
+        words = shlex.split(prefix)
+    except ValueError:
+        return False
+    return (bool(words) and os.path.isabs(words[0])
+            and words[1:] in (["-I", "-S"], ["-3", "-I", "-S"])
+            and prefix == " ".join(shlex.quote(word) for word in words))
 
 
 removed = []
 hooks = data.get("hooks")
 if isinstance(hooks, dict):
-    for event, entries in list(hooks.items()):
+    for event, name in (("PostToolUse", "on-file-write.sh"), ("PreToolUse", "git_safety_guard.py")):
+        entries = hooks.get(event)
         if not isinstance(entries, list):
             continue
         kept_entries = []
         for entry in entries:
-            if not isinstance(entry, dict):
-                kept_entries.append(entry)
-                continue
-            inner = entry.get("hooks")
+            inner = entry.get("hooks") if isinstance(entry, dict) else None
             if not isinstance(inner, list):
                 kept_entries.append(entry)
                 continue
-            kept = [h for h in inner if not (isinstance(h, dict) and broken(h.get("command")))]
-            if len(kept) != len(inner):
-                removed.extend(
-                    os.path.basename(h["command"])
-                    for h in inner
-                    if isinstance(h, dict) and broken(h.get("command"))
-                )
+            kept = [hook for hook in inner if not broken_hook(hook, event, name)]
+            if len(kept) == len(inner):
+                kept_entries.append(entry)
+                continue
+            removed.append(name)
             if kept:
                 entry["hooks"] = kept
                 kept_entries.append(entry)
-        if len(kept_entries) != len(entries):
-            if kept_entries:
-                hooks[event] = kept_entries
-            else:
-                del hooks[event]
-        else:
+        if kept_entries:
             hooks[event] = kept_entries
+        elif entries:
+            del hooks[event]
 
 if not removed:
     sys.exit(0)
-shutil.copyfile(path, f"{path}.bak-ubs-{time.strftime('%Y%m%dT%H%M%S')}")
-with open(path, "w", encoding="utf-8") as fh:
-    json.dump(data, fh, indent=2)
-    fh.write("\n")
+directory = os.path.dirname(path) or "."
+mode = stat.S_IMODE(os.stat(path).st_mode)
+backup_fd, backup = tempfile.mkstemp(prefix="settings.json.bak-ubs-", dir=directory)
+os.close(backup_fd)
+shutil.copy2(path, backup)
+fd, temporary = tempfile.mkstemp(prefix=".ubs-settings-", dir=directory)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        os.chmod(temporary, mode)
+        json.dump(data, fh, indent=2)
+        fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(temporary, path)
+finally:
+    if os.path.exists(temporary):
+        os.unlink(temporary)
 print(",".join(sorted(set(removed))))
 PY
-)" || return 0
+)" || { warn "Could not repair user-scope Claude hooks in $settings"; return 1; }
   if [ -n "$result" ]; then
     success "Removed unresolvable \$CLAUDE_PROJECT_DIR hook entries from $settings ($result)"
     log "They were registered at user scope by an installer before #131 and failed in every project."

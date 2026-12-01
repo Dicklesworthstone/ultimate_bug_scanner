@@ -127,6 +127,58 @@ setup_claude_code_hook
         self.assertEqual(settings.read_bytes(), after)
         self.assertEqual(list(settings.parent.glob("settings.json.bak-ubs-*")), backups)
 
+    def test_user_repair_recognizes_generated_hooks_only_in_the_active_config(self) -> None:
+        default = self.home / ".claude/settings.json"
+        scan = '"$CLAUDE_PROJECT_DIR/.claude/hooks/on-file-write.sh"'
+        guard = '"$CLAUDE_PROJECT_DIR/.claude/hooks/git_safety_guard.py"'
+        default_before = self.write_settings(default, {"hooks": {"PostToolUse": [command_hook(scan)]}})
+        config = self.root / "custom config"
+        self.env["CLAUDE_CONFIG_DIR"] = str(config)
+        settings = config / "settings.json"
+        python = shlex.quote("/my tool's directory/python")
+        # These carry the same names or variables but are user commands.
+        wrapper = command_hook("my-wrapper " + scan, "Edit")
+        custom = command_hook("$CLAUDE_PROJECT_DIR/tools/git_safety_guard.py")
+        extra_arg = command_hook(f"{python} -I -S {guard} --custom")
+        custom_type = {"type": "prompt", "command": scan, "prompt": "review"}
+        mixed = {"matcher": "Edit", "hooks": [{"type": "command", "command": scan}, custom_type]}
+        empty = {"matcher": "custom", "hooks": []}
+        expected = {"PostToolUse": [wrapper, {"matcher": "Edit", "hooks": [custom_type]}, empty],
+                    "PreToolUse": [custom, extra_arg], "SessionStart": [command_hook(scan)]}
+        before = self.write_settings(settings, {"permissions": {}, "hooks": {
+            "PostToolUse": [wrapper, mixed, empty],
+            "PreToolUse": [custom, command_hook(guard), command_hook(f"{python} -I -S {guard}"),
+                           command_hook(f"{python} -3 -I -S {guard}"), extra_arg],
+            "SessionStart": [command_hook(scan)]}})
+        settings.chmod(0o600)
+        self.setup_hooks(self.home, dry_run=True)
+        self.assertEqual(settings.read_bytes(), before)
+        self.setup_hooks(self.home)
+        self.assertEqual(default.read_bytes(), default_before)
+        self.assertEqual(json.loads(settings.read_text()), {"permissions": {}, "hooks": expected})
+        self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
+        backups = list(config.glob("settings.json.bak-ubs-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), before)
+        self.assertEqual(backups[0].stat().st_mode & 0o777, 0o600)
+        after = settings.read_bytes()
+        self.setup_hooks(self.home)
+        self.assertEqual(settings.read_bytes(), after)
+        self.assertEqual(list(config.glob("settings.json.bak-ubs-*")), backups)
+
+    def test_user_scope_repair_preserves_symlinked_settings(self) -> None:
+        target = self.root / "linked-settings.json"
+        scan = "$CLAUDE_PROJECT_DIR/.claude/hooks/on-file-write.sh"
+        before = self.write_settings(target, {"hooks": {"PostToolUse": [command_hook(scan, "Edit")]}})
+        settings = self.home / ".claude/settings.json"
+        settings.parent.mkdir()
+        settings.symlink_to(target)
+        result = self.setup_hooks(self.home)
+        self.assertIn("symlink", result.stdout)
+        self.assertTrue(settings.is_symlink())
+        self.assertEqual(target.read_bytes(), before)
+        self.assertFalse(list(settings.parent.glob("settings.json.bak-ubs-*")))
+
     def test_subdirectory_uses_root_and_registered_command_runs_with_spaces(self) -> None:
         nested = self.project / "src/deep"
         nested.mkdir(parents=True)

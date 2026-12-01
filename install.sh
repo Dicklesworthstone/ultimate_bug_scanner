@@ -3771,7 +3771,7 @@ repair_user_scope_claude_hooks() {
     return 0
   fi
   local result
-  result="$(remove_generated_claude_hooks "$settings" user on-file-write.sh git_safety_guard.py)" || { warn "Could not repair user-scope Claude hooks in $settings"; return 1; }
+  result="$(remove_generated_claude_hooks "$settings" user on-file-write.sh ubs-on-file-write.sh git_safety_guard.py)" || { warn "Could not repair user-scope Claude hooks in $settings"; return 1; }
   if [ -n "$result" ]; then
     success "Removed unresolvable \$CLAUDE_PROJECT_DIR hook entries from $settings ($result)"
     log "They were registered at user scope by an installer before #131 and failed in every project."
@@ -3833,7 +3833,8 @@ def broken_hook(hook, event, name):
 removed = []
 hooks = data.get("hooks")
 if isinstance(hooks, dict):
-    for event, name in (("PostToolUse", "on-file-write.sh"), ("PreToolUse", "git_safety_guard.py")):
+    for event, name in (("PostToolUse", "on-file-write.sh"), ("PostToolUse", "ubs-on-file-write.sh"),
+                        ("PreToolUse", "git_safety_guard.py")):
         if name not in names:
             continue
         entries = hooks.get(event)
@@ -3914,13 +3915,27 @@ claude_project_hook_scope_safe() {
   fi
   local entry
   for entry in "$config_dir" "$config_dir/hooks" "$config_dir/settings.json" \
-    "$config_dir/hooks/on-file-write.sh" "$config_dir/hooks/git_safety_guard.py"; do
+    "$config_dir/hooks/on-file-write.sh" "$config_dir/hooks/ubs-on-file-write.sh" "$config_dir/hooks/git_safety_guard.py"; do
     if [[ -L "$entry" ]]; then
       warn "Skipping Claude Code project hooks through symlink: $entry"
       return 1
     fi
   done
   return 0
+}
+
+# Older owners also used on-file-write.sh. A user-edited copy can keep the
+# installer banner, so recognize only payloads known to have shipped.
+claude_save_hook_owned() {
+  local script="$1" sum
+  [[ -f "$script" && ! -L "$script" ]] || return 1
+  sum="$(compute_sha256 "$script")" || return 1
+  case "$sum" in
+    0faa56c2de9f3fe700b685556d49236b736f7587eb51ebc556ac1cf46ee68d26|\
+    95b02d1bf743abfacd73c1e910162d6c69e8070739f26e8a26aaa320ab5e23ad|\
+    824c9bd9b56d8b0e0652d5ee25b1ab046b07ddc9d834b0e8b7d31dfc6adff3d1) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 uninstall_claude_project_hooks() {
@@ -3932,21 +3947,21 @@ uninstall_claude_project_hooks() {
   claude_project_hook_scope_safe "$root" || return 0
   [[ -d "$config_dir" ]] || return 0
 
-  local -a names=() markers
-  for name in on-file-write.sh git_safety_guard.py; do
+  local -a names=()
+  for name in on-file-write.sh ubs-on-file-write.sh git_safety_guard.py; do
     script="$config_dir/hooks/$name"
     if [[ -e "$script" ]]; then
-      case "$name" in
-        on-file-write.sh)
-          markers=(-e '# Ultimate Bug Scanner - Claude Code PostToolUse hook for Edit|Write|MultiEdit.'
-                   -e '# Ultimate Bug Scanner - Claude Code Hook')
-          ;;
-        git_safety_guard.py) markers=(-e 'Git/filesystem safety guard for Claude Code.') ;;
-      esac
-      if [[ ! -f "$script" ]] || ! head -n 12 "$script" | grep -Fxq "${markers[@]}"; then
-        warn "Keeping custom Claude Code hook: $script"
+      if [[ "$name" == git_safety_guard.py ]]; then
+        if [[ -f "$script" ]] && head -n 12 "$script" | grep -Fxq 'Git/filesystem safety guard for Claude Code.'; then
+          names+=("$name")
+          continue
+        fi
+      elif claude_save_hook_owned "$script"; then
+        names+=("$name")
         continue
       fi
+      warn "Keeping custom Claude Code hook: $script"
+      continue
     fi
     names+=("$name")
   done
@@ -4006,9 +4021,10 @@ setup_claude_code_hook() {
   log "Setting up Claude Code hooks for $root..."
 
   local hook_dir="$config_dir/hooks"
-  local hook_file="$hook_dir/on-file-write.sh"
+  local scan_name=on-file-write.sh target hook_file
 
   mkdir -p "$hook_dir"
+  hook_file="$(mktemp "$hook_dir/.ubs-save-hook.XXXXXX")" || return 1
 
   # Keep this in sync with .claude/hooks/on-file-write.sh in the repository.
   cat > "$hook_file" << 'HOOK_EOF'
@@ -4110,8 +4126,36 @@ esac
 exit 2
 HOOK_EOF
 
-  chmod +x "$hook_file"
-  success "Claude Code hook created: $hook_file"
+  target="$hook_dir/$scan_name"
+  if [[ ! -e "$target" ]] && claude_save_hook_owned "$hook_dir/ubs-on-file-write.sh"; then
+    # Keep the already registered UBS path after a custom hook is moved away.
+    scan_name=ubs-on-file-write.sh
+    target="$hook_dir/$scan_name"
+  elif [[ -e "$target" ]] && { [[ ! -f "$target" ]] || ! cmp -s -- "$hook_file" "$target"; } && ! claude_save_hook_owned "$target"; then
+    warn "Preserving customized Claude Code hook: $target"
+    scan_name=ubs-on-file-write.sh
+    target="$hook_dir/$scan_name"
+  fi
+  if [[ -L "$target" || ( -e "$target" && ! -f "$target" ) ]]; then
+    rm -f -- "$hook_file"
+    warn "Skipping Claude Code hook setup at $target: not a regular file"
+    return 0
+  fi
+  chmod 0755 "$hook_file" || return 1
+  if [[ ! -e "$target" ]]; then
+    # The hard link publishes complete bytes and refuses a concurrent creator.
+    ln -- "$hook_file" "$target" || { rm -f -- "$hook_file"; return 1; }
+  elif cmp -s -- "$hook_file" "$target"; then
+    chmod +x "$target" || return 1
+  elif claude_save_hook_owned "$target"; then
+    mv -f -- "$hook_file" "$target" || return 1
+  else
+    rm -f -- "$hook_file"
+    warn "Skipping Claude Code hook setup: both save hook filenames are in use."
+    return 0
+  fi
+  rm -f -- "$hook_file"
+  success "Claude Code hook ready: $target"
 
   local guard_status=0 has_guard=0
   claude_dcg_hook_registered "$root" || guard_status=$?
@@ -4122,7 +4166,7 @@ HOOK_EOF
       ;;
     *) warn "Could not inspect Claude settings; not adding a legacy safety guard." ;;
   esac
-  register_claude_settings_hooks "$config_dir/settings.json" "$has_guard"
+  register_claude_settings_hooks "$config_dir/settings.json" "$has_guard" "$scan_name"
 }
 
 # Use the companion supplied with a checkout or verified bundle. A standalone
@@ -4178,19 +4222,15 @@ install_claude_safety_guard() {
 # invoking the same hook script is left alone, including corrected absolute
 # paths and custom matchers. Other settings are preserved; replacement is atomic.
 register_claude_settings_hooks() {
-  local settings="$1" has_guard="$2"
+  local settings="$1" has_guard="$2" scan_name="$3"
   if ! installer_python_available; then
     warn "Python >= 3.9 not available; add these hooks to $settings manually:"
-    cat << 'SNIPPET'
-  "hooks": {
-    "PostToolUse": [{"matcher": "Edit|Write|MultiEdit", "hooks": [{"type": "command", "command": "\"$CLAUDE_PROJECT_DIR/.claude/hooks/on-file-write.sh\""}]}]
-  }
-SNIPPET
+    printf '  "hooks": {"PostToolUse": [{"matcher": "Edit|Write|MultiEdit", "hooks": [{"type": "command", "command": "\\"$CLAUDE_PROJECT_DIR/.claude/hooks/%s\\""}]}]}\n' "$scan_name"
     return 0
   fi
   local result
   if result="$(installer_python - "$settings" "$has_guard" \
-    "$INSTALLER_HOOK_PYTHON" "$INSTALLER_HOOK_PYTHON_ARG" << 'PY'
+    "$INSTALLER_HOOK_PYTHON" "$INSTALLER_HOOK_PYTHON_ARG" "$scan_name" << 'PY'
 import json, os, shlex, shutil, stat, sys, tempfile
 
 guard_python = [sys.argv[3]] if sys.argv[3] else []
@@ -4236,7 +4276,7 @@ hooks = data.setdefault("hooks", {})
 if not isinstance(hooks, dict):
     print("invalid:'hooks' is not an object")
     sys.exit(0)
-wanted = [("PostToolUse", "Edit|Write|MultiEdit", '"$CLAUDE_PROJECT_DIR/.claude/hooks/on-file-write.sh"')]
+wanted = [("PostToolUse", "Edit|Write|MultiEdit", f'"$CLAUDE_PROJECT_DIR/.claude/hooks/{sys.argv[5]}"')]
 if has_guard:
     guard_command = '"$CLAUDE_PROJECT_DIR/.claude/hooks/git_safety_guard.py"'
     if guard_python:

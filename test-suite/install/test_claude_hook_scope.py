@@ -59,7 +59,8 @@ class HookScope(unittest.TestCase):
 
     def setup_hooks(self, cwd: Path, *, dry_run: bool = False) -> subprocess.CompletedProcess[str]:
         text = INSTALLER.read_text(encoding="utf-8")
-        functions = text[text.index("claude_dcg_hook_registered() {"):text.index("append_agent_rule_block() {")]
+        hashes = text[text.index("\ncompute_sha256() {"):text.index("\nfetch_checksum_bundle() {")]
+        functions = hashes + text[text.index("claude_dcg_hook_registered() {"):text.index("append_agent_rule_block() {")]
         script = """set -euo pipefail
 log(){ printf '%s\\n' "$*"; }
 warn(){ log "$*"; }
@@ -108,7 +109,8 @@ setup_claude_code_hook
 
     def uninstall_hooks(self, cwd: Path) -> None:
         text = INSTALLER.read_text(encoding="utf-8")
-        functions = text[text.index("claude_dcg_hook_registered() {"):text.index("append_agent_rule_block() {")]
+        hashes = text[text.index("\ncompute_sha256() {"):text.index("\nfetch_checksum_bundle() {")]
+        functions = hashes + text[text.index("claude_dcg_hook_registered() {"):text.index("append_agent_rule_block() {")]
         script = "set -euo pipefail\nlog(){ :; }; warn(){ :; }; success(){ :; }\n" + functions
         subprocess.run(["bash", "-c", script + "\nuninstall_claude_project_hooks\n"], cwd=cwd,
                        env=self.env, capture_output=True, text=True, check=True, timeout=20)
@@ -235,6 +237,54 @@ setup_claude_code_hook
         self.assertTrue(settings.is_symlink())
         self.assertEqual(target.read_bytes(), before)
         self.assertFalse(list(settings.parent.glob("settings.json.bak-ubs-*")))
+
+    def test_custom_project_save_hook_survives_setup_and_uninstall(self) -> None:
+        directory = self.project / ".claude/hooks"
+        directory.mkdir(parents=True)
+        custom = directory / "on-file-write.sh"
+        custom.write_text("#!/bin/sh\n# Ultimate Bug Scanner - Claude Code Hook\necho locally modified hook\n")
+        custom.chmod(0o640)
+        before = custom.read_bytes()
+        command = '"$CLAUDE_PROJECT_DIR/.claude/hooks/on-file-write.sh"'
+        ordinary = command_hook(command, "Write")
+        guard = directory / "git_safety_guard.py"
+        guard.write_text("# user supplied guard\n")
+        guard_command = command_hook('"$CLAUDE_PROJECT_DIR/.claude/hooks/git_safety_guard.py"')
+        original = {"permissions": {}, "hooks": {"PostToolUse": [ordinary], "PreToolUse": [guard_command]}}
+        settings = self.project / ".claude/settings.json"
+        self.write_settings(settings, original)
+        self.setup_hooks(self.project)
+        self.assertEqual(custom.read_bytes(), before)
+        self.assertEqual(custom.stat().st_mode & 0o777, 0o640)
+        fallback = directory / "ubs-on-file-write.sh"
+        self.assertEqual(fallback.read_bytes(), (ROOT / ".claude/hooks/on-file-write.sh").read_bytes())
+        self.assertTrue(os.access(fallback, os.X_OK))
+        expected = [ordinary, command_hook('"$CLAUDE_PROJECT_DIR/.claude/hooks/ubs-on-file-write.sh"',
+                                           "Edit|Write|MultiEdit")]
+        self.assertEqual(self.settings()["hooks"]["PostToolUse"], expected)
+        installed = settings.read_bytes()
+        self.setup_hooks(self.project)
+        self.assertEqual(settings.read_bytes(), installed)
+        # Run just the uninstall action for this integration, from a subdirectory.
+        nested = self.project / "src"
+        nested.mkdir()
+        self.uninstall_hooks(nested)
+        self.assertFalse(fallback.exists())
+        self.assertEqual(custom.read_bytes(), before)
+        self.assertEqual(guard.read_text(), "# user supplied guard\n")
+        self.assertEqual(self.settings(), original)
+
+    def test_two_custom_save_hook_names_are_never_replaced_or_registered(self) -> None:
+        directory = self.project / ".claude/hooks"
+        directory.mkdir(parents=True)
+        for name in ("on-file-write.sh", "ubs-on-file-write.sh"):
+            (directory / name).write_text("# own hook " + name)
+        result = self.setup_hooks(self.project)
+        self.assertIn("both save hook filenames are in use", result.stdout)
+        self.assertFalse((self.project / ".claude/settings.json").exists())
+        for name in ("on-file-write.sh", "ubs-on-file-write.sh"):
+            self.assertEqual((directory / name).read_text(), "# own hook " + name)
+        self.assertFalse(list(directory.glob(".ubs-save-hook.*")))
 
     def test_subdirectory_uses_root_and_registered_command_runs_with_spaces(self) -> None:
         nested = self.project / "src/deep"

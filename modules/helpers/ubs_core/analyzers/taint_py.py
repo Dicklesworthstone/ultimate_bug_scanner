@@ -433,6 +433,19 @@ class _CallTarget:
 
 
 @dataclass(frozen=True)
+class _RaisedLocalException:
+    """An inert, selected exception, retaining its exact class for matching."""
+    owner: ast.ClassDef
+    builtin_base: str
+
+
+def _exception_binding(identity):
+    if isinstance(identity, str):
+        return '@exception:' + identity
+    return identity
+
+
+@dataclass(frozen=True)
 class _CallInputs:
     """Already evaluated arguments; keep keyword facts with their AST nodes."""
     arguments: list[Fact]
@@ -2213,7 +2226,7 @@ def _pattern_outcome(pattern, subject, binding):
 
 @dataclass(frozen=True)
 class ExceptionSummary:
-    exception_type: str | None
+    exception_type: str | _RaisedLocalException | None
     value: Fact = CLEAN
     mutations: tuple = ()
     cells: tuple = ()
@@ -2379,7 +2392,7 @@ class _Completion:
     value: Fact = CLEAN
     references: References = NO_REFERENCES
     binding: object = None
-    exception_type: str | None = None
+    exception_type: str | _RaisedLocalException | None = None
 
 
 def _merge_completions(completions):
@@ -2651,9 +2664,13 @@ class _Flow:
 
     @staticmethod
     def exception_type(node, state):
-        """Resolve only real, unshadowed builtin exception identities."""
+        """Resolve builtin exceptions and selected, unmodified local subclasses."""
         if isinstance(node, ast.Call):
             node = node.func
+        if isinstance(node, ast.Name):
+            value = state.bindings.get(node.id)
+            if isinstance(value, _RaisedLocalException):
+                return value
         name = _imported_name(node, state.bindings)
         if isinstance(node, ast.Name) and node.id not in state.bindings:
             name = node.id
@@ -2670,6 +2687,8 @@ class _Flow:
             matches = [self.handler_match(item, raised, state) for item in expression.elts]
             return True if True in matches else None if None in matches else False
         target = self.exception_type(expression, state)
+        if isinstance(expression, ast.Name) and isinstance(state.bindings.get(expression.id), ast.ClassDef):
+            target = self.local_exception_type(state.bindings[expression.id], state, expression)
         return self.exception_match(target, raised)
 
     @staticmethod
@@ -2678,6 +2697,10 @@ class _Flow:
             return True
         if target is None or raised is None:
             return None
+        if isinstance(target, _RaisedLocalException):
+            return isinstance(raised, _RaisedLocalException) and raised.owner is target.owner
+        if isinstance(raised, _RaisedLocalException):
+            raised = raised.builtin_base
         return issubclass(getattr(builtins, raised), getattr(builtins, target))
 
     def capture(self, statements, state, *, exceptions=False):
@@ -2723,7 +2746,7 @@ class _Flow:
                 self.expr(handler.type, branch)
                 if handler.name:
                     self.write_name(branch, handler.name, _advance(item.value, handler.name),
-                                    '@exception:' + item.exception_type if item.exception_type else None,
+                                    _exception_binding(item.exception_type),
                                     item.references)
                 self.handled.append(item)
                 try:
@@ -3565,7 +3588,69 @@ class _Flow:
                 return
         self.instance_errors.add('local instance finalizer disposal requires lifetime analysis; analysis is incomplete')
 
+    def local_exception_type(self, owner, state, site):
+        if len(owner.bases) != 1 or self.engine.parents.get(owner) is not self.engine.tree:
+            return None
+        members = self.engine.class_members.get(owner, {})
+        if self.engine.reads is not None:
+            self.engine.reads[('class_members', owner)] = members
+        base = members.get('@exception_base')
+        if not base or {owner, '@global:' + owner.name, '@free:' + owner.name} & state.mutated:
+            return None
+        if not self.generator_consumer_stable(site, {
+                base, owner.name, '__build_class__', '__class__', '__bases__', '__new__', '__init__',
+                '__del__', '__str__', '__repr__', '__format__', '__getattribute__'}):
+            return None
+        if owner not in self.engine.exception_class_uses:
+            private = True
+            for peer in self.engine.generator_peers:
+                sys_names = {a.asname or a.name for stmt in peer.parents if isinstance(stmt, ast.Import)
+                             for a in stmt.names if a.name == 'sys'}
+                for use, parent in peer.parents.items():
+                    self.engine.budget.spend()
+                    if isinstance(use, ast.Import) and any(
+                            alias.name in {'importlib', 'inspect'} or alias.name == 'builtins'
+                            and (alias.asname or alias.name) not in peer.generator_readonly_builtins
+                            for alias in use.names):
+                        private = False
+                    if isinstance(use, ast.ImportFrom) and use.module in {'builtins', 'inspect', 'importlib'}:
+                        private = False
+                    if isinstance(use, ast.ImportFrom) and use.module == 'sys' and any(
+                            alias.name not in {'stderr', 'stdout', 'argv', 'executable'} for alias in use.names):
+                        private = False
+                    if isinstance(use, ast.Name) and use.id in sys_names and not (
+                            isinstance(parent, ast.Attribute) and parent.value is use
+                            and parent.attr in {'stderr', 'stdout', 'argv', 'executable'}):
+                        private = False
+                    if isinstance(use, ast.Attribute) and use.attr == owner.name:
+                        private = False
+                    if isinstance(use, ast.ImportFrom) and any(a.name == owner.name for a in use.names):
+                        private = False
+                    if not isinstance(use, ast.Name) or use.id != owner.name:
+                        continue
+                    if isinstance(parent, ast.Call) and parent.func is use:
+                        raised = peer.parents.get(parent)
+                        if isinstance(raised, ast.Raise) and raised.exc is parent:
+                            continue
+                    handler = peer.parents.get(parent) if isinstance(parent, ast.Tuple) else parent
+                    if isinstance(handler, ast.ExceptHandler) and handler.type in (use, parent):
+                        continue
+                    private = False
+            self.engine.exception_class_uses[owner] = private
+        if self.engine.exception_class_uses[owner]:
+            return _RaisedLocalException(owner, base)
+        return None
+
     def local_instance(self, node, owner, state, inputs):
+        parent = self.engine.parents.get(node)
+        if (isinstance(parent, ast.Raise) and parent.exc is node and not node.keywords
+                and all(isinstance(argument, ast.Constant) and isinstance(argument.value, str)
+                        for argument in node.args)):
+            identity = self.local_exception_type(owner, state, node)
+            if identity:
+                self.expression_bindings[node] = identity
+                self.expression_references[node] = frozenset({node})
+                return join_facts(*inputs.arguments)
         try:
             members = self.instance_members(owner, state)
         except AnalysisLimit as error:
@@ -10373,7 +10458,7 @@ class _Flow:
                 self.pending.append(_Completion(
                     'raise', exceptional, raised,
                     frozenset({node}),
-                    '@exception:' + exception.exception_type if exception.exception_type else None,
+                    _exception_binding(exception.exception_type),
                     exception.exception_type,
                 ))
             if not summary.can_return and function not in self.engine.generators:
@@ -10843,6 +10928,24 @@ class _Flow:
                     # truth test, index, format or discarded operand can have
                     # invoked an opaque object's protocol along the way.
                     raise AnalysisLimit('generator materialization reads an opaque operand; analysis is incomplete')
+            if any(isinstance(value, _RaisedLocalException) for value in _binding_choices(binding)):
+                parent = self.engine.parents.get(node)
+                direct_raise = isinstance(parent, ast.Raise) and node in (parent.exc, parent.cause)
+                saved = (isinstance(parent, (ast.Assign, ast.AnnAssign)) and parent.value is node
+                         and all(isinstance(target, ast.Name) for target in
+                                 (parent.targets if isinstance(parent, ast.Assign) else (parent.target,))))
+                compared = (isinstance(parent, ast.Compare) and len(parent.ops) == 1
+                            and isinstance(parent.ops[0], (ast.Is, ast.IsNot))
+                            and any(isinstance(value, ast.Constant) and value.value is None
+                                    for value in (parent.left, *parent.comparators)))
+                # Native exception text only formats the literal strings
+                # retained at construction. Other uses can expose its class
+                # or replace args before a later conversion.
+                formatted = (isinstance(parent, ast.FormattedValue) and parent.value is node
+                             and parent.format_spec is None)
+                if not (direct_raise or saved or compared or formatted):
+                    self.instance_errors.add('local exception use requires argument or escape analysis; '
+                                             'analysis is incomplete')
             if any(isinstance(value, (_DeferredGenerator, _GeneratorNext)) for value in _binding_choices(binding)):
                 parent = self.engine.parents.get(node)
                 if isinstance(parent, (ast.withitem, ast.AugAssign, ast.Match, ast.ClassDef)):
@@ -11238,7 +11341,7 @@ class _Flow:
                     binding = _LiteralMapping(value, frozenset({'fp'}))
         if is_call:
             if exception_type:
-                binding = '@exception:' + exception_type
+                binding = _exception_binding(exception_type)
             if imported_call in _ROUTER_TYPES:
                 binding = '@fastapi.router'
             elif imported_call in _PARAMETER_MARKERS:
@@ -12085,6 +12188,17 @@ class _Flow:
                         value = (_ClassMethodDescriptor(value) if descriptor == 'class'
                                  else value if descriptor else None)
                     members[name] = value
+            elif (self.engine.parents.get(node) is self.engine.tree and len(node.bases) == 1
+                    and not node.decorator_list and not node.keywords and not getattr(node, 'type_params', ())
+                    and all(isinstance(s, ast.Pass) or isinstance(s, ast.Expr)
+                            and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str)
+                            for s in node.body)):
+                # Freeze the base at definition time. A later assignment to
+                # the same name cannot change a class's inheritance.
+                base = self.expression_bindings.get(node.bases[0])
+                if base in {'builtins.ValueError', 'builtins.RuntimeError', 'builtins.Exception',
+                            'builtins.TypeError'}:
+                    members['@exception_base'] = base.removeprefix('builtins.')
             self.engine.define('class_members', node, members)
             self.write_name(state, node.name, CLEAN, node, frozenset({node}))
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -12168,6 +12282,9 @@ class _Flow:
         elif isinstance(node, ast.Raise):
             exception_type = self.exception_type(node.exc, state)
             value = self.expr(node.exc, state)
+            evaluated = self.expression_bindings.get(node.exc)
+            if isinstance(evaluated, _RaisedLocalException):
+                exception_type = evaluated
             self.expr(node.cause, state)
             if not state.reachable:
                 return None
@@ -12427,6 +12544,7 @@ class _Analysis:
         self.default_references = {}
         self.default_bindings = {}
         self.class_members = {}
+        self.exception_class_uses = {}
         self.class_callables = {}
         # The syntax tree is immutable during analysis. Build its structural
         # tables from one breadth-first walk; scope bodies likewise need only

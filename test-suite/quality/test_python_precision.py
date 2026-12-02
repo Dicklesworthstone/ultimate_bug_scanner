@@ -1026,6 +1026,70 @@ class OpenMissingWithTests(unittest.TestCase):
 
 
 # ─────────────────────── json.loads without a handler ───────────────────────
+class LocalExceptionFlowTests(unittest.TestCase):
+    """An inert local error retains its identity through raises and handlers."""
+
+    def scan(self, source):
+        from ubs_core.analyzers import taint_py
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'example.py'
+            path.write_text(textwrap.dedent(source), encoding='utf-8')
+            return list(taint_py.scan_file_findings(path))
+
+    def test_local_raise_routes_through_selected_handlers(self):
+        template = '''
+            class ReadError(ValueError):
+                """The input is incomplete."""
+            class WriteError(ValueError):
+                pass
+            def stop():
+                raise ReadError("end")
+            def report():
+                try:
+                    stop()
+                except HANDLER:
+                    return Response(input())
+        '''
+        for handler, expected in (
+                ('ValueError', True), ('Exception', True), ('ReadError', True),
+                ('WriteError', False), ('TypeError', False), ('(TypeError, ReadError)', True)):
+            with self.subTest(handler=handler):
+                rows = self.scan(template.replace('HANDLER', handler))
+                self.assertEqual(any(rule == 'py.taint.xss' for rule, *_ in rows), expected)
+
+    def test_unsupported_local_exception_construction_remains_incomplete(self):
+        from ubs_core.analyzers.taint_py import AnalysisLimit
+        for source in (
+                'class Bad(ValueError):\n    def __init__(self, message):\n        record(message)\n'
+                'def stop():\n    raise Bad("end")\n',
+                'class Bad(ValueError): pass\ndef stop(cause):\n    raise Bad(cause)\n',
+                'class Bad(ValueError): pass\nregister(Bad)\ndef stop():\n    raise Bad("end")\n',
+                'import builtins\nmutate(builtins)\nclass Bad(ValueError): pass\n'
+                'def stop():\n    raise Bad("end")\n',
+                'class Bad(ValueError): pass\ndef stop():\n    try:\n        raise Bad("end")\n'
+                '    except Bad as problem:\n        receive(problem)\n',
+                'class Bad(ValueError): pass\nBad.__new__ = make\ndef stop():\n    raise Bad("end")\n'):
+            with self.subTest(source=source), self.assertRaises(AnalysisLimit):
+                self.scan(source)
+
+    def test_scanner_own_parser_budget_and_input_errors(self):
+        from ubs_core.analyzers import taint_py
+        cases = {
+            'analyzers/narrowing_go.py': {'_NilPointers.__init__', '_NilPointers.step'},
+            'php_frontend.py': {'Parser.parameters'},
+        }
+        for filename, expected_complete in cases.items():
+            with self.subTest(filename=filename):
+                path = HELPERS_DIR / 'ubs_core' / filename
+                try:
+                    list(taint_py.scan_file_findings(path))
+                except taint_py.AnalysisLimit as exc:
+                    self.assertTrue(exc.components, str(exc))
+                    incomplete = {component['symbol'] for component in exc.components}
+                    self.assertNotIn('<module>', incomplete, str(exc))
+                    self.assertFalse(expected_complete & incomplete, str(exc))
+
+
 class OpenNoEncodingCalleeTests(unittest.TestCase):
     """py.io.open-no-encoding is about open(), not names ending in "open" (#167)."""
 

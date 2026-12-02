@@ -53,7 +53,7 @@ _PY_SUFFIXES = frozenset({".py", ".pyi"})
 _PY_CODE_SUFFIXES = _PY_SUFFIXES | frozenset({".pyx", ".pxd", ".pxi", ".ipynb"})
 # These detectors compare facts across the selected project. Their results
 # cannot be reused as findings for one unchanged source file.
-_PROJECT_DETECTORS = frozenset({"missing_returns"})
+_PROJECT_DETECTORS = frozenset({"division", "index_arithmetic", "missing_returns"})
 
 _CATEGORY_SLUGS = {
     1: "none", 2: "numeric", 3: "collections", 4: "comparison",
@@ -1367,7 +1367,7 @@ def main(argv: list[str] | None = None) -> int:
     # this selected-project pass out of per-file caches and literal prefilters;
     # all other analyzer layers retain their existing incremental behavior.
     taint_sink = CapturingSink()
-    # Project detectors (missing returns) count across every selected file,
+    # Project detectors count across every selected file,
     # so a warm or reordered selection must not reuse a subset's answer.
     _run_stage(scan_errors, "project detector scan", run_detectors,
                   files, taint_sink, skip, errors=scan_errors, jobs=args.jobs, project=True)

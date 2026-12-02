@@ -447,6 +447,56 @@ class PythonCompletionTests(unittest.TestCase):
                 self.assertIn("py.security.sql-injection", {row["rule"] for row in result[2]})
                 self.assertIn("python.lifecycle.file_handle", {row["rule"] for row in result[2]})
 
+    def test_detector_thresholds_follow_current_selection_across_cache_hits(self):
+        paths = [self.root / name for name in ("alpha.py", "beta.py")]
+        for path in paths:
+            path.write_text("value = numerator / divisor\n" * 13
+                            + "value = items[i + 1]\n" * 7)
+        # Run only the two categories under test.
+        skip = ",".join(str(category) for category in range(1, 20) if category not in (2, 3))
+
+        def scan_rules(selected, **kwargs):
+            code, doc, records, _, _ = self.scan(files=selected, skip=skip, **kwargs)
+            self.assertNotEqual(code, 2, doc)
+            rows = sorted((row["rule"], row["severity"], row["path"], row["line"])
+                          for row in records if row["rule"].startswith(
+                              ("py.numeric.division", "py.collections.index-arithmetic")))
+            return rows, doc["extras"]["profile"]["cache_hits"]
+
+        rows, hits = scan_rules(paths[:1])
+        self.assertEqual(hits, 0)
+        self.assertEqual(len(rows), 20)
+        self.assertEqual({row[1] for row in rows}, {"info"})
+        for selection, expected_hits in ((paths, 1), (paths[::-1], 2), (paths[1:], 1)):
+            with self.subTest(selection=selection):
+                rows, hits = scan_rules(selection)
+                fresh, _ = scan_rules(selection, no_cache=True)
+                self.assertEqual(hits, expected_hits)
+                self.assertEqual(rows, fresh)
+                self.assertEqual(len(rows), len(selection) * 20)
+                self.assertEqual({row[1] for row in rows},
+                                 {"warning" if len(selection) == 2 else "info"})
+
+    def test_index_thresholds_count_only_sites_eligible_for_the_selected_tier(self):
+        from ubs_core.py_detectors import index_arithmetic
+        source = "value = items[i + 1]"
+        self.source.write_text((source + "\n") * 11
+                               + source + '  # ubs:ignore[unrelated.rule]\n'
+                               + source + '  # ubs:ignore[py.collections.index-arithmetic]\n'
+                               + 'text = "ubs:ignore"\n'
+                               + source + '  # ubs:ignore[py.collections.index-arithmetic-info]\n')
+        # The high tier has 13 eligible sites, including the one scoped to
+        # the info tier and the site following a quoted marker.
+        hits = list(index_arithmetic.find([self.source]))
+        self.assertEqual({hit[0] for hit in hits}, {"py.collections.index-arithmetic"})
+        self.assertEqual([hit[2] for hit in hits], [*range(1, 13), 15])
+        self.source.write_text(self.source.read_text().replace(
+            source + '  # ubs:ignore[unrelated.rule]',
+            source + '  # ubs:ignore[py.collections.index-arithmetic]'))
+        hits = list(index_arithmetic.find([self.source]))
+        self.assertEqual({hit[0] for hit in hits}, {"py.collections.index-arithmetic-info"})
+        self.assertEqual([hit[2] for hit in hits], list(range(1, 14)))
+
     def test_parallel_detectors_preserve_full_project_thresholds_and_capture(self):
         files = []
         for index in range(8):

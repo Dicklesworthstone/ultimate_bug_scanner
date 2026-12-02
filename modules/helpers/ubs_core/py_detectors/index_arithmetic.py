@@ -64,7 +64,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Iterable, Sequence
 
-from ubs_core.py_scan import MARKER
+from ubs_core.suppression import SourceSuppressions
 
 RULES = (
     ("py.collections.index-arithmetic", 3,
@@ -719,6 +719,7 @@ def _bisect_predecessor_guarded(node: ast.Subscript, name: str, delta: int, pare
 
 
 def find(files: Sequence[Path]) -> Iterable[tuple[str, Path, int, int, str]]:
+    suppressions = SourceSuppressions("python")
     hits: list[tuple[Path, int, int, str]] = []
     for path in files:
         # Parsed ASTs are immutable within this pass. Cache repeated binding
@@ -733,6 +734,7 @@ def find(files: Sequence[Path]) -> Iterable[tuple[str, Path, int, int, str]]:
         except Exception:
             continue
         lines = text.splitlines()
+        suppressions.index(path, text)
         parents: dict[ast.AST, ast.AST] = {}
         for parent in ast.walk(tree):
             for child in ast.iter_child_nodes(parent):
@@ -755,8 +757,6 @@ def find(files: Sequence[Path]) -> Iterable[tuple[str, Path, int, int, str]]:
             if line_no in seen:
                 continue
             idx = line_no - 1
-            if any(0 <= i < len(lines) and MARKER in lines[i] for i in (idx, idx - 1)):
-                continue
             seen.add(line_no)
             code = lines[idx].strip()[:240] if 0 <= idx < len(lines) else ''
             hits.append((path, line_no, node.col_offset + 1, code))
@@ -764,7 +764,10 @@ def find(files: Sequence[Path]) -> Iterable[tuple[str, Path, int, int, str]]:
     _fallthrough_rebinds.cache_clear()
     if not hits:
         return
-    rule = ("py.collections.index-arithmetic" if len(hits) > WARNING_ABOVE
-            else "py.collections.index-arithmetic-info")
-    for path, line_no, col, code in hits:
+    rule = "py.collections.index-arithmetic"
+    eligible = [hit for hit in hits if not suppressions.is_suppressed(hit[0], hit[1], rule)]
+    if len(eligible) <= WARNING_ABOVE:
+        rule = "py.collections.index-arithmetic-info"
+        eligible = [hit for hit in hits if not suppressions.is_suppressed(hit[0], hit[1], rule)]
+    for path, line_no, col, code in eligible:
         yield rule, path, line_no, col, code

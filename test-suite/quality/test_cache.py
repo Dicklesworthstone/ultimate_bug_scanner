@@ -657,6 +657,76 @@ class IncrementalCacheTests(unittest.TestCase):
                 )
                 self.assertEqual(reconciled, expected)
 
+    def test_ruby_count_tiers_reconcile_cached_and_edited_sources(self) -> None:
+        left = self.project_dir / "left.rb"
+        right = self.project_dir / "right.rb"
+        left.write_text("# TODO review\n" * 10)
+        right.write_text("# TODO FIXME review\n" * 5)
+        command = ["bash", str(REPO_ROOT / "modules/ubs-ruby.sh"), "--format=json", "--only=14",
+                   "--fail-on-warning", str(self.project_dir)]
+
+        def check(hits, misses, count, tier):
+            outputs = []
+            severity = "warning" if tier == "significant" else "info"
+            for disabled in ("0", "1"):
+                env = {**os.environ, ENV_NO_CACHE: disabled, "ENABLE_BUNDLER_TOOLS": "0",
+                       "UBS_TEST_FORCE_NO_AST_GREP": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+                result = subprocess.run(command, capture_output=True, text=True, env=env, timeout=60)
+                self.assertEqual(result.returncode, int(severity == "warning"), result.stdout + result.stderr)
+                report = json.loads(result.stdout)
+                self.assertEqual(report["status"], "ok")
+                profile = report["extras"]["profile"]
+                expected_hits = hits if disabled == "0" else 0
+                self.assertEqual((profile["cache_hits"], profile["cache_misses"]),
+                                 (expected_hits, hits + misses - expected_hits))
+                self.assertEqual(report[severity], count)
+                rows = report["findings"]
+                self.assertEqual(len(rows), count)
+                self.assertEqual({row["rule"] for row in rows}, {"ruby.quality.tech-debt-" + tier})
+                outputs.append(sorted(rows, key=lambda row: (row["path"], row["line"], row["message"])))
+            self.assertEqual(outputs[0], outputs[1])
+
+        check(0, 2, 20, "moderate")
+        right.write_text(right.read_text() + "# TODO check again\n")
+        check(1, 1, 21, "significant")
+        check(2, 0, 21, "significant")
+        # Remove the second file from the selected Ruby inputs. The first
+        # file remains a hit and should fall back to the lowest tier.
+        right.rename(right.with_suffix(".txt"))
+        check(1, 0, 10, "minimal")
+
+    def test_ruby_pattern_context_survives_cached_file_selection(self) -> None:
+        from ubs_core import ruby_scan
+
+        pattern = ruby_scan.Pattern(
+            14, "ruby.quality.gated-notes", "Gated notes", re.compile(r"track\("),
+            ((1, "warning"),), gate_regex=re.compile(r"ENABLED"),
+            suppress_when_regex=re.compile(r"PAUSED"),
+        )
+        source = self.project_dir / "notes.rb"
+        gate = self.project_dir / "enabled.rb"
+        blocker = self.project_dir / "paused.rb"
+        source.write_text("track(1)\ntrack(2)\n", encoding="utf-8")
+        gate.write_text("# ENABLED\n", encoding="utf-8")
+        blocker.write_text("# PAUSED\n", encoding="utf-8")
+        file_list, output = self.test_root / "files", self.test_root / "sink"
+        args = ["--files-from", str(file_list), "--sink", str(output),
+                "--project-dir", str(self.project_dir), "--fail-on-warning",
+                "--skip", ",".join(str(i) for i in range(1, 22) if i != 14)]
+        with patch.object(ruby_scan, "load_patterns", return_value=[pattern]):
+            for selected, expected in (([source, gate, blocker], []), ([source], []),
+                                       ([source, gate], [1, 2]), ([gate], []),
+                                       ([source, gate, blocker], [])):
+                with self.subTest(selected=selected):
+                    file_list.write_bytes(b"\0".join(os.fsencode(p) for p in selected))
+                    self.assertEqual(ruby_scan.main(args), int(bool(expected)))
+                    records = [json.loads(line) for line in output.read_text().splitlines()]
+                    self.assertEqual([(row["rule"], row["line"], row["severity"]) for row in records],
+                                     [(pattern.rule_id, line, "warning") for line in expected])
+                    direct = CapturingSink()
+                    ruby_scan.scan_patterns([pattern], selected, direct, set())
+                    self.assertEqual(records, [row for p in selected for row in direct.get_for_file(p)])
+
     def test_helper_source_upgrades_invalidate_real_scanner_cache(self) -> None:
         helpers, run_env = self._copy_helpers()
         sources = {

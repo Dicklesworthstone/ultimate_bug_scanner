@@ -36,6 +36,7 @@ import json
 import os
 import re
 import sys
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
@@ -45,6 +46,7 @@ from ubs_core.io import iter_match_lines, iter_ndjson_lines, read_ndjson
 from ubs_core.suppression import SourceSuppressions
 
 MARKER = "ubs:ignore"
+_PATTERN_FACT = "_ubs_ruby_pattern"
 
 # Meta-runner category_slug_for ruby (ubs 4883-4904). Category 18 (the
 # ast-grep rule pack) has NO slug — its findings never carry a category_id.
@@ -225,6 +227,8 @@ def scan_patterns(
     sink,
     skip: set[int],
     prefilter: Any = None,
+    *,
+    defer_global_checks: bool = False,
 ) -> dict[str, int]:
     """Run every pattern over the file list, writing sink records.
 
@@ -249,11 +253,20 @@ def scan_patterns(
     suppressions = SourceSuppressions("ruby")
     source_indexes = {path: suppressions.index(path, text) for path, text in texts.items()}
     for pattern in active:
-        if pattern.gate_regex is not None and not any(
+        if defer_global_checks:
+            if pattern.gate_regex is not None or pattern.suppress_when_regex is not None:
+                for path, text in texts.items():
+                    gate = bool(pattern.gate_regex and pattern.gate_regex.search(text))
+                    suppress = bool(pattern.suppress_when_regex and pattern.suppress_when_regex.search(text))
+                    if gate or suppress:
+                        sink.write(json.dumps({"rule": pattern.rule_id, "path": str(path),
+                                               _PATTERN_FACT: "context", "gate": gate,
+                                               "suppress": suppress}) + "\n")
+        elif pattern.gate_regex is not None and not any(
             pattern.gate_regex.search(text) for text in texts.values()
         ):
             continue
-        if pattern.suppress_when_regex is not None and any(
+        elif pattern.suppress_when_regex is not None and any(
             pattern.suppress_when_regex.search(text) for text in texts.values()
         ):
             continue
@@ -279,12 +292,13 @@ def scan_patterns(
                     hits.append((path, line_no, line_text))
         if not hits:
             continue
-        severity = active_tier(pattern, len(hits))
-        if severity is None:
+        severity = None if defer_global_checks else active_tier(pattern, len(hits))
+        if not defer_global_checks and severity is None:
             continue
-        counters[severity] = counters.get(severity, 0) + len(hits)
+        if severity is not None:
+            counters[severity] = counters.get(severity, 0) + len(hits)
         for path, line_no, line_text in hits:
-            sink.write(json.dumps({
+            record = {
                 "rule": pattern.rule_id,
                 "category_id": f"ruby.{slug_for_category(pattern.category)}",
                 "path": str(path),
@@ -293,8 +307,31 @@ def scan_patterns(
                 "severity": severity,
                 "message": f"{pattern.title} — {line_text}",
                 "suppressed": False,
-            }, ensure_ascii=False) + "\n")
+            }
+            if defer_global_checks:
+                record[_PATTERN_FACT] = "match"
+            sink.write(json.dumps(record, ensure_ascii=False) + "\n")
     return counters
+
+
+def selected_pattern_tiers(patterns: Sequence[Pattern], records: Iterable[dict]) -> dict[str, str | None]:
+    """Resolve gates and count tiers once over the current selection, including cached files."""
+    counts: Counter[str] = Counter()
+    gates: set[str] = set()
+    suppressors: set[str] = set()
+    for record in records:
+        kind = record.get(_PATTERN_FACT)
+        if kind == "match":
+            # Each matching component contributes separately, even at the same path/line.
+            counts[record["rule"]] += 1
+        elif kind == "context":
+            if record["gate"]:
+                gates.add(record["rule"])
+            if record["suppress"]:
+                suppressors.add(record["rule"])
+    return {p.rule_id: active_tier(p, counts[p.rule_id]) for p in patterns
+            if p.rule_id in counts and p.rule_id not in suppressors
+            and (p.gate_regex is None or p.rule_id in gates)}
 
 
 def load_patterns() -> list[Pattern]:
@@ -630,15 +667,14 @@ def main(argv: list[str] | None = None) -> int:
         skip=args.skip,
         custom_rules=args.ast_rule_dir,
         execution_tools={"UBS_AST_GREP_BIN": "ast-grep"} if args.ast_rule_dir or args.custom_rules else None,
-        extra=(f"new_analyzers={args.enable_new_analyzers};"
+        extra=(f"pattern_facts=1;new_analyzers={args.enable_new_analyzers};"
                f"custom_rules={hash_rules_dir(args.custom_rules) if args.custom_rules else ''}"),
     )
-    cached_findings, files_to_scan = cache.partition_files(files)
+    records_by_file, files_to_scan = cache.partition_files(files)
 
     # Every analysis layer that could not complete appends here, so a scan that
     # did not finish is never reported as a finished one (#111).
     scan_errors: list[str] = []
-    capturing_sink = None
     if files_to_scan:
         from ubs_core.ruby_rules import _RULES
         from ubs_core.registry import analyzers_for_lang
@@ -668,7 +704,8 @@ def main(argv: list[str] | None = None) -> int:
         prefilter_res = run_prefilter(files_to_scan, prefilter_index)
 
         capturing_sink = CapturingSink()
-        counters = scan_patterns(patterns, files_to_scan, capturing_sink, skip, prefilter=prefilter_res)
+        scan_patterns(patterns, files_to_scan, capturing_sink, skip,
+                      prefilter=prefilter_res, defer_global_checks=True)
         run_detectors(files_to_scan, capturing_sink, skip, errors=scan_errors)
         run_analyzers(files_to_scan, capturing_sink, skip, enable_new=args.enable_new_analyzers,
                       prefilter=prefilter_res, errors=scan_errors)
@@ -700,6 +737,8 @@ def main(argv: list[str] | None = None) -> int:
         # produce as a clean, finished scan (#111).
         if not scan_errors:
             cache.store_scanned_files(files_to_scan, capturing_sink.by_file)
+        for path in files_to_scan:
+            records_by_file[path] = capturing_sink.by_file.get(str(path.resolve()), [])
     else:
         from ubs_core.prefilter import PrefilterResult
         prefilter_res = PrefilterResult(
@@ -716,12 +755,12 @@ def main(argv: list[str] | None = None) -> int:
         except OSError:
             pass
 
+    tiers = selected_pattern_tiers(patterns, (record for path in files
+                                             for record in records_by_file.get(path, ())))
     ast_records: list[dict] = []
     with open(args.sink, "w", encoding="utf-8") as sink_file:
         for f in files:
-            recs = cached_findings.get(f)
-            if recs is None and capturing_sink is not None:
-                recs = capturing_sink.get_for_file(f)
+            recs = records_by_file.get(f)
             if recs:
                 # A source-to-execution proof supersedes the same legacy
                 # lexical alert, preserving its public rule ID and one count
@@ -733,6 +772,14 @@ def main(argv: list[str] | None = None) -> int:
                             and not cached_record.get('extras', {}).get('terminal_sink')):
                         continue
                     record = dict(cached_record)
+                    kind = record.pop(_PATTERN_FACT, None)
+                    if kind == "context":
+                        continue
+                    if kind == "match":
+                        severity = tiers.get(record["rule"])
+                        if severity is None:
+                            continue
+                        record["severity"] = severity
                     # Match the cache replay contract: every layer reports the
                     # current input spelling, including detectors that emit a
                     # path relative to their own project root on a cold scan.

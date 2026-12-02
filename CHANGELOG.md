@@ -10,6 +10,11 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Invalidate daemon reports when an explicitly selected Python or ast-grep
+  executable, a fallback PATH engine, or an installed tool-cache entry changes.
+  Resolve relative tool paths from the served repository and refuse cache reuse
+  for unobservable inputs while retaining the existing snapshot limits.
+
 - Make uninstall previews read-only for either flag order and for
   `dry_run` in installer configuration. Show the planned removal before
   creating a work directory, taking update locks or touching installed files.

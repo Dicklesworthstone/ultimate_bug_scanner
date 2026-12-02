@@ -225,6 +225,205 @@ class ServiceTests(unittest.TestCase):
                 path.write_text('after')
                 self.assertFalse(self.service.handle(self.request())['cached'])
 
+    def test_external_ast_engine_replacement_invalidates_live_daemon_report(self):
+        # The listener, subprocess supervisor and cache are real. The scanner
+        # and AST executable are explicit protocol doubles: the selected tool
+        # owns the output/exit and replacing it must invalidate that output.
+        engine = self.work / 'selected-engine'
+        engine.write_text('#!/bin/sh\nprintf "clean\\n"\nexit 0\n')
+        engine.chmod(0o755)
+        self.scanner.write_text(
+            f'#!{sys.executable}\nimport os, subprocess, sys\n'
+            'result = subprocess.run([os.environ["UBS_AST_GREP_BIN"]], check=False)\n'
+            'sys.exit(result.returncode)\n')
+        self.env['UBS_AST_GREP_BIN'] = str(engine)
+        with patch.dict(os.environ, {'UBS_AST_GREP_BIN': str(engine)}):
+            self.start()
+            first = daemon.request_service(self.root, self.request(), 5)
+            second = daemon.request_service(self.root, self.request(), 5)
+            self.assertEqual((first['exit_code'], first['stdout']), (0, 'clean\n'))
+            self.assertFalse(first['cached'])
+            self.assertTrue(second['cached'])
+            stamp = engine.stat()
+            engine.write_text('#!/bin/sh\nprintf "issue\\n"\nexit 1\n')
+            os.utime(engine, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            direct = daemon.run_scanner(self.root, self.scanner, [self.source], [], 5)
+            current = daemon.request_service(self.root, self.request(), 5)
+            self.assertEqual((direct['exit_code'], direct['stdout']), (1, 'issue\n'))
+            self.assertFalse(current['cached'])
+            for field in ('exit_code', 'stdout', 'stderr'):
+                self.assertEqual(current[field], direct[field])
+
+    def test_external_ast_engine_replacement_invalidates_cached_report(self):
+        # Exercise the production request/cache/subprocess path directly too:
+        # transport is orthogonal to whether the scanner must execute again.
+        engine = self.work / 'selected-engine'
+        engine.write_text('#!/bin/sh\nprintf "clean\\n"\nexit 0\n')
+        engine.chmod(0o755)
+        self.scanner.write_text(
+            f'#!{sys.executable}\nimport os, subprocess, sys\n'
+            'result = subprocess.run([os.environ["UBS_AST_GREP_BIN"]], check=False)\n'
+            'sys.exit(result.returncode)\n')
+        with patch.dict(os.environ, {'UBS_AST_GREP_BIN': str(engine)}):
+            service = daemon.ScanService(self.root, self.scanner, 10, 1024 * 1024)
+            first = service.handle(self.request())
+            second = service.handle(self.request())
+            self.assertEqual((first['exit_code'], first['stdout']), (0, 'clean\n'))
+            self.assertFalse(first['cached'])
+            self.assertTrue(second['cached'])
+            stamp = engine.stat()
+            engine.write_text('#!/bin/sh\nprintf "issue\\n"\nexit 1\n')
+            os.utime(engine, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            direct = daemon.run_scanner(self.root, self.scanner, [self.source], [], 5)
+            current = service.handle(self.request())
+            self.assertEqual((direct['exit_code'], direct['stdout']), (1, 'issue\n'))
+            self.assertFalse(current['cached'])
+            for field in ('exit_code', 'stdout', 'stderr'):
+                self.assertEqual(current[field], direct[field])
+
+    def test_fallback_ast_engines_participate_in_snapshot(self):
+        early, later = self.work / 'early-bin', self.work / 'later-bin'
+        early.mkdir()
+        later.mkdir()
+        # The runner can reject an older first engine and use a later PATH
+        # engine or sg alias. Their bytes are outside the source/runtime tree.
+        for directory in (early, later):
+            for name in ('ast-grep', 'sg'):
+                path = directory / name
+                path.write_text('#!/bin/sh\nexit 0\n')
+                path.chmod(0o755)
+        with patch.dict(os.environ, {'PATH': f'{early}{os.pathsep}{later}{os.pathsep}' + self.env['PATH']}):
+            for path in (later / 'ast-grep', early / 'sg', later / 'sg'):
+                with self.subTest(path=path):
+                    before = daemon.snapshot(self.root, self.scanner)
+                    self.assertIsNotNone(before)
+                    stamp = path.stat()
+                    path.write_text('#!/bin/sh\nexit 1\n')
+                    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                    after = daemon.snapshot(self.root, self.scanner)
+                    self.assertIsNotNone(after)
+                    self.assertNotEqual(before, after)
+
+    def test_tool_cache_and_relative_override_participate_in_snapshot(self):
+        selected = self.work / 'tool-cache' / 'ast-grep' / '0.45.3' / 'native' / 'ast-grep'
+        selected.parent.mkdir(parents=True)
+        selected.write_text('#!/bin/sh\nexit 0\n')
+        selected.chmod(0o755)
+        cases = (
+            {'UBS_AST_GREP_BIN': os.path.relpath(selected, self.root)},
+            {'UBS_TOOLS_DIR': os.path.relpath(self.work / 'tool-cache', self.root)},
+            {'XDG_DATA_HOME': str(self.work / 'data')},
+        )
+        for index, environment in enumerate(cases):
+            with self.subTest(environment=environment), patch.dict(os.environ, environment):
+                path = selected
+                if index == 2:
+                    path = self.work / 'data' / 'ubs' / 'tools' / 'ast-grep' / '0.45.3' / 'native' / 'ast-grep'
+                    path.parent.mkdir(parents=True)
+                    path.write_text('#!/bin/sh\nexit 0\n')
+                    path.chmod(0o755)
+                before = daemon.snapshot(self.root, self.scanner)
+                self.assertIsNotNone(before)
+                path.write_text(f'#!/bin/sh\nexit {index + 2}\n')
+                after = daemon.snapshot(self.root, self.scanner)
+                self.assertIsNotNone(after)
+                self.assertNotEqual(before, after)
+
+    def test_relative_engine_search_uses_served_root_instead_of_daemon_cwd(self):
+        directory = self.work / 'external-bin'
+        directory.mkdir()
+        engine = directory / 'selected'
+        engine.write_text('#!/bin/sh\nexit 0\n')
+        engine.chmod(0o755)
+        original = Path.cwd()
+        try:
+            os.chdir(self.work)
+            with patch.dict(os.environ, {'PATH': '../external-bin' + os.pathsep + self.env['PATH'],
+                                         'UBS_AST_GREP_BIN': 'selected'}):
+                before = daemon.snapshot(self.root, self.scanner)
+                self.assertIsNotNone(before)
+                engine.write_text('#!/bin/sh\nexit 1\n')
+                after = daemon.snapshot(self.root, self.scanner)
+                self.assertIsNotNone(after)
+                self.assertNotEqual(before, after)
+        finally:
+            os.chdir(original)
+
+    def test_explicit_python_and_non_utf8_engine_paths_invalidate(self):
+        directory = Path(os.fsdecode(os.fsencode(self.work) + b'/external-\xff'))
+        directory.mkdir()
+        for name, override in (('python', 'UBS_PYTHON'), ('ast-grep', 'UBS_AST_GREP_BIN')):
+            engine = directory / name
+            engine.write_text('#!/bin/sh\nexit 0\n')
+            engine.chmod(0o755)
+            with self.subTest(override=override), patch.dict(os.environ, {
+                    override: str(engine), 'PATH': str(directory) + os.pathsep + self.env['PATH']}):
+                before = daemon.snapshot(self.root, self.scanner)
+                self.assertIsNotNone(before)
+                stamp = engine.stat()
+                engine.write_text('#!/bin/sh\nexit 1\n')
+                os.utime(engine, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                after = daemon.snapshot(self.root, self.scanner)
+                self.assertIsNotNone(after)
+                self.assertNotEqual(before, after)
+
+    def test_new_path_engine_and_tool_cache_publication_invalidate(self):
+        directory = self.work / 'external-bin'
+        directory.mkdir()
+        tool_base = self.work / 'published-tools'
+        with patch.dict(os.environ, {'PATH': str(directory) + os.pathsep + self.env['PATH'],
+                                     'UBS_TOOLS_DIR': str(tool_base)}):
+            before = daemon.snapshot(self.root, self.scanner)
+            self.assertIsNotNone(before)
+            engine = directory / 'ast-grep'
+            engine.write_text('#!/bin/sh\nexit 0\n')
+            engine.chmod(0o755)
+            after = daemon.snapshot(self.root, self.scanner)
+            self.assertIsNotNone(after)
+            self.assertNotEqual(before, after)
+            cached = tool_base / 'ast-grep' / '0.45.3' / 'native' / 'ast-grep'
+            cached.parent.mkdir(parents=True)
+            cached.write_text('#!/bin/sh\nexit 0\n')
+            cached.chmod(0o755)
+            published = daemon.snapshot(self.root, self.scanner)
+            self.assertIsNotNone(published)
+            self.assertNotEqual(after, published)
+
+    def test_engine_changed_during_source_observation_refuses_cache(self):
+        engine = self.work / 'selected-engine'
+        engine.write_text('#!/bin/sh\nexit 0\n')
+        engine.chmod(0o755)
+        original = Path.lstat
+        changed = False
+        def observe(path, *args, **kwargs):
+            nonlocal changed
+            if path == self.source and not changed:
+                changed = True
+                engine.write_text('#!/bin/sh\nexit 1\n')
+            return original(path, *args, **kwargs)
+        with patch.dict(os.environ, {'UBS_AST_GREP_BIN': str(engine)}), patch.object(Path, 'lstat', observe):
+            self.assertIsNone(daemon.snapshot(self.root, self.scanner))
+        self.assertTrue(changed)
+
+    def test_tool_cache_symlinks_and_special_files_refuse_reuse(self):
+        external = self.work / 'external-assets'
+        external.mkdir()
+        targets = (self.work / 'root-link' / 'ast-grep',
+                   self.work / 'nested-link' / 'ast-grep' / 'version',
+                   self.work / 'special-file' / 'ast-grep' / 'version' / 'ast-grep')
+        for index, path in enumerate(targets):
+            path.parent.mkdir(parents=True)
+            if index < 2:
+                path.symlink_to(external, target_is_directory=True)
+            else:
+                os.mkfifo(path)
+            base = self.work / ('root-link', 'nested-link', 'special-file')[index]
+            with self.subTest(path=path), patch.dict(os.environ, {'UBS_TOOLS_DIR': str(base)}):
+                self.assertIsNone(daemon.snapshot(self.root, self.scanner))
+                service = daemon.ScanService(self.root, self.scanner, 10, 1024 * 1024)
+                self.assertEqual(service.handle(self.request())['exit_code'], 0)
+                self.assertFalse(service.handle(self.request())['cached'])
+
     def test_policy_and_format_are_part_of_cache_key(self):
         self.service.handle(self.request())
         for update in ({'format': 'sarif'}, {'profile': 'strict'}, {'fail_on_warning': True}):

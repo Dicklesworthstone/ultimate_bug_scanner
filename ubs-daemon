@@ -319,18 +319,49 @@ def snapshot(root: Path, scanner: Path, *, cancel: threading.Event | None = None
             if descriptor is not None:
                 os.close(descriptor)
 
+    def selected_tools():
+        # The scanner runs in root, which need not be the daemon's cwd. Resolve
+        # relative PATH entries and explicit engine paths in that same context.
+        directories = [str(root / directory) if not os.path.isabs(directory) else directory
+                       for directory in os.get_exec_path()]
+        search_path = os.pathsep.join(directories)
+        candidates = {name: shutil.which(name, path=search_path) for name in
+                      ('bash', 'python3', 'python', 'py', 'git', 'jq', 'rg', 'ast-grep', 'sg',
+                       'node', 'go', 'ruff', 'semgrep', 'shellcheck', 'typos')}
+        # ast-grep discovery can reject the first executable and select a later
+        # compatible engine, including sg. Observe candidates and their absence
+        # without executing untrusted tools during cache lookup.
+        for directory in directories:
+            check_cancelled(cancel)
+            for name in ('ast-grep', 'sg'):
+                path = Path(directory) / name
+                candidates['path:' + str(path)] = str(path) if path.exists() or path.is_symlink() else None
+                if len(candidates) > MAX_SNAPSHOT_ENTRIES:
+                    return None
+        for name in ('UBS_AST_GREP_BIN', 'UBS_PYTHON'):
+            override = os.environ.get(name)
+            if override:
+                if os.path.dirname(override) and not os.path.isabs(override):
+                    override = str(root / override)
+                candidates[name] = shutil.which(override, path=search_path)
+        return candidates
+
     roots = [root, scanner]
     runtimes = (scanner.parent / 'modules', default_module_cache(root))
     if not any(path.exists() or path.is_symlink() for path in runtimes):
         return None
     config = Path(os.environ.get('XDG_CONFIG_HOME', str(Path.home() / '.config')))
+    tool_base = Path(os.environ.get('UBS_TOOLS_DIR') or str(default_module_cache(root).parent / 'tools'))
+    if not tool_base.is_absolute():
+        tool_base = root / tool_base
+    tool_cache = tool_base / 'ast-grep'
     # Installed runners select the XDG cache, including version-bound
     # generations, ahead of sibling modules. Observe both possible trees and
     # their absence: publishing a generation must invalidate a legacy report.
     # Retained generations share the existing byte/entry budget; if the whole
     # runtime cannot be observed safely, run the ordinary scanner instead.
     # Global Git excludes can also change selection without a project edit.
-    for extra in (*runtimes, Path.home() / '.gitconfig', Path.home() / '.gitignore', config / 'git'):
+    for extra in (*runtimes, tool_cache, Path.home() / '.gitconfig', Path.home() / '.gitignore', config / 'git'):
         if extra.is_symlink():
             return None
         digest.update(os.fsencode(str(extra)) + (b'1' if extra.exists() else b'0'))
@@ -354,12 +385,19 @@ def snapshot(root: Path, scanner: Path, *, cancel: threading.Event | None = None
                 return None
     # Track tool replacement and ordinary in-place upgrades (ctime cannot be
     # restored with utime). Source/runtime inputs themselves are byte-hashed.
-    for name in ('bash', 'python3', 'git', 'jq', 'rg', 'ast-grep', 'node', 'go', 'ruff', 'semgrep', 'shellcheck', 'typos'):
-        executable = shutil.which(name)
-        digest.update(name.encode() + b'\0' + os.fsencode(executable or '') + b'\0')
+    try:
+        candidates = selected_tools()
+    except (OSError, ValueError):
+        return None
+    if candidates is None:
+        return None
+    for name, executable in candidates.items():
+        digest.update(os.fsencode(name) + b'\0' + os.fsencode(executable or '') + b'\0')
         if executable:
             try:
                 info = Path(executable).stat()
+                if not stat.S_ISREG(info.st_mode):
+                    return None
                 tool_stamp = stamp(info)
                 digest.update(repr(tool_stamp).encode())
             except OSError:
@@ -378,7 +416,7 @@ def snapshot(root: Path, scanner: Path, *, cancel: threading.Event | None = None
                 if path in seen:
                     continue
                 seen.add(path)
-                if len(seen) > MAX_SNAPSHOT_ENTRIES:
+                if len(seen) + len(tools) > MAX_SNAPSHOT_ENTRIES:
                     return None
                 info = path.lstat()
                 before = stamp(info)
@@ -392,7 +430,7 @@ def snapshot(root: Path, scanner: Path, *, cancel: threading.Event | None = None
                     if path.parent.name == '.git' and path.name in {'objects', 'logs'}:
                         continue
                     children = []
-                    remaining = MAX_SNAPSHOT_ENTRIES - len(seen) - len(pending)
+                    remaining = MAX_SNAPSHOT_ENTRIES - len(seen) - len(pending) - len(tools)
                     descriptor = open_nofollow(path)
                     try:
                         if stamp(os.fstat(descriptor)) != before:
@@ -411,6 +449,14 @@ def snapshot(root: Path, scanner: Path, *, cancel: threading.Event | None = None
                         os.close(descriptor)
                     pending.extend(sorted(children, reverse=True))
                 elif stat.S_ISREG(info.st_mode):
+                    if base == tool_cache:
+                        # Installed AST engines can be tens of MiB. Apply the
+                        # same inode/size/mtime/ctime identity used for PATH
+                        # executables without charging binary bytes against
+                        # the source-content budget. Final guarded revalidation
+                        # below also catches replacement while observing peers.
+                        digest.update(repr(before).encode() + b'\0')
+                        continue
                     if path.name == '.git':
                         return None  # Linked worktree metadata is outside root.
                     if info.st_size > MAX_SNAPSHOT - total:
@@ -468,9 +514,11 @@ def snapshot(root: Path, scanner: Path, *, cancel: threading.Event | None = None
         for path in absent:
             if path.exists() or path.is_symlink():
                 return None
-        for name, executable, before in tools:
+        if selected_tools() != candidates:
+            return None
+        for _name, executable, before in tools:
             check_cancelled(cancel)
-            if shutil.which(name) != executable or (executable and stamp(Path(executable).stat()) != before):
+            if executable and stamp(Path(executable).stat()) != before:
                 return None
         return digest.hexdigest()
     except OSError:

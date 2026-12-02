@@ -146,6 +146,14 @@ class Pattern:
     description: str = field(default="", compare=False)
 
 
+def _source_local(pattern: Pattern) -> bool:
+    """A match can be cached on its own only when its file determines the whole result."""
+    return (len(pattern.thresholds) == 1 and pattern.thresholds[0][0] == 0
+            and pattern.max_count is None and pattern.gate is None
+            and not pattern.diff_regexes and pattern.suppress_if is None
+            and pattern.zero_finding is None)
+
+
 def resolve_severity(pattern: Pattern, count: int) -> str | None:
     for min_count, severity in pattern.thresholds:
         if count > min_count:
@@ -229,7 +237,8 @@ def pattern_hits(pattern: Pattern, texts: dict[Path, str],
 
 
 def scan_patterns(patterns: Sequence[Pattern], files: Sequence[Path], sink,
-                  skip: set[int], prefilter: Any = None) -> dict[str, int]:
+                  skip: set[int], prefilter: Any = None, *, full_export: bool = False,
+                  errors: list[str] | None = None) -> dict[str, int]:
     """Run every pattern over the file list, writing sink records.
 
     Legacy parity semantics: counts are DISTINCT MATCHING LINES across the
@@ -244,15 +253,22 @@ def scan_patterns(patterns: Sequence[Pattern], files: Sequence[Path], sink,
     if not active:
         return counters
     texts: dict[Path, str] = {}
+    inputs_complete = True
     for path in files:
         try:
             texts[path] = path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
+        except OSError as exc:
+            inputs_complete = False
+            if errors is not None:
+                errors.append(f"{path}: could not read Elixir pattern input: {exc}")
     suppressions = SourceSuppressions("elixir")
     for path, text in texts.items():
         suppressions.index(path, text)
     for pattern in active:
+        if not inputs_complete and (pattern.max_count is not None or pattern.diff_regexes
+                                    or pattern.suppress_if is not None):
+            # Unreadable inputs could cap, cancel, or suppress these hits.
+            continue
         if pattern.gate is not None:
             gate_path_re, gate_content_re = pattern.gate
             if not any(
@@ -273,7 +289,7 @@ def scan_patterns(patterns: Sequence[Pattern], files: Sequence[Path], sink,
 
         hits = pattern_hits(pattern, target_texts, suppressions)
         if not hits:
-            if pattern.zero_finding is not None:
+            if pattern.zero_finding is not None and inputs_complete:
                 severity, title = pattern.zero_finding
                 counters[severity] = counters.get(severity, 0) + 1
                 sink.write(json.dumps({
@@ -281,6 +297,8 @@ def scan_patterns(patterns: Sequence[Pattern], files: Sequence[Path], sink,
                     "category_id": f"elixir.{slug_for_category(pattern.category)}",
                     "path": "",
                     "line": 0,
+                    "scope": "project_aggregate",
+                    "count": 1,
                     "col": 1,
                     "severity": severity,
                     "message": title,
@@ -296,7 +314,7 @@ def scan_patterns(patterns: Sequence[Pattern], files: Sequence[Path], sink,
             continue
         counters[severity] = counters.get(severity, 0) + count
         for path, line_no, line_text in hits[:count]:
-            sink.write(json.dumps({
+            record = {
                 "rule": pattern.rule_id,
                 "category_id": f"elixir.{slug_for_category(pattern.category)}",
                 "path": str(path),
@@ -305,7 +323,13 @@ def scan_patterns(patterns: Sequence[Pattern], files: Sequence[Path], sink,
                 "severity": severity,
                 "message": f"{pattern.title} — {line_text}",
                 "suppressed": False,
-            }, ensure_ascii=False) + "\n")
+            }
+            if full_export and pattern.diff_regexes:
+                # The legacy NET count keeps a prefix of main hits, without
+                # proving which individual sites the subtractions cancel.
+                record.update(scope="project_aggregate", count=1, path="", line=0,
+                              extras={"aggregate_source": str(path)})
+            sink.write(json.dumps(record, ensure_ascii=False) + "\n")
     return counters
 
 
@@ -595,17 +619,8 @@ def main(argv: list[str] | None = None) -> int:
     skip = _skip_set(args)
 
     patterns, _failures = load_patterns()
-    unlocated_net_rules: set[str] = set()
-    if os.environ.get("UBS_ALL_OCCURRENCES") == "1":
-        from ubs_core.analyzers.lifecycle_elixir import REPLACED_RULES
-
-        # Legacy NET checks retain the first N main-pattern hits to carry
-        # their arithmetic count, not to identify which sites are unmatched.
-        # Lifecycle replacements have actual source evidence and are exempt.
-        unlocated_net_rules = {
-            pattern.rule_id for pattern in patterns
-            if pattern.diff_regexes and pattern.rule_id not in REPLACED_RULES
-        }
+    local_patterns = [pattern for pattern in patterns if _source_local(pattern)]
+    project_patterns = [pattern for pattern in patterns if not _source_local(pattern)]
 
     from ubs_core.prefilter import build_prefilter_index, run_prefilter
     from ubs_core.registry import analyzers_for_lang
@@ -617,7 +632,7 @@ def main(argv: list[str] | None = None) -> int:
         project_dir=args.project_dir or args.project or ".",
         skip=args.skip,
         custom_rules=args.ast_rule_dir,
-        extra=f"new_analyzers={args.enable_new_analyzers}",
+        extra=f"source_local_patterns=1;new_analyzers={args.enable_new_analyzers}",
         execution_tools={"UBS_AST_GREP_BIN": "ast-grep"} if args.ast_rule_dir else None,
     )
     cached_findings, files_to_scan = cache.partition_files(files)
@@ -653,7 +668,8 @@ def main(argv: list[str] | None = None) -> int:
         prefilter_res = run_prefilter(files_to_scan, prefilter_index)
 
         capturing_sink = CapturingSink()
-        scan_patterns(patterns, files_to_scan, capturing_sink, skip, prefilter=prefilter_res)
+        scan_patterns(local_patterns, files_to_scan, capturing_sink, skip, prefilter=prefilter_res,
+                      errors=scan_errors)
         run_lifecycle(files_to_scan, capturing_sink, skip, errors=scan_errors)
         run_detectors(files_to_scan, capturing_sink, skip, errors=scan_errors)
         run_analyzers(files_to_scan, capturing_sink, skip, enable_new=args.enable_new_analyzers,
@@ -674,11 +690,6 @@ def main(argv: list[str] | None = None) -> int:
                 base_dir=base_dir,
                 errors=scan_errors,
             )
-        # An incomplete analysis must never become the cached answer: the next
-        # run would hit the cache and report the findings this one could not
-        # produce as a clean, finished scan (#111).
-        if not scan_errors:
-            cache.store_scanned_files(files_to_scan, capturing_sink.by_file)
     else:
         from ubs_core.prefilter import PrefilterResult
         prefilter_res = PrefilterResult(
@@ -702,18 +713,16 @@ def main(argv: list[str] | None = None) -> int:
                 recs = capturing_sink.get_for_file(f)
             if recs:
                 for r in recs:
-                    if r.get("rule") in unlocated_net_rules:
-                        # Transform only the delivered sink, after caching
-                        # and replay: ordinary previews/cache entries retain
-                        # their behavior, while full export never calls an
-                        # arbitrary representative a proved source site.
-                        r = {
-                            **r, "scope": "project_aggregate", "count": 1,
-                            "path": "", "line": 0,
-                            "extras": {**r.get("extras", {}),
-                                       "aggregate_source": r.get("path", "")},
-                        }
                     sink_file.write(json.dumps(r, ensure_ascii=False) + "\n")
+        # The current selection decides gates, thresholds, subtractions and
+        # absence findings even when every source-local cache entry hits.
+        scan_patterns(project_patterns, files, sink_file, skip,
+                      full_export=os.environ.get("UBS_ALL_OCCURRENCES") == "1", errors=scan_errors)
+
+    if scan_errors:
+        scan_errors = list(dict.fromkeys(scan_errors))
+    elif capturing_sink is not None:
+        cache.store_scanned_files(files_to_scan, capturing_sink.by_file)
 
     cache_file = os.environ.get("UBS_CACHE_FILE") or (os.path.splitext(args.sink)[0] + ".cache")
     cache.write_stats(cache_file)

@@ -145,6 +145,81 @@ class IncrementalCacheTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"{args}: {proc.stderr}")
         return proc.stdout
 
+    def test_elixir_phoenix_rules_recompute_with_cached_sources(self) -> None:
+        manifest = self.project_dir / "mix.exs"
+        left, right = self.project_dir / "left.ex", self.project_dir / "right.ex"
+        manifest.write_text("deps = [:phoenix]\n", encoding="utf-8")
+        left.write_text('IO.inspect("static")\n' + 'raw("static")\n' * 3, encoding="utf-8")
+        right.write_text('raw("static")\n' * 2, encoding="utf-8")
+        command = ["bash", str(REPO_ROOT / "modules/ubs-elixir.sh"), "--format=json", "--only=5,9",
+                   "--no-mix", "--fail-on-warning", str(self.project_dir)]
+
+        def check(hits: int, misses: int, raw: int, absence: bool) -> None:
+            outputs = []
+            for disabled in (False, True):
+                env = {**os.environ, ENV_NO_CACHE: str(int(disabled)),
+                       "UBS_TEST_FORCE_NO_AST_GREP": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+                result = subprocess.run(command, capture_output=True, text=True, env=env, timeout=60)
+                self.assertEqual(result.returncode, int(raw > 5), result.stdout + result.stderr)
+                report = json.loads(result.stdout)
+                self.assertEqual(report["status"], "ok")
+                profile = report["extras"]["profile"]
+                self.assertEqual((profile["cache_hits"], profile["cache_misses"]),
+                                 (0, hits + misses) if disabled else (hits, misses))
+                rows = report["findings"]
+                self.assertEqual((report["warning"], report["info"]),
+                                 (raw if raw > 5 else 0, 1 + int(absence) + (raw if raw <= 5 else 0)))
+                raw_id = "ex.phoenix.raw-usage" if raw > 5 else "ex.phoenix.raw-usage-info"
+                self.assertEqual(sum(row["rule"] == raw_id for row in rows), raw)
+                local = [row for row in rows if row["rule"] == "ex.debug.io-inspect"]
+                self.assertEqual([(row["path"], row["line"]) for row in local], [(str(left), 1)])
+                aggregates = [row for row in rows if row["rule"] == "ex.phoenix.no-force-ssl"]
+                self.assertEqual([(row["scope"], row["count"], row["path"], row["line"]) for row in aggregates],
+                                 [("project_aggregate", 1, "", 0)] if absence else [])
+                outputs.append(sorted(rows, key=lambda row: (row["rule"], row["path"], row["line"])))
+            self.assertEqual(outputs[0], outputs[1])
+
+        check(0, 3, 5, True)
+        right.write_text(right.read_text() + 'raw("static")\n', encoding="utf-8")
+        check(2, 1, 6, True)
+        check(3, 0, 6, True)
+        right.rename(right.with_suffix(".txt"))
+        check(2, 0, 3, True)
+        manifest.write_text("deps = [:phoenix]\nforce_ssl = true\n", encoding="utf-8")
+        check(1, 1, 3, False)
+        manifest.write_text("deps = []\n", encoding="utf-8")
+        check(1, 1, 0, False)
+
+    def test_elixir_unreadable_selected_input_does_not_prove_ssl_absence(self) -> None:
+        manifest = self.project_dir / "mix.exs"
+        source, config = self.project_dir / "template.ex", self.project_dir / "config.exs"
+        manifest.write_text("deps = [:phoenix]\n", encoding="utf-8")
+        source.write_text('raw("static")\n' * 6, encoding="utf-8")
+        selection = self.test_root / "files"
+        selection.write_bytes(b"\0".join(map(os.fsencode, (manifest, source, config))))
+        summary = self.test_root / "summary.json"
+        command = [sys.executable, "-B", "-m", "ubs_core.elixir_scan", "--files-from", str(selection),
+                   "--project-dir", str(self.project_dir), "--fail-on-warning",
+                   "--skip", ",".join(str(i) for i in range(1, 17) if i != 5),
+                   "--sink", str(self.test_root / "sink"), "--json-out", str(summary)]
+
+        def check(hits: int, complete: bool) -> None:
+            result = subprocess.run(command, env={**os.environ, "PYTHONPATH": str(HELPERS_DIR)},
+                                    capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 1 if complete else 2, result.stderr)
+            report = json.loads(summary.read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "ok" if complete else "partial")
+            self.assertEqual(report["extras"]["profile"]["cache_hits"], hits)
+            self.assertEqual([row["rule"] for row in report["findings"]], ["ex.phoenix.raw-usage"] * 6)
+            if not complete:
+                self.assertIn(str(config), report["message"])
+
+        check(0, False)
+        check(0, False)
+        config.write_text("force_ssl = true\n", encoding="utf-8")
+        check(0, True)
+        check(3, True)
+
     def test_git_blob_reuse_is_scoped_to_the_requested_subtree(self) -> None:
         self._git("init", "-q")
         nested = self.project_dir / "nested"

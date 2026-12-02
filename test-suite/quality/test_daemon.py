@@ -507,6 +507,41 @@ class ServiceTests(unittest.TestCase):
                     self.assertFalse(service.handle(request)['cached'])
                     self.assertEqual(service.handle(request)['cached'], enabled == '0')
 
+    def test_explicit_dependency_manifests_do_not_cache_external_advisories(self):
+        # Use an advisory response outside the source snapshot. Updating it
+        # changes the scanner response without changing any repository bytes.
+        advisory = self.work / 'advisory-response'
+        self.scanner.write_text(
+            '#!/usr/bin/env python3\n'
+            'import pathlib, sys\n'
+            f'report = pathlib.Path({str(advisory)!r}).read_text()\n'
+            'print(report)\nsys.exit(1 if report == "advisory" else 0)\n')
+        names = ('requirements.txt', 'pyproject.toml', 'pylock.toml', 'pylock.linux.toml',
+                 'uv.lock', 'Pipfile.lock', 'poetry.lock')
+        for name in (*names, 'app.js', 'other.lock', 'somepylock.toml'):
+            (self.root / name).write_text('unchanged\n')
+        with patch.dict(os.environ, {'ENABLE_UV_TOOLS': '1'}):
+            service = daemon.ScanService(self.root, self.scanner, 10, 1024 * 1024)
+            for paths in ([name] for name in names):
+                with self.subTest(paths=paths):
+                    request = self.request(paths)
+                    advisory.write_text('clean')
+                    self.assertEqual(service.handle(request)['exit_code'], 0)
+                    advisory.write_text('advisory')
+                    refreshed = service.handle(request)
+                    self.assertEqual(refreshed['exit_code'], 1)
+                    self.assertFalse(refreshed['cached'])
+            for paths, reusable in ((['app.js', 'pylock.linux.toml'], False),
+                                    (['app.js', 'other.lock', 'somepylock.toml'], True)):
+                request = self.request(paths)
+                self.assertFalse(service.handle(request)['cached'])
+                self.assertEqual(service.handle(request)['cached'], reusable)
+        with patch.dict(os.environ, {'ENABLE_UV_TOOLS': '0'}):
+            service = daemon.ScanService(self.root, self.scanner, 10, 1024 * 1024)
+            request = self.request(['requirements.txt'])
+            self.assertFalse(service.handle(request)['cached'])
+            self.assertTrue(service.handle(request)['cached'])
+
     def test_directory_inventory_limit_is_bounded(self):
         for index in range(12):
             (self.root / str(index)).write_text('')

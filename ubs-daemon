@@ -656,8 +656,14 @@ class ScanService:
         # Python scans can include live dependency-audit results in any format.
         # Its external environment/advisory database is not a source snapshot;
         # reuse only when callers explicitly disable those optional tools.
-        live_audit = os.environ.get('ENABLE_UV_TOOLS') != '0' \
-            and any(path.is_dir() or path.suffix.lower() in {'.py', '.pyi', '.pyw', '.ipynb'} for path in paths)
+        # The runner can select Python for dependency manifests even when
+        # there are no .py files in the explicit selection.
+        audit_manifests = {'requirements.txt', 'pyproject.toml', 'Pipfile.lock',
+                           'poetry.lock', 'uv.lock', 'pylock.toml'}
+        live_audit = os.environ.get('ENABLE_UV_TOOLS') != '0' and any(
+            path.is_dir() or path.suffix.lower() in {'.py', '.pyi', '.pyw', '.ipynb'}
+            or path.name in audit_manifests or path.match('pylock.*.toml')
+            for path in paths)
         # Project scans can run optional tools/build phases; Git selection
         # also depends on objects/metadata outside snapshot(). Those results
         # are not source-only. Keep the scanner's own incremental cache, but

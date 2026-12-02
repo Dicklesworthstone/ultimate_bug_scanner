@@ -2358,6 +2358,205 @@ fn main() {
         scan(unsafe, "json", [3], "restored-source")
 
 
+@unittest.skipUnless(shutil.which("ast-grep"), "real ast-grep required")
+class PythonCustomPolicyIntegrationTests(unittest.TestCase):
+    """Explicit policies must survive staging, filtering, caching and rendering."""
+
+    def setUp(self) -> None:
+        artifacts = REPO_ROOT / "test-suite" / "artifacts" / "python-custom-policy"
+        artifacts.mkdir(parents=True, exist_ok=True)
+        self.root = Path(tempfile.mkdtemp(prefix="public-", dir=artifacts))
+        self.project = self.root / "project with spaces"
+        self.project.mkdir()
+        self.rules = self.root / "team's policies\nversion one"
+        self.rules.mkdir()
+        self.source = self.project / "app.py"
+        self.source.write_text("\npolicy_probe()\n", encoding="utf-8")
+        self.invocations = 0
+
+    def policy(self, relative="nested/policy.yaml", rule_id="org.required-policy",
+               pattern="policy_probe()", severity="error") -> Path:
+        path = self.rules / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"id: {json.dumps(rule_id)}\nlanguage: python\nseverity: {severity}\n"
+                        f"message: Project policy\nrule:\n  pattern: {pattern}\n", encoding="utf-8")
+        return path
+
+    def scan(self, *args, meta=False, fmt="json", env=None, target=None,
+             separate_rules_arg=False):
+        executable = REPO_ROOT / ("ubs" if meta else "modules/ubs-python.sh")
+        rules = ["--rules", str(self.rules)] if separate_rules_arg else [f"--rules={self.rules}"]
+        command = [str(executable), f"--format={fmt}", "--no-color", *rules, *args,
+                   str(target or self.project)]
+        if meta:
+            command[1:1] = ["--only=python", "--no-config"]
+        result = subprocess.run(
+            command, cwd=self.root, text=True, capture_output=True, timeout=45,
+            env={**os.environ, "UBS_NO_AUTO_UPDATE": "1", "UBS_NO_CACHE": "1",
+                 "UBS_KEEP_TEMP": "1", "ENABLE_UV_TOOLS": "0", "PYTHONDONTWRITEBYTECODE": "1",
+                 "UBS_AST_GREP_BIN": shutil.which("ast-grep"), **(env or {})},
+        )
+        self.invocations += 1
+        prefix = self.root / f"scan-{self.invocations:02d}"
+        prefix.with_suffix(".stdout").write_text(result.stdout, encoding="utf-8")
+        prefix.with_suffix(".stderr").write_text(result.stderr, encoding="utf-8")
+        return result
+
+    def assert_report(self, result, expected, *, meta=False, fmt="json", line=2, column=1):
+        context = f"exit={result.returncode}\n{result.stdout}\n{result.stderr}"
+        self.assertEqual(result.returncode, int(bool(expected)), context)
+        report = json.loads(result.stdout)
+        if fmt == "sarif":
+            self.assertEqual(report["version"], "2.1.0", context)
+            actual = []
+            for run in report["runs"]:
+                self.assertFalse(any(inv.get("executionSuccessful") is False
+                                     for inv in run.get("invocations", [])), context)
+                for row in run.get("results", []):
+                    physical = row["locations"][0]["physicalLocation"]
+                    actual.append((row["ruleId"], row["level"],
+                                   physical["region"]["startLine"],
+                                   physical["region"]["startColumn"]))
+            self.assertCountEqual(actual, [(rule, "error", line, column) for rule in expected], context)
+        else:
+            self.assertEqual(report["status"], "ok", context)
+            counts = report["totals"] if meta else report
+            self.assertEqual([counts[key] for key in ("critical", "warning", "info")],
+                             [len(expected), 0, 0], context)
+            actual = []
+            for row in report.get("findings", []):
+                if meta:
+                    actual.append((row["rule_id"], row["severity"], row["line"], row["col"]))
+                else:
+                    self.assertEqual(row["count"], 1, context)
+                    self.assertEqual(len(row["samples"]), 1, context)
+                    actual.append((row["rule_id"], row["severity"], row["samples"][0]["line"], column))
+            self.assertCountEqual(actual, [(rule, "critical", line, column) for rule in expected], context)
+        return report
+
+    def test_nested_multidocument_policies_preserve_ids_severity_and_locations(self):
+        path = self.policy()
+        text = path.read_text(encoding="utf-8")
+        path.write_text(text + "\n---\n" + text.replace("org.required-policy", "org.second-policy"),
+                        encoding="utf-8")
+        for meta in (False, True):
+            for fmt in ("json", "sarif"):
+                with self.subTest(meta=meta, fmt=fmt):
+                    self.assert_report(self.scan(meta=meta, fmt=fmt, separate_rules_arg=True),
+                                       ["org.required-policy", "org.second-policy"], meta=meta, fmt=fmt)
+
+    def test_custom_filename_cannot_replace_a_builtin_rule(self):
+        self.policy("eval-exec.yml")
+        for meta in (False, True):
+            with self.subTest(meta=meta):
+                self.assert_report(self.scan(meta=meta), ["org.required-policy"], meta=meta)
+
+    def test_custom_policy_does_not_inherit_builtin_severity_or_category(self):
+        self.policy(rule_id="py.async.task-no-await")
+        self.assert_report(self.scan("--skip=5"), ["py.async.task-no-await"])
+
+    def test_custom_policy_does_not_inherit_builtin_test_file_suppression(self):
+        self.policy(rule_id="py.assert-used")
+        source = self.project / "test_policy.py"
+        source.write_text(self.source.read_text(encoding="utf-8"), encoding="utf-8")
+        self.assert_report(self.scan(target=source), ["py.assert-used"])
+
+    def test_structural_policy_is_not_removed_by_builtin_token_prefilter(self):
+        path = self.policy()
+        path.write_text('id: org.loop\nlanguage: python\nseverity: error\n'
+                        'rule:\n  kind: while_statement\n', encoding="utf-8")
+        self.source.write_text("while ready:\n    tick()\n", encoding="utf-8")
+        self.assert_report(self.scan(), ["org.loop"], line=1)
+
+    def test_list_and_dump_preserve_nested_policy_and_configuration_paths(self):
+        source = self.policy()
+        dump = self.root / "team's dump\nversion one"
+        result = self.scan("--list-rules", f"--dump-rules={dump}")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('"org.required-policy"', result.stdout)
+        copied = dump / "rules/custom/nested/policy.yaml"
+        self.assertEqual(copied.read_bytes(), source.read_bytes())
+        from ubs_core.py_ast import scan_all
+        sink, errors = io.StringIO(), []
+        with patch.dict(os.environ, {"UBS_AST_GREP_BIN": shutil.which("ast-grep")}):
+            counts = scan_all(dump, [self.source], sink, errors=errors)
+        self.assertFalse(errors, errors)
+        self.assertEqual(counts, {"critical": 1, "warning": 0, "info": 0})
+        row = json.loads(sink.getvalue())
+        self.assertEqual((row["rule"], row["line"], row["col"]), ("org.required-policy", 2, 1))
+
+    def test_explicit_missing_empty_and_blank_packs_fail_instead_of_succeeding(self):
+        for name in ("missing", "empty", "blank"):
+            with self.subTest(case=name):
+                self.rules = self.root / name
+                if name != "missing":
+                    self.rules.mkdir()
+                if name == "blank":
+                    self.policy().write_text(" \n", encoding="utf-8")
+                result = self.scan()
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("rules", result.stderr.lower())
+        result = self.scan("--rules=")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+
+    def test_selected_missing_engine_cannot_silently_disable_requested_policy(self):
+        self.policy()
+        for env in ({"UBS_AST_GREP_BIN": str(self.root / "missing-engine")},
+                    {"UBS_TEST_FORCE_NO_AST_GREP": "1"}):
+            with self.subTest(env=env):
+                result = self.scan(env=env)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("ast-grep", result.stderr)
+
+    def test_malformed_policy_is_retried_and_recovers_with_cache_enabled(self):
+        path = self.policy()
+        path.write_text("id: broken\nlanguage: python\nrule: [\n", encoding="utf-8")
+        env = {"UBS_NO_CACHE": "0", "UBS_CACHE_DIR": str(self.root / "cache")}
+        for _ in range(2):
+            result = self.scan(env=env)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            report = json.loads(result.stdout)
+            self.assertEqual(report["status"], "partial")
+            self.assertEqual(report["extras"]["profile"]["cache_hits"], 0)
+        self.policy()
+        self.assert_report(self.scan(env=env), ["org.required-policy"])
+
+    def test_warm_cache_reuses_unchanged_policy_and_invalidates_policy_and_source_edits(self):
+        self.policy(pattern="not_called()")
+        env = {"UBS_NO_CACHE": "0", "UBS_CACHE_DIR": str(self.root / "cache")}
+        for hits in (0, 1):
+            report = self.assert_report(self.scan(env=env), [])
+            self.assertEqual(report["extras"]["profile"]["cache_hits"], hits)
+        self.policy()
+        for hits in (0, 1):
+            report = self.assert_report(self.scan(env=env), ["org.required-policy"])
+            self.assertEqual(report["extras"]["profile"]["cache_hits"], hits)
+        self.source.write_text("\npolicy_probe()  # ubs:ignore[org.required-policy]\n", encoding="utf-8")
+        report = self.assert_report(self.scan(env=env), [])
+        self.assertEqual(report["extras"]["profile"]["cache_hits"], 0)
+
+    def test_regenerated_pack_does_not_activate_stale_policy_files(self):
+        from ubs_core.py_ast import scan_all
+        from ubs_core.py_rules import generate
+        self.policy("old.yaml", "org.old-policy")
+        generated = self.root / "generated"
+        generate(generated, self.rules)
+        self.rules = self.root / "replacement policies"
+        self.rules.mkdir()
+        self.policy("new.yaml", "org.new-policy")
+        generate(generated, self.rules)
+        for include_custom in (True, False):
+            with self.subTest(include_custom=include_custom):
+                if not include_custom:
+                    generate(generated)
+                sink, errors = io.StringIO(), []
+                with patch.dict(os.environ, {"UBS_AST_GREP_BIN": shutil.which("ast-grep")}):
+                    scan_all(generated, [self.source], sink, errors=errors)
+                self.assertFalse(errors, errors)
+                self.assertEqual([json.loads(row)["rule"] for row in sink.getvalue().splitlines()],
+                                 ["org.new-policy"] if include_custom else [])
+
+
 class AstIngestionTests(unittest.TestCase):
     """All AST adapters must distinguish an empty scan from lost evidence."""
 

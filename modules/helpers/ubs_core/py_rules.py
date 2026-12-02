@@ -22,10 +22,15 @@ mapping run_ast_rules applies at parse time. ``CATEGORY_MAP`` marks the ONE
 pack rule that legacy category-gates (``py.async.task-no-await`` ran inside
 category 5 via run_async_error_checks); every other pack rule counted in
 totals only (legacy ``CURRENT_CATEGORY=0``), so --skip never removed them.
+
+Custom policies live under ``rules/custom/`` and have their own configuration.
+ast-grep interprets their YAML, grammar, IDs and authored severity; they cannot
+overwrite built-in files or acquire built-in severity/category calibration.
 """
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 from pathlib import Path
@@ -823,17 +828,44 @@ def generate(rule_dir: Path, user_rules_dir: Path | None = None) -> dict:
     rules_dir = rule_dir / "rules"
     rules_dir.mkdir(parents=True, exist_ok=True)
 
-    # User rules (--rules DIR) are copied verbatim (ubs-python.sh 9346-9348).
-    user_rule_files: list[Path] = []
+    # Keep explicit policies separate from built-in filenames and metadata.
+    # Do not silently discard a missing, unreadable, empty or nested pack.
+    custom_entries: list[str] = []
     if user_rules_dir is not None:
         user_rules_dir = Path(user_rules_dir)
-        if user_rules_dir.is_dir():
-            shutil.copytree(user_rules_dir, rules_dir, dirs_exist_ok=True)
-            user_rule_files = sorted(
-                path
-                for path in user_rules_dir.iterdir()
-                if path.is_file() and path.suffix in (".yml", ".yaml")
-            )
+        if not user_rules_dir.is_dir():
+            raise ValueError(f"Custom rules directory does not exist: {user_rules_dir}")
+        if rule_dir.resolve().is_relative_to(user_rules_dir.resolve()):
+            raise ValueError("Generated rules must not be inside the custom rules directory")
+
+        def walk_error(exc: OSError) -> None:
+            raise exc
+
+        candidates: list[Path] = []
+        for root, directories, files in os.walk(user_rules_dir, onerror=walk_error):
+            directories[:] = sorted(name for name in directories if not name.startswith("."))
+            candidates.extend(Path(root) / name for name in directories + files
+                              if not name.startswith("."))
+        for source in sorted(candidates):
+            if source.suffix not in {".yml", ".yaml"}:
+                continue
+            if not source.is_file():
+                raise ValueError(f"Custom rule is not a regular file: {source}")
+            if not source.read_text(encoding="utf-8").strip():
+                raise ValueError(f"Custom rule is empty: {source}")
+            target = rules_dir / "custom" / source.relative_to(user_rules_dir)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+            custom_entries.append(target.relative_to(rule_dir).as_posix())
+        if not custom_entries:
+            raise ValueError(f"No .yml or .yaml custom rules found in {user_rules_dir}")
+    custom_config = rule_dir / "sgconfig-custom.yml"
+    if custom_entries or custom_config.exists():
+        # JSON strings are valid YAML scalars for punctuation and newlines.
+        # Explicit file selection also leaves stale copied rules inactive when
+        # a directory is regenerated with a different policy set.
+        custom_config.write_text("ruleDirs: " + json.dumps(custom_entries, ensure_ascii=False) + "\n",
+                                 encoding="utf-8")
 
     manifest: dict[str, dict[str, str]] = {}
     config_entries: list[str] = []
@@ -854,9 +886,6 @@ def generate(rule_dir: Path, user_rules_dir: Path | None = None) -> dict:
         # per-rule scans dropped them silently at scan time.
         if stem not in _UNPARSEABLE_RULES:
             config_entries.append(f"  - rules/{name}")
-
-    for user_file in user_rule_files:
-        config_entries.append(f"  - rules/{user_file.name}")
 
     (rule_dir / f"sgconfig-{_GRAMMAR}.yml").write_text(
         "ruleDirs:\n" + "\n".join(config_entries) + "\n", encoding="utf-8"

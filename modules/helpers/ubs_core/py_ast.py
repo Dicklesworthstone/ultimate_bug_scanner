@@ -38,6 +38,7 @@ def scan_config(
     category_map: dict[str, int] | None = None,
     skip: set[int] | None = None,
     errors: list[str] | None = None,
+    custom_policy: bool = False,
 ) -> dict[str, int]:
     """Run one sgconfig over the path list; write sink records; return counters.
 
@@ -72,7 +73,7 @@ def scan_config(
         severity = (severity_overrides or {}).get(rule_id) or default_severity
         if severity not in counters:
             severity = "warning"
-        if rule_id == "py.assert-used":
+        if rule_id == "py.assert-used" and not custom_policy:
             name = path.name.lower()
             parts = [part.lower() for part in path.parts[:-1]]
             if name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py" or any(part in {"tests", "test"} for part in parts):
@@ -109,9 +110,11 @@ def scan_all(
     """Run every sgconfig-*.yml in rule_dir; aggregate counters and failures."""
     total = {"critical": 0, "warning": 0, "info": 0}
     for config in ast_rule_configs(rule_dir, paths, errors):
+        custom_policy = config.name == "sgconfig-custom.yml"
         counters = scan_config(
-            config, paths, sink, severity_overrides, ast_grep_bin,
-            count_only, category_map, skip, errors,
+            config, paths, sink, None if custom_policy else severity_overrides, ast_grep_bin,
+            count_only, None if custom_policy else category_map,
+            None if custom_policy else skip, errors, custom_policy=custom_policy,
         )
         for key, value in counters.items():
             total[key] = total.get(key, 0) + value

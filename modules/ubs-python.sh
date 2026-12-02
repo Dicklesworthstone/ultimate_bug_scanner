@@ -18,7 +18,7 @@ set -Eeuo pipefail
 
 # Shared primitives (bead A1): locale export, json_escape, format contract,
 # NUL-safe file listing. Shipped and checksum-verified next to the modules.
-UBS_LIB_CHECKSUM="e4cb84361bcce3a9d6f830eb8913b4aca2656c409ee390a077bd1e556ee66612"
+UBS_LIB_CHECKSUM="49c91f31f99114eaf80842b57d4b0a8a2cb908b8042aa9d3b6ffc63b4b63c3a6"
 UBS_MODULE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -n "${UBS_VERIFIED_ASSET_DIR:-}" ]]; then
   if [[ -f "${UBS_VERIFIED_ASSET_DIR}/lib/ubs-common.sh" ]]; then
@@ -171,6 +171,7 @@ MAX_DETAILED=250
 JOBS="${JOBS:-0}"
 MAX_FILE_SIZE="25M"
 USER_RULE_DIR=""
+USER_RULES_REQUESTED=0
 ENABLE_UV_TOOLS=${ENABLE_UV_TOOLS:-1}
 UV_TOOLS=${UV_TOOLS:-"ruff,bandit,pip-audit"}
 UV_TIMEOUT="${UV_TIMEOUT:-1200}"
@@ -267,7 +268,12 @@ while [[ $# -gt 0 ]]; do
     --jobs=*)     JOBS="${1#*=}"; shift;;
     --skip=*)     SKIP_CATEGORIES="${1#*=}"; shift;;
     --fail-on-warning) FAIL_ON_WARNING=1; shift;;
-    --rules=*)    USER_RULE_DIR="${1#*=}"; shift;;
+    --rules=*)    USER_RULE_DIR="${1#*=}"; USER_RULES_REQUESTED=1; shift;;
+    --rules)
+      if [[ $# -lt 2 || -z "${2:-}" || "${2:-}" == --* ]]; then
+        echo "ERROR: --rules requires a nonempty directory" >&2; exit 2
+      fi
+      USER_RULE_DIR="$2"; USER_RULES_REQUESTED=1; shift 2;;
     --dump-rules=*) DUMP_RULES_DIR="${1#*=}"; shift;;
     --dump-rules) DUMP_RULES_DIR="${2:-}"; shift 2;;
     --list-rules) LIST_RULES=1; shift;;
@@ -324,6 +330,20 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ "$USER_RULES_REQUESTED" -eq 1 && -z "$USER_RULE_DIR" ]]; then
+  echo "ERROR: --rules requires a nonempty directory" >&2
+  exit 2
+fi
+
+check_ast_grep() {
+  [[ "${UBS_TEST_FORCE_NO_AST_GREP:-0}" != "1" ]] || return 1
+  if [[ -n "${UBS_AST_GREP_BIN:-}" ]]; then
+    [[ -x "$UBS_AST_GREP_BIN" ]] || command -v "$UBS_AST_GREP_BIN" >/dev/null 2>&1
+  else
+    command -v ast-grep >/dev/null 2>&1
+  fi
+}
 
 if [[ -n "$PYTHON_PATTERN_COUNTS" ]]; then
   if [[ "$LIST_CATEGORIES" -eq 1 || "$LIST_RULES" -eq 1 ]]; then
@@ -383,23 +403,30 @@ fi
 
 # Early list-rules helper
 if [[ "${LIST_RULES:-0}" -eq 1 ]]; then
-  if ! command -v ast-grep >/dev/null 2>&1 || [[ "${UBS_TEST_FORCE_NO_AST_GREP:-0}" == "1" ]]; then
+  if ! check_ast_grep; then
     echo "ERROR: --list-rules requires ast-grep." >&2
     exit 2
   fi
   helpers_dir=""
   ubs_resolve_helpers_dir helpers_dir || helpers_dir="$(cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)/helpers"
-  tmp_rules="$(mktemp -d 2>/dev/null || mktemp -d -t ubs-py-rules.XXXXXX)"
-  PYTHONPATH="$helpers_dir${PYTHONPATH:+:$PYTHONPATH}" python3 -c "
+  tmp_rules="$(mktemp -d 2>/dev/null || mktemp -d -t ubs-py-rules.XXXXXX)" || {
+    echo "ERROR: cannot allocate AST rules directory" >&2; exit 2;
+  }
+  if ! PYTHONPATH="$helpers_dir${PYTHONPATH:+:$PYTHONPATH}" python3 -c '
 from pathlib import Path
+import sys
 from ubs_core.py_rules import generate
-generate(Path('$tmp_rules'), Path('$USER_RULE_DIR') if '$USER_RULE_DIR' else None)
-" 2>/dev/null || true
-  if [[ -n "$DUMP_RULES_DIR" ]]; then
-    mkdir -p "$DUMP_RULES_DIR" 2>/dev/null || true
-    cp "$tmp_rules"/rules/*.yml "$tmp_rules"/*.yml "$DUMP_RULES_DIR/" 2>/dev/null || true
+generate(Path(sys.argv[1]), Path(sys.argv[2]) if sys.argv[2] else None)
+' "$tmp_rules" "$USER_RULE_DIR"; then
+    echo "ERROR: failed to generate AST rules" >&2
+    exit 2
   fi
-  ( set +o pipefail; awk 'BEGIN{FS=":"}/^id:[[:space:]]*/{gsub(/^[[:space:]]*id:[[:space:]]*/,"");print;}' "$tmp_rules"/rules/*.yml "$tmp_rules"/*.yml 2>/dev/null || true ) | LC_ALL=C sort -u
+  if [[ -n "$DUMP_RULES_DIR" ]]; then
+    mkdir -p -- "$DUMP_RULES_DIR" || exit 2
+    cp -R -- "$tmp_rules/." "$DUMP_RULES_DIR/" || exit 2
+  fi
+  find "$tmp_rules/rules" -type f \( -name '*.yml' -o -name '*.yaml' \) -exec \
+    awk '/^id:[[:space:]]*/{sub(/^id:[[:space:]]*/,"");print;}' {} + | LC_ALL=C sort -u
   ubs_remove_temp -rf "$tmp_rules" 2>/dev/null || true
   exit 0
 fi
@@ -926,18 +953,31 @@ run_contract_v2_py(){
   # Consolidated ast-grep layer: generate the 52-rule pack into ONE sgconfig
   # (one `scan -c` per path batch inside ubs_core.py_ast).
   local ast_rule_dir=""
-  if command -v ast-grep >/dev/null 2>&1 && [[ "${UBS_TEST_FORCE_NO_AST_GREP:-0}" != "1" ]]; then
-    ast_rule_dir="$(mktemp -d 2>/dev/null || mktemp -d -t ubs-pyv2-rules.XXXXXX)"
-    if ! PYTHONPATH="$helpers_dir${PYTHONPATH:+:$PYTHONPATH}" python3 -c "
+  if check_ast_grep; then
+    ast_rule_dir="$(mktemp -d 2>/dev/null || mktemp -d -t ubs-pyv2-rules.XXXXXX)" || {
+      echo "ERROR: cannot allocate AST rules directory; analysis is incomplete" >&2; return 2;
+    }
+    TEMP_PATHS+=("$ast_rule_dir")
+    if ! PYTHONPATH="$helpers_dir${PYTHONPATH:+:$PYTHONPATH}" python3 -c '
 from pathlib import Path
+import sys
 from ubs_core.py_rules import generate
-generate(Path('$ast_rule_dir'), Path('$USER_RULE_DIR') if '$USER_RULE_DIR' else None)
-" 2>/dev/null; then
-      ast_rule_dir=""
-    elif [[ -n "$DUMP_RULES_DIR" ]]; then
-      mkdir -p "$DUMP_RULES_DIR" 2>/dev/null || true
-      cp "$ast_rule_dir"/rules/*.yml "$ast_rule_dir"/*.yml "$DUMP_RULES_DIR/" 2>/dev/null || true
+generate(Path(sys.argv[1]), Path(sys.argv[2]) if sys.argv[2] else None)
+' "$ast_rule_dir" "$USER_RULE_DIR"; then
+      echo "ERROR: failed to generate AST rules; analysis is incomplete" >&2
+      return 2
     fi
+  elif [[ "$USER_RULES_REQUESTED" -eq 1 || -n "${UBS_AST_GREP_BIN:-}" ]]; then
+    echo "ERROR: ast-grep is required for the selected engine or custom rules; analysis is incomplete" >&2
+    return 2
+  fi
+  if [[ -n "$DUMP_RULES_DIR" ]]; then
+    if [[ -z "$ast_rule_dir" ]]; then
+      echo "ERROR: --dump-rules requires ast-grep" >&2
+      return 2
+    fi
+    mkdir -p -- "$DUMP_RULES_DIR" || return 2
+    cp -R -- "$ast_rule_dir/." "$DUMP_RULES_DIR/" || return 2
   fi
   [[ -n "$ast_rule_dir" ]] && scan_args+=(--ast-rule-dir "$ast_rule_dir")
   case "$FORMAT" in

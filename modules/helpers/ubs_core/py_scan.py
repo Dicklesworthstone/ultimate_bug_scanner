@@ -1327,6 +1327,10 @@ def main(argv: list[str] | None = None) -> int:
                 except (ValueError, OSError):
                     pass
             ast_files = prefilter_res.ast_files if not prefilter_res.is_bypass else files_to_scan
+            if (Path(args.ast_rule_dir) / "sgconfig-custom.yml").is_file():
+                # Arbitrary policies may be structural or multi-document;
+                # built-in literal hints cannot prove a file irrelevant.
+                ast_files = files_to_scan
             _run_stage(scan_errors, "AST scan", scan_all,
                 Path(args.ast_rule_dir), ast_files, capturing_sink, overrides,
                 count_only=None, skip_categories=None, category_map=CATEGORY_MAP,

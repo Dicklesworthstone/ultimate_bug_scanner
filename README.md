@@ -9,7 +9,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT%2BOpenAI%2FAnthropic%20Rider-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
-[![Version](https://img.shields.io/badge/version-5.5.202-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
+[![Version](https://img.shields.io/badge/version-5.5.203-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
 
 <div align="center">
 
@@ -2482,6 +2482,14 @@ the rule and the scan ends as partial (exit 2). Rules may sit in subdirectories 
 `--rules` directory, as `.yml` or `.yaml`; hidden directories such as `.github/` are
 skipped. Every language module runs your rules as their own layer: each finding keeps
 its rule id and the severity you gave it.
+
+The Python module also accepts these nested packs directly with
+`modules/ubs-python.sh --rules DIR PROJECT`. Custom filenames cannot replace
+built-in rules, and custom policies retain their authored severity and scope even
+when an id matches a built-in rule. Structural rules run on every selected Python
+file. Missing, empty, malformed or unavailable requested policies fail the scan;
+editing a policy invalidates cached results. `--list-rules --dump-rules=DIR`
+preserves nested policy files and runnable ast-grep configurations.
 
 **Several rule sets, one policy.** `--rules` is repeatable, so a team-wide rule set and
 a project's own rules can run together. When no `--rules` is given, `UBS_RULES` supplies

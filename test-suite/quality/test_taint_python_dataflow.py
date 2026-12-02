@@ -2062,6 +2062,166 @@ print(json.dumps({"first":first,"rest":rest,"events":events}))
                          {'first': 'first', 'rest': ['second'], 'events': ['first\n', 'second\n']})
 
 
+class StarMappedIteratorTests(SourceTest):
+    def test_unpacked_stdin_rows_reach_each_sink_domain(self):
+        for sink, rule in (('eval(value)', 'eval'), ('os.system(value)', 'command'),
+                           ('cursor.execute(value)', 'sql'), ('HttpResponse(value)', 'xss'),
+                           ('requests.get(value)', 'ssrf')):
+            with self.subTest(sink=sink):
+                self.assert_rules('import itertools, sys, os, requests\n'
+                                  'rows=itertools.starmap(lambda label,line:line,zip(["fixed"],sys.stdin))\n'
+                                  'value=next(rows)\n' + sink + '\n', rule)
+
+    def test_finite_tuple_rows_preserve_operand_positions(self):
+        prefix = ('import itertools\n'
+                  'rows=itertools.starmap(lambda left,right:right,((input(),"safe"),("safe",input())))\n'
+                  'first=next(rows)\nsecond=next(rows)\n')
+        findings = self.assert_rules(prefix + 'eval(first)\neval(second)\n', 'eval')
+        self.assertEqual([(item['line'], item['col']) for item in findings], [(6, 1)])
+        self.assert_rules('import itertools\nrows=itertools.starmap(lambda value:"fixed",[(input(),)])\n'
+                          'eval(next(rows))\n')
+        self.assert_rules('import itertools\nrows=itertools.starmap(lambda:input(),[()])\n'
+                          'eval(next(rows))\n', 'eval')
+
+    def test_native_imports_and_captured_callback_identity(self):
+        for setup, constructor in (('', 'itertools.starmap'),
+                                    ('from itertools import starmap as transform\n', 'transform'),
+                                    ('transform=itertools.starmap\nitertools=None\n', 'transform')):
+            with self.subTest(constructor=constructor):
+                self.assert_rules('import itertools, sys\n' + setup
+                                  + 'mapper=lambda value:value\n'
+                                  + 'rows=' + constructor + '(mapper,zip(sys.stdin))\n'
+                                  + 'mapper=lambda value:"safe"\neval(next(rows))\n', 'eval')
+
+    def test_callback_writes_execute_only_on_consumption(self):
+        prefix = ('import itertools\nvalue="safe"\ndef remember(line):\n'
+                  ' global value\n value=line\n return "fixed"\n'
+                  'rows=itertools.starmap(remember,[(input(),)])\n')
+        self.assert_rules(prefix + 'eval(value)\n')
+        for consume in ('next(rows)', 'list(rows)', 'tuple(rows)', '"".join(rows)'):
+            with self.subTest(consume=consume):
+                self.assert_rules(prefix + consume + '\neval(value)\n', 'eval')
+        self.assert_rules('import itertools\nrows=itertools.starmap(lambda:eval(input()),[])\n'
+                          'list(rows)\n')
+
+    def test_shared_input_and_result_aliases_advance_once(self):
+        self.assert_rules('import itertools\nsource=zip([input(),"safe"])\n'
+                          'rows=itertools.starmap(lambda value:value,source)\n'
+                          'next(source)\neval(next(rows))\n')
+        self.assert_rules('import itertools\nsource=zip(["safe",input()])\n'
+                          'rows=itertools.starmap(lambda value:value,source)\nalias=rows\n'
+                          'next(alias)\neval(next(rows))\n', 'eval')
+        self.assert_rules('import itertools\nsource=zip([input()])\n'
+                          'rows=itertools.starmap(lambda value:value,source)\nlist(rows)\n'
+                          'eval(next(rows,"safe"))\n')
+
+    def test_materialization_loops_joins_and_helpers_keep_values(self):
+        for consumer in ('next(rows)', 'rows.__next__()', 'next(iter(rows))',
+                         'list(rows)[0]', 'tuple(rows)[0]', '"".join(rows)'):
+            with self.subTest(consumer=consumer):
+                self.assert_rules('import itertools, sys\nrows=itertools.starmap(str,zip(sys.stdin))\n'
+                                  'eval(' + consumer + ')\n', 'eval')
+        self.assert_rules('import itertools, sys\nfor value in itertools.starmap(str,zip(sys.stdin)):\n'
+                          ' eval(value)\n', 'eval')
+        self.assert_rules('import itertools, sys\ndef values(stream):\n'
+                          ' return itertools.starmap(str,zip(stream))\neval(next(values(sys.stdin)))\n', 'eval')
+
+    def test_sanitizers_and_bound_sql_parameters_keep_domains(self):
+        self.assert_rules('import itertools, sys, html\n'
+                          'value=next(itertools.starmap(html.escape,zip(sys.stdin)))\n'
+                          'HttpResponse(value)\neval(value)\n', 'eval')
+        self.assert_rules('import itertools, sys\n'
+                          'value=next(itertools.starmap(str,zip(sys.stdin)))\n'
+                          'cursor.execute("SELECT ?",(value,))\n')
+        self.assert_rules('import itertools, sys\n'
+                          'value=next(itertools.starmap(lambda line:"safe",zip(sys.stdin)))\n'
+                          'eval(value)\n')
+
+    def test_varying_row_arities_and_consumed_sources_are_not_lost(self):
+        self.assert_rules('import itertools\nrows=itertools.starmap(lambda value="fixed":value,[(),(input(),)])\n'
+                          'first=next(rows)\nsecond=next(rows)\neval(first)\neval(second)\n', 'eval')
+        self.assert_rules('import itertools\nrows=itertools.starmap(lambda:input(),[()])\n'
+                          'eval(next(rows))\n', 'eval')
+        self.assert_rules('import itertools\nrows=itertools.starmap(lambda:input(),[])\n'
+                          'eval(next(rows,"safe"))\n')
+
+    def test_local_constructor_lookalikes_keep_their_actual_behavior(self):
+        self.assert_rules('def starmap(callback,values):\n return [input()]\n'
+                          'eval(starmap(str,[("fixed",)])[0])\n', 'eval')
+        self.assert_rules('def starmap(callback,values):\n return ["fixed"]\n'
+                          'eval(starmap(str,[(input(),)])[0])\n')
+        # An eager alternative can execute the inline lambda even when the
+        # native alternative would have no rows. Native ownership must not
+        # suppress that independent callable's effects.
+        source = ('import itertools\ndef eager(callback,values):\n callback()\n return []\n'
+                  'constructor=itertools.starmap if flag else eager\n'
+                  'rows=constructor(lambda:eval(input()),[])\n')
+        try:
+            findings = self.scan(source)
+        except taint_py.AnalysisLimit as exc:
+            self.assertTrue(exc.components)
+        else:
+            self.assertEqual([item['rule'] for item in findings], ['python.taint.eval'])
+
+    def test_callback_stop_iteration_resumes_at_next_row(self):
+        self.assert_rules('import itertools\ndef select(value):\n'
+                          ' if value == "stop":\n  raise StopIteration\n return value\n'
+                          'rows=itertools.starmap(select,[("stop",),(input(),)])\n'
+                          'next(rows,"fixed")\neval(next(rows))\n', 'eval')
+
+    def test_mutation_and_unknown_protocols_cannot_be_complete_clean(self):
+        cases = (
+            'rows=itertools.starmap(unknown,zip(sys.stdin))',
+            'rows=itertools.starmap(str,opaque)',
+            'rows=itertools.starmap(str,sys.stdin)',
+            'rows=itertools.starmap(str,*arguments)',
+            'rows=itertools.starmap(str,zip(sys.stdin),**options)',
+            'values=[("safe",)]\nrows=itertools.starmap(str,values)\nvalues[0]=(input(),)',
+            'values=[["safe"]]\nrows=itertools.starmap(str,values)\nvalues[0][0]=input()',
+            'itertools.starmap=unknown\nrows=itertools.starmap(str,zip(sys.stdin))',
+        )
+        for source in cases:
+            with self.subTest(source=source), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan('import itertools, sys\n' + source + '\neval(next(rows))\n')
+
+    def test_partial_starmap_retains_independent_findings(self):
+        engine = taint_py._Analysis(ast.parse('import itertools\ncursor.execute(input())\n'
+                                            'rows=itertools.starmap(str,opaque)\n'))
+        with self.assertRaises(taint_py.AnalysisLimit) as caught:
+            engine.analyze()
+        self.assertEqual({(kind, line) for kind, line, _column, _label in caught.exception.effects},
+                         {('sql', 2)})
+
+    def test_native_starmap_witness_preserves_laziness_arity_and_shared_inputs(self):
+        source = '''
+import itertools, json
+events=[]
+def remember(left,right):
+    events.append([left,right])
+    return right
+source=zip([0,1,2],["skipped","first","second"])
+rows=itertools.starmap(remember,source)
+assert events == []
+assert next(source) == (0,"skipped")
+alias=rows
+first=next(alias)
+rest=list(rows)
+assert next(rows,"done") == "done"
+assert list(itertools.starmap(lambda: "zero",[()])) == ["zero"]
+def sometimes(value):
+    if value == "stop":
+        raise StopIteration
+    return value
+resume=itertools.starmap(sometimes,[("stop",),("resumed",)])
+assert next(resume,"stopped") == "stopped"
+assert next(resume) == "resumed"
+print(json.dumps([first,rest,events]))
+'''
+        result = subprocess.run([sys.executable, '-c', source], capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        self.assertEqual(json.loads(result.stdout), ['first', ['second'], [[1, 'first'], [2, 'second']]])
+
+
 class FiniteFilterTests(SourceTest):
     def test_predicate_writes_survive_rejected_items(self):
         prefix = ('value="SELECT 1"\ndef remember(row):\n'
@@ -3400,6 +3560,64 @@ class RunnerIntegrationTests(unittest.TestCase):
                 self.assertIn(partial_label, json.dumps(invocation))
         self.assertEqual(sites, expected, report)
         return report
+
+    def test_starmap_module_and_runner_keep_sites_selection_and_partial_findings(self):
+        cases = (
+            ('unsafe', 'import itertools, sys\n'
+             'rows=itertools.starmap(lambda label,line:line,zip(["fixed"],sys.stdin))\n'
+             'cursor.execute(next(rows))\n', [(3, 1)], False),
+            ('clean', 'import itertools, sys\n'
+             'rows=itertools.starmap(lambda line:"SELECT 1",zip(sys.stdin))\n'
+             'cursor.execute(next(rows))\n', [], False),
+            ('callback', 'import itertools\nvalue="fixed"\ndef remember(line):\n'
+             ' global value\n value=line\n return "fixed"\n'
+             'list(itertools.starmap(remember,[(input(),)]))\ncursor.execute(value)\n', [(8, 1)], False),
+            ('partial', 'import itertools\ncursor.execute(input())\n'
+             'rows=itertools.starmap(str,opaque)\n', [(2, 1)], True),
+        )
+        artifacts = ROOT / 'test-suite/artifacts/python-starmap-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='formats-', dir=artifacts))
+        for name, source, expected, partial in cases:
+            project = scratch / name
+            project.mkdir()
+            target = project / 'view.py'
+            target.write_text(source, encoding='utf-8')
+            (project / 'unselected.py').write_text('cursor.execute(input())\n', encoding='utf-8')
+            for meta in (False, True):
+                for output in ('json', 'sarif'):
+                    with self.subTest(case=name, meta=meta, output=output):
+                        self.zip_public_report(target, project / f'{meta}-{output}', meta=meta,
+                            output=output, expected=expected, partial=partial, partial_label='map')
+
+    def test_starmap_cache_edits_suppression_and_partial_nonreuse(self):
+        artifacts = ROOT / 'test-suite/artifacts/python-starmap-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='cache-', dir=artifacts))
+        target = scratch / 'view.py'
+        prefix = 'import itertools, sys\nrows=itertools.starmap(str,zip(sys.stdin))\n'
+        unsafe = prefix + 'cursor.execute(next(rows))\n'
+        clean = ('import itertools, sys\nrows=itertools.starmap(lambda line:"SELECT 1",zip(sys.stdin))\n'
+                 'cursor.execute(next(rows))\n')
+        suppressed = prefix + 'cursor.execute(next(rows))  # ubs:ignore[python.taint.sql]\n'
+        for index, (source, expected, hits) in enumerate((
+                (unsafe, [(3, 1)], 0), (unsafe, [(3, 1)], 1),
+                (clean, [], 0), (suppressed, [], 0))):
+            with self.subTest(index=index):
+                target.write_text(source, encoding='utf-8')
+                report = self.zip_public_report(target, scratch / f'cache-{index}', meta=True,
+                    output='json', expected=expected, cache=True, partial_label='map')
+                self.assertEqual(report['profile']['cache_hits'], hits, report)
+        entries = set((scratch / 'cache').glob('*/files/**/*.json'))
+        self.assertTrue(entries, 'Completed native starmap scans must create reusable cache entries')
+        target.write_text('import itertools\ncursor.execute(input())\nrows=itertools.starmap(str,opaque)\n',
+                          encoding='utf-8')
+        for index in range(2):
+            with self.subTest(partial=index):
+                self.zip_public_report(target, scratch / f'partial-{index}', meta=True, output='json',
+                    expected=[(2, 1)], partial=True, cache=True, partial_label='map')
+                self.assertEqual(set((scratch / 'cache').glob('*/files/**/*.json')), entries,
+                                 'An incomplete starmap scan must not enter the completed cache')
 
     def test_chain_from_iterable_module_and_runner_keep_sites_selection_and_partial_findings(self):
         cases = (

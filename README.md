@@ -9,7 +9,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT%2BOpenAI%2FAnthropic%20Rider-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
-[![Version](https://img.shields.io/badge/version-5.5.200-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
+[![Version](https://img.shields.io/badge/version-5.5.201-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
 
 <div align="center">
 
@@ -2254,6 +2254,12 @@ text, supported callback writes, finite output positions and the shortest
 input's bound. Constant replacements, unused handles and proven native
 sequence length metadata remain clean; escaping sanitizers retain only their
 own security domain.
+
+Native `itertools.starmap` also unpacks supported rows into separate callback
+arguments. Its consumers share the actual input cursor, including aliases and
+selected helper factories. Empty and unused pipelines leave their callbacks
+deferred. Changed row backing, unknown unpacking and custom iterator protocols
+remain explicit incomplete-analysis boundaries.
 
 Unproved callbacks, custom iteration or result-object protocols, third-party
 sanitizers returning string subclasses, `strict=True` and reflected native

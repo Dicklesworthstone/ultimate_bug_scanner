@@ -10,6 +10,11 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Trace Python `itertools.starmap` arguments and callback effects when native
+  iterators are consumed. Preserve lazy execution, shared cursors, argument
+  positions, selected helper factories and sink-specific sanitizers; keep
+  unsupported row mutations and custom iterator protocols explicitly partial.
+
 - Invalidate daemon reports when an explicitly selected Python or ast-grep
   executable, a fallback PATH engine, or an installed tool-cache entry changes.
   Resolve relative tool paths from the served repository and refuse cache reuse

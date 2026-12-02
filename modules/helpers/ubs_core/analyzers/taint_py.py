@@ -79,7 +79,8 @@ _STDIN_API_NAMES = (frozenset(_STDIN_READERS) | frozenset(_STDIN_ITERATORS)
                     | frozenset(_STDIN_BUFFER_WRITERS) | _STDIN_UNMODELED)
 _STDIN_EAGER_PARSERS = frozenset({'json.load', 'tomllib.load'})
 _STDIN_CSV_PARSERS = frozenset({'csv.reader', 'csv.DictReader'})
-_ITERTOOLS_ADAPTERS = frozenset({'itertools.chain', 'itertools.chain.from_iterable', 'itertools.islice'})
+_ITERTOOLS_ADAPTERS = frozenset({'itertools.chain', 'itertools.chain.from_iterable',
+                               'itertools.islice', 'itertools.starmap'})
 _STDIN_PARSER_CARRIERS = (_STDIN_EAGER_PARSERS | _STDIN_CSV_PARSERS | _STDIN_STREAMS
                           | _ITERTOOLS_ADAPTERS | {'itertools'}
                           | frozenset(_STDIN_READERS)
@@ -100,7 +101,7 @@ _SOURCE_MEMBERS = {'os': frozenset({'getenv', 'getenvb', 'environ', 'environb', 
                    'builtins': frozenset({'iter', 'list', 'tuple', 'next', 'zip', 'enumerate', 'filter', 'map', 'len', 'bytearray'}),
                    'json': frozenset({'load', 'loads', 'JSONDecoder', '_default_decoder'}),
                    'tomllib': frozenset({'load', 'loads'}),
-                   'itertools': frozenset({'chain', 'islice'}),
+                   'itertools': frozenset({'chain', 'islice', 'starmap'}),
                    'itertools.chain': frozenset({'from_iterable'}),
                    **{stream: methods | {'__iter__', 'buffer', 'raw', 'readinto', 'readinto1'}
                       for stream, methods in _STDIN_METHODS.items()}}
@@ -2378,6 +2379,9 @@ class _Flow:
         # Materializing a native map proves the outer list/tuple is native
         # even when its stream length (and therefore vector shape) is unknown.
         self.native_map_sequences = set()
+        # Ownership belongs to this transfer's current constructor bindings,
+        # never to a provisional earlier summary iteration.
+        self.native_lazy_callbacks = set()
         self.mutations = {}
         self.returned_references = set()
         # Return completions may be replaced by finally or discarded while a
@@ -4325,6 +4329,23 @@ class _Flow:
                     continue
                 if isinstance(statement, ast.Expr) and primitive(statement.value):
                     continue
+                if (native_callback and isinstance(statement, ast.If) and not statement.orelse
+                        and len(statement.body) == 1 and isinstance(statement.body[0], ast.Raise)
+                        and statement.body[0].cause is None and raised(statement.body[0].exc)
+                        and isinstance(statement.test, ast.Compare)
+                        and all(isinstance(operation, (ast.Eq, ast.NotEq)) for operation in statement.test.ops)):
+                    # A native scalar equality guard can terminate this
+                    # invocation without owning a different frame. Retain
+                    # the ordinary flow solver's raise/return alternatives;
+                    # custom comparison protocols still need a proof.
+                    operands = [statement.test.left, *statement.test.comparators]
+                    if all(all(
+                            isinstance(value, (_LiteralString, _GeneratorString)) and value.format_safe
+                            or isinstance(value, ast.Constant) and type(value.value) in {
+                                str, bytes, int, float, complex, bool, type(None)}
+                            for value in _binding_choices(lookup(operand.id)
+                                if isinstance(operand, ast.Name) else operand)) for operand in operands):
+                        continue
                 if isinstance(statement, ast.Return):
                     return statement.value is None or primitive(statement.value)
                 if isinstance(statement, ast.Raise):
@@ -5883,31 +5904,40 @@ class _Flow:
                 for _expression, _fact, binding, _refs in positions
                 for value in _binding_choices(binding)))
 
-    def map_value(self, node, state, inputs):
+    def map_value(self, node, state, inputs, *, unpacked=False):
         """Capture native input/callback identities without running a mapper."""
         positions = self.call_positions(node, inputs.arguments, state)
         if (None in inputs.keywords or any(isinstance(expression, (ast.Starred, _ArgumentExpansion))
                                            for expression, _fact, _binding, _refs in positions)
-                or inputs.keywords and (set(inputs.keywords) != {'strict'}
+                or inputs.keywords and (unpacked or set(inputs.keywords) != {'strict'}
                     or not isinstance(inputs.keyword_nodes.get('strict'), ast.Constant)
                     or inputs.keyword_nodes['strict'].value is not False)):
             raise AnalysisLimit('native map strictness or argument expansion is unresolved; analysis is incomplete')
+        if unpacked and len(positions) != 2:
+            raise AnalysisLimit('native starmap call shape is unresolved; analysis is incomplete')
         if len(positions) < 2:
             self.possible_exception(state)
             return CLEAN
         if len(positions) - 1 > _MAX_VECTOR_CONTEXT:
             raise AnalysisLimit('native map argument count exceeds the bounded model; analysis is incomplete')
         fresh_lambda = positions[0][0] if isinstance(positions[0][0], ast.Lambda) else None
-        if not self.stdin_parser_stable(node, members={'map', 'str', '__iter__', '__next__'},
+        if not self.stdin_parser_stable(node, members={'map', 'starmap', 'str', '__iter__', '__next__'},
                                         deferred_lambdas=(fresh_lambda,) if fresh_lambda is not None else ()):
             raise AnalysisLimit('native map callable identity is unresolved; analysis is incomplete')
         symbolic = set()
-        for _expression, _fact, binding, _references in positions:
+        for _expression, incoming, binding, _references in positions:
             self.require_value(binding)
             choices = _binding_choices(binding)
             if not choices:
                 return CLEAN
             symbolic.update(value.parameter for value in choices if isinstance(value, _SymbolicValue))
+            if unpacked and binding is None:
+                # A nested zip/adapter with symbolic inputs has already
+                # requested those values but cannot return a cursor yet.
+                # Defer this outer operation to the same concrete context;
+                # unqualified callers retain both obligations below.
+                symbolic.update(trace.parameter for trace in incoming
+                                if trace.parameter in self.zip_parameters)
         if symbolic:
             self.map_parameters.update(symbolic)
             return CLEAN
@@ -5929,8 +5959,21 @@ class _Flow:
                 or isinstance(mapper, _BoundCallable) and (
                     mapper.producer_unproved or mapper.references & state.mutated)):
             raise AnalysisLimit('native map callback identity or protocol is unresolved; analysis is incomplete')
+        if unpacked and fresh_lambda is not None and self.scope is self.engine.tree:
+            constructors = _binding_choices(self.expression_bindings.get(node.func))
+            if constructors and all(
+                    value == 'itertools.starmap' if isinstance(value, str) else
+                    isinstance(value, _BoundCallable) and value.namespace_proven
+                    and value.name == 'itertools.starmap' and not value.producer_unproved
+                    for value in constructors):
+                # This module-level literal lambda has one owner: the
+                # proved lazy native call. A helper may run with a different
+                # constructor in another context, so it cannot make this
+                # source-wide claim. Effects belong to actual mapper resumes.
+                self.native_lazy_callbacks.add(fresh_lambda)
         try:
-            iterator = self.native_iterator_rows(positions[1:], state)
+            iterator = (self.starmap_input(state, positions[1]) if unpacked
+                        else self.native_iterator_rows(positions[1:], state))
         except AnalysisLimit as exc:
             raise AnalysisLimit('native map input protocol is unresolved: ' + str(exc)) from exc
         key = (node, 'native-map-callback', len(positions) - 1)
@@ -5943,12 +5986,69 @@ class _Flow:
                       for index in range(len(positions) - 1)], keywords=[]), site)
             self.engine.method_calls[key] = call
             self.engine.original_calls[call] = self.engine.original_calls.get(node, node)
-        return self.install_zip_iterator(node, state, replace(
-            iterator, native_kind='map', mapper=mapper, mapper_call=call))
+        if unpacked:
+            # Keep the actual child cursor. Replacing a zip's mapper in place
+            # would copy its positions and lose consumption through aliases.
+            iterator = _ZipIterator(iterator.rows, None, iterator.references,
+                optional=iterator.optional, repeating=iterator.repeating,
+                exhaustible=iterator.exhaustible, native_kind='starmap', inputs=(iterator,))
+        else:
+            iterator = replace(iterator, native_kind='map')
+        return self.install_zip_iterator(node, state, replace(iterator, mapper=mapper, mapper_call=call))
+
+    def starmap_input(self, state, position):
+        """Capture native rows with distinct argument values and backing refs."""
+        expression, _fact, binding, references = position
+        if not isinstance(binding, _ArgumentVector):
+            return self.itertools_input(state, position)
+        if references & state.mutated or len(binding.operands) > _MAX_VECTOR_CONTEXT:
+            raise AnalysisLimit('native starmap row backing or extent is unresolved; analysis is incomplete')
+        rows, backing = [], references
+        for index, (operand, incoming) in enumerate(binding.operands):
+            self.engine.budget.spend()
+            row = (operand if isinstance(operand, (_ArgumentVector, _LiteralString, ast.Constant))
+                   else self.expression_bindings.get(operand))
+            row_references = (binding.references_at(index) if binding.references
+                              else self.expression_references.get(operand, NO_REFERENCES))
+            elements, length, row_backing, fallible = self.zip_input(
+                operand, incoming, row, row_references, state)
+            if length is None or fallible:
+                raise AnalysisLimit('native starmap argument row is not finite; analysis is incomplete')
+            arguments = _ArgumentVector(tuple((value, fact) for value, fact, _refs in elements))
+            rows.append(_ArgumentVector(((arguments, join_facts(*(
+                fact for _value, fact in arguments.operands))),)))
+            backing |= row_backing
+        child = _ZipIterator(tuple(rows), None, backing, native_kind='items')
+        return self.capture_zip_iterator(expression, state, child)
+
+    def starmap_step(self, state, iterator):
+        """Pull one child row, then invoke its captured mapper positionally."""
+        rows, exhausted = self.zip_step(state, iterator.inputs[0])
+        yielded, stopped = [], [exhausted]
+        for branch, _fact, row in rows:
+            if (not isinstance(row, _ArgumentVector) or len(row.operands) > _MAX_VECTOR_CONTEXT
+                    or any(isinstance(value, _ArgumentExpansion) for value, _fact in row.operands)):
+                raise AnalysisLimit('native starmap argument unpacking is unresolved; analysis is incomplete')
+            mapped, ended = self.map_step(branch, iterator, row)
+            yielded.extend(mapped)
+            stopped.append(ended)
+        return yielded, _join_states(*stopped)
 
     def map_step(self, state, iterator, row):
         """Invoke one captured mapper after its input row has been consumed."""
         call, mapper = iterator.mapper_call, iterator.mapper
+        if iterator.native_kind == 'starmap':
+            # Tuple widths may differ between rows. A fixed one-argument
+            # synthetic call would silently drop later source arguments.
+            key = (call, 'starmap-arity', len(row.operands))
+            expanded = self.engine.method_calls.get(key)
+            if expanded is None:
+                expanded = ast.copy_location(ast.Call(func=call.func, args=[
+                    ast.copy_location(ast.Name(id=f'@starmap:argument:{index}', ctx=ast.Load()), call)
+                    for index in range(len(row.operands))], keywords=[]), call)
+                self.engine.method_calls[key] = expanded
+                self.engine.original_calls[expanded] = self.engine.original_calls.get(call, call)
+            call = expanded
         self.expression_bindings[call.func] = mapper
         arguments = []
         for expression, (binding, fact) in zip(call.args, row.operands):
@@ -6376,6 +6476,8 @@ class _Flow:
             raise AnalysisLimit('native zip cursor state is unresolved; analysis is incomplete')
         if iterator.native_kind in {'chain', 'islice'}:
             return self.itertools_step(state, iterator, phases)
+        if iterator.native_kind == 'starmap':
+            return self.starmap_step(state, iterator)
         yielded, exhausted = [], []
         for phase in phases:
             self.engine.budget.spend()
@@ -6441,9 +6543,9 @@ class _Flow:
         return join_facts(*facts)
 
     def zip_materialize(self, node, state, iterators):
-        if any(iterator.native_kind in {'map', 'chain', 'islice'} or iterator.native_kind == 'filter' and not iterator.repeating
+        if any(iterator.native_kind in {'map', 'starmap', 'chain', 'islice'} or iterator.native_kind == 'filter' and not iterator.repeating
                for iterator in iterators):
-            if not all(iterator.native_kind in {'map', 'chain', 'islice'} or iterator.native_kind == 'filter' and not iterator.repeating
+            if not all(iterator.native_kind in {'map', 'starmap', 'chain', 'islice'} or iterator.native_kind == 'filter' and not iterator.repeating
                        for iterator in iterators):
                 raise AnalysisLimit('native map materialization alternatives are unresolved; analysis is incomplete')
             return self.map_materialize(node, state, iterators)
@@ -6607,12 +6709,12 @@ class _Flow:
 
     def zip_call(self, node, state, target, name, inputs):
         native = isinstance(target, str) or isinstance(target, _BoundCallable) and target.namespace_proven
-        if native and name in _ITERTOOLS_ADAPTERS:
-            return self.itertools_value(node, state, target, name, inputs)
-        if native and name in {'map', 'builtins.map'}:
+        if native and name in {'map', 'builtins.map', 'itertools.starmap'}:
             if isinstance(target, _BoundCallable) and target.producer_unproved:
                 raise AnalysisLimit('native map callable producer effects are unresolved; analysis is incomplete')
-            return self.map_value(node, state, inputs)
+            return self.map_value(node, state, inputs, unpacked=name == 'itertools.starmap')
+        if native and name in _ITERTOOLS_ADAPTERS:
+            return self.itertools_value(node, state, target, name, inputs)
         if native and name in {'len', 'builtins.len'} and len(node.args) == 1 and not node.keywords:
             references = self.expression_references.get(node.args[0], NO_REFERENCES)
             if (references and references <= self.native_map_sequences
@@ -6627,7 +6729,7 @@ class _Flow:
                 return CLEAN
         if native and name in {'str', 'builtins.str'} and len(node.args) == 1 and not node.keywords:
             choices = _binding_choices(self.expression_bindings.get(node.args[0]))
-            if choices and all(isinstance(value, _ZipIterator) and value.native_kind == 'map'
+            if choices and all(isinstance(value, _ZipIterator) and value.native_kind in {'map', 'starmap'}
                                for value in choices):
                 if not self.stdin_parser_stable(node, members={'str', '__str__', '__repr__'}):
                     raise AnalysisLimit('native map handle formatting identity is unresolved; analysis is incomplete')
@@ -6666,7 +6768,7 @@ class _Flow:
             return None
         deferred_lambdas = []
         for iterator in choices:
-            if isinstance(iterator, _ZipIterator) and iterator.native_kind == 'map' and not iterator.rows:
+            if isinstance(iterator, _ZipIterator) and iterator.native_kind in {'map', 'starmap'} and not iterator.rows:
                 constructor = self.engine.original_calls.get(iterator.mapper_call)
                 if (isinstance(constructor, ast.Call) and constructor.args
                         and isinstance(constructor.args[0], ast.Lambda)):
@@ -7240,6 +7342,13 @@ class _Flow:
             self.engine.budget.spend()
             if isinstance(expression, (ast.Tuple, ast.List)):
                 return all(inert(value) for value in expression.elts)
+            if isinstance(expression, ast.Call):
+                # The ordinary summary has already proved each native
+                # constructor. Nested lazy adapters retain inputs without
+                # executing their callbacks or releasing an opaque frame.
+                return (identity(expression.func) in _ITERTOOLS_ADAPTERS | {'zip', 'builtins.zip'}
+                        and all(inert(value) for value in expression.args)
+                        and not expression.keywords)
             return native(identity(expression))
 
         body = [statement for statement in function.body if not isinstance(statement, ast.Pass)
@@ -7482,7 +7591,7 @@ class _Flow:
             # binary stream, and bytes cannot consume a text stream.
             original_bindings = _binding_choices(binding)
             mapped = [value for value in original_bindings
-                      if isinstance(value, _ZipIterator) and (value.native_kind == 'map'
+                      if isinstance(value, _ZipIterator) and (value.native_kind in {'map', 'starmap'}
                           or value.native_kind == 'filter' and not value.repeating)]
             if mapped:
                 if len(mapped) != len(original_bindings):
@@ -9635,7 +9744,7 @@ class _Flow:
             if zipped is not None:
                 return zipped
             if (name.rsplit('.', 1)[-1] == 'join'
-                    and any(isinstance(value, _ZipIterator) and value.native_kind in {'filter', 'map'}
+                    and any(isinstance(value, _ZipIterator) and value.native_kind in {'filter', 'map', 'starmap'}
                             for expression in node.args
                             for value in _binding_choices(self.expression_bindings.get(expression)))):
                 # An exact native string/bytes join can consume filtered
@@ -14103,7 +14212,7 @@ class _Analysis:
                 # an invented standalone/framework entry into a foreign scope.
                 projections = [(self.tree, [(*key, fact) for key, fact in module.effects.items()])]
                 for function in self.functions:
-                    if self.generator_context_wrapper(function):
+                    if self.generator_context_wrapper(function) or function in module.native_lazy_callbacks:
                         continue  # Its effects already belong to each actual caller.
                     key = self.framework_summary_key(function)
                     scope_effects = (self.summaries[key].effects if isinstance(key, tuple)

@@ -101,7 +101,7 @@ if [[ "$UBS_KEEP_TEMP" == "1" ]]; then
   unset _ubs_arg
 fi
 
-UBS_VERSION="5.5.200"
+UBS_VERSION="5.5.201"
 # Installed releases prepare a complete, version-bound cache before publication.
 # This literal marker is parsed as data by the updater, never evaluated remotely.
 UBS_RELEASE_GENERATIONS=1
@@ -215,21 +215,21 @@ MODULE_PATH_TEMPLATE_LATEST="$REPO_RAW_LATEST/modules/ubs-%s.sh"
 
 # Known-good module digests (sha256) for supply-chain verification.
 declare -A MODULE_CHECKSUMS=(
-  [bash]='5cf541ced5f662794d8ec3090858d8ac0fe02d3f1b4a4964ae2134ef0c8f125f'
-  [cpp]='83c31656c43b4dded686874f88fd3ee739b66e8f6357098f7a9d6d85f8e03967'
-  [csharp]='f0e333235e72cc0bd31c0bc76ab5981b48821a7d3660be9d5d6efb36f5f0b856'
-  [elixir]='e381447cc87cbf4e5e2af10e861f2c3f333d5f2c37a4d6ff94cc3fcd77478d36'
-  [golang]='9392b53e83dea62be38f3380af55a311cf8a267448798ec049bc18b6b369b874'
-  [hcl]='5e6b04b4ef68a1bf55c86399bbd1749a6fa5fddaa0e4dd196d081430ead6ab8f'
-  [java]='ecf03e702c504d48c1fdb0a5a657a223da18973a475f96e07e09d0c552720c35'
-  [js]='af8058524dc79c5d31b41a754d409f98129494dcac75c1bc31cb1c73c01b0de2'
-  [kotlin]='7e4f9ead33d30e16ba76f1d6fb592a39ea8b66822a42579c952a199fa3836079'
-  [php]='3b61d9a3c92f4bfa621d403f47792d6cfd43228aef581bf4522167623726de1b'
-  [python]='1bef6e6c99854c094dc63b2dc37012a6d165331e233f87efc106165fa368f92d'
-  [ruby]='873f124d242347b3c8eab0f08ec5905c778b1b9f90299d8057abb58b6a2cc072'
-  [rust]='e618d67a1f82cde213144087fb238b8ebc7fd271f862cadfb2e4bd0276e06508'
-  [sql]='26ccabdf2de608cfcc0b50ee135de01c5f1c35cc72c14310fbbd23e05e410785'
-  [swift]='d1e3daf83cfe811475f277b166ebfe7063191038c84a24d0c1a0923c2ab6f16b'
+  [bash]='63cbfabfc138f7a91d4a69aeb7f519cf71826f1b300119386969c2cd53ccd886'
+  [cpp]='c76de868b97c04b0e89f4b40f33faa15553572917abb669af53a934acaa6ecf9'
+  [csharp]='023ad7e87e28ea2fdff9201d3970f534393cbedc7dc3e338f53e3184d26be0d8'
+  [elixir]='7f79c3f270f64a2655137b6c039fd7f0e37ee9c814514b42cf49a3df45930b54'
+  [golang]='b12c1fcbd10bb8669d274ead94df7bbb2c77ab454d8ece7231424f32845f68d3'
+  [hcl]='7680706686915f190e758d37204bbd3741d88de9d77e0ae5d9bcd909af0f1736'
+  [java]='7f394acc87a0a27f1e9bf0465ec62be7a889e25fb6e7e86d190c84fbead03aa5'
+  [js]='b6900831f87cd35ce0f5458626fa435c2d6879aa1cc6c0d75f7352405a783adc'
+  [kotlin]='79e1b4d185667df79f312a7a499a948b30ffe21ea3ba9ef3e9486896d6e70c80'
+  [php]='bca5e0fc952406307a9d83aa71327dd32c1cd861eefd3225c547972a7c1a2a2b'
+  [python]='c2f679386be61f9d3d79789f259b0cdfa7981f694674cd44705380a778160b4a'
+  [ruby]='7f714d89a6f28a995db58f7fc00fbf1fdf33a0a13f1135b729a60859c15b5176'
+  [rust]='64c12a364eca0a3189c75d140538369f5d38c051784efd1212c17757386b038b'
+  [sql]='430a003f903de0f159777bf66711ebd39a9b702bd6f8c4a18d327b1dd37c2029'
+  [swift]='da7ff501b01e35654d232e8c2fc44285593857e5bb0f9b74b62cdbae6d758122'
 )
 
 # Helper assets used by some modules (AST correlation and type narrowing).
@@ -337,7 +337,7 @@ declare -A HELPER_CHECKSUMS=(
   ['helpers/ubs_core/analyzers/taint_js.py']='d2d747ccfbb9790f132995390a9b5d52c2d30137a88adf96b03a8e7c1f672899'
   ['helpers/ubs_core/analyzers/taint_kotlin_sql.py']='c52803389df70d21da5479cf6094a81940c04258a697b131f9dcd2d3d97a20bd'
   ['helpers/ubs_core/analyzers/taint_php.py']='63a4788e772475f610e8e599eb626e8e5cf0b3838fbb2f5733cad9a11df1af0d'
-  ['helpers/ubs_core/analyzers/taint_py.py']='4ee6f047dfc7378955f34b8b4ac8b3278b5cf614ee948b27cd477b6ee64a39a2'
+  ['helpers/ubs_core/analyzers/taint_py.py']='9bddc916f85205e9b5e7044d2a6f972ee7e9dafc8afd4d9007d543053097a43c'
   ['helpers/ubs_core/analyzers/taint_ruby_traversal.py']='a6e4f536927b853097731bad99d9deba83f7ed62db46399b77ca3c1de6d7ee7a'
   ['helpers/ubs_core/analyzers/taint_ruby_url.py']='c7e98db31c900d364f427aa65bc2ff3bb62a8a28f05b7dd78357b6f6a51a7a84'
   ['helpers/ubs_core/analyzers/taint_rust.py']='920988d1dd05014915d79e22127535735db0dee0ae25448f57cab89451fb4987'
@@ -605,7 +605,7 @@ declare -A HELPER_CHECKSUMS=(
   ['helpers/ubs_core/swift_rules.py']='a832cfbaa194d08944d2cc18b4683eb0ddc78b845da8de77163cb6882d605826'
   ['helpers/ubs_core/swift_scan.py']='cb202aed0282902182b14c63023036907c800d4ea9485e8d8d82c1e6e9fba9b3'
   ['helpers/ubs_core/taint_flow.py']='b50925e0f4bf7263f41650a1274c208b5e2c2a994d7cdfd518fb26b3dd5251cf'
-  ['lib/ubs-common.sh']='98fa6b36c1a058885166a8214d107b7f1c6b4a5f3a688e7ea115b41aa23a4e0a'
+  ['lib/ubs-common.sh']='e686e9d4d0c736f4a459056aaeed43e72e7f6701a3e738acdb8f798856fa9e07'
 )
 
 # contract.json as shipped by earlier releases (sha256 -> first tag), kept out

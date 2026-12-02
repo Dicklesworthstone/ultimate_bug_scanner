@@ -9,7 +9,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT%2BOpenAI%2FAnthropic%20Rider-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
-[![Version](https://img.shields.io/badge/version-5.5.204-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
+[![Version](https://img.shields.io/badge/version-5.5.205-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
 
 <div align="center">
 
@@ -2907,6 +2907,19 @@ Unavailable, unreadable or oversized executables disable caching so the actual
 analysis can report its result or failure. Unchanged tools retain warm cache hits.
 
 #### Python call-chain analysis and work limits
+
+Python security dataflow follows ordinary local class construction, `__init__`,
+bound methods, scalar instance fields, and objects passed or returned through
+selected helpers. A saved bound method keeps its original receiver. Shared
+receivers remain shared across arguments and closure captures; separate
+allocations stay separate. These flows apply to command, SQL, XSS, evaluation
+and outbound-request sinks while preserving each sanitizer's sink domain.
+
+Instance fields use the existing conservative aggregate heap. Nested mutable
+field aliases, inheritance, custom allocation, descriptors, dynamic method
+replacement and opaque instance escapes remain explicitly incomplete. Custom
+finalizers do not receive an invented cleanup summary: unproved disposal is
+reported as partial, while independently established findings remain available.
 
 Python security category 7 reuses function summaries. When selected function
 bodies contain no nested function, lambda, or class definitions, it schedules

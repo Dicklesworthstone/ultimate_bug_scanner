@@ -248,6 +248,261 @@ class ClassCallableFlowTests(SourceTest):
                     ''', 'eval')
 
 
+class LocalInstanceTests(SourceTest):
+    """Ordinary objects retain selected methods and their actual receiver."""
+
+    def test_instance_arguments_and_constructors_reach_each_sink_domain(self):
+        for sink, kind in (('eval(code)', 'eval'), ('os.system(code)', 'command'),
+                           ('cursor.execute(code)', 'sql'), ('HttpResponse(code)', 'xss'),
+                           ('requests.get(code)', 'ssrf')):
+            for method, call in (('run', 'Service().run(input())'),
+                                 ('__init__', 'Service(input())')):
+                with self.subTest(sink=sink, method=method):
+                    self.assert_rules(f'import requests\nclass Service:\n    def {method}(self, code):\n'
+                                      f'        {sink}\n{call}\n', kind)
+
+    def test_saved_method_keeps_its_original_receiver(self):
+        definition = ('class Service:\n    def __init__(self, code):\n        self.code = code\n'
+                      '    def run(self):\n        eval(self.code)\n')
+        self.assert_rules(definition + "service = Service(input())\nrun = service.run\n"
+                          "service = Service('fixed')\nrun()\n", 'eval')
+        self.assert_rules(definition + "service = Service('fixed')\nrun = service.run\n"
+                          "service = Service(input())\nrun()\n")
+        self.assert_rules(definition + "service = Service(input())\nservice = Service('fixed')\nservice.run()\n")
+
+    def test_helpers_transport_instances_methods_and_returned_receivers(self):
+        definition = ('class Service:\n    def run(self, code):\n        eval(code)\n'
+                      '    def identity(self):\n        return self\n')
+        for helper, call in (
+            ('def invoke(service, code):\n    service.run(code)\n', 'invoke(Service(), input())'),
+            ('def invoke(callback, code):\n    callback(code)\n', 'invoke(Service().run, input())'),
+            ('def identity(value):\n    return value\n', 'identity(Service()).run(input())'),
+            ('def create():\n    return Service()\n', 'create().run(input())'),
+            ('def callback(service):\n    return service.run\n', 'callback(Service())(input())'),
+            ('', 'Service().identity().run(input())'),
+        ):
+            with self.subTest(call=call):
+                self.assert_rules(definition + helper + call + '\n', 'eval')
+
+    def test_initializer_fields_methods_and_alias_writes_share_heap(self):
+        definition = ('class Service:\n    def __init__(self, code):\n        self.code = code\n'
+                      '    def run(self):\n        eval(self.code)\n'
+                      '    def set(self, code):\n        self.code = code\n'
+                      '    def get(self):\n        return self.code\n')
+        for body in (
+            'Service(input()).run()',
+            'eval(Service(input()).get())',
+            "service = Service('fixed')\nalias = service\nalias.code = input()\nservice.run()",
+            "service = Service('fixed')\nservice.set(input())\nservice.run()",
+            "def fill(service, code):\n    service.set(code)\n"
+            "service = Service('fixed')\nfill(service, input())\nservice.run()",
+            "def create(code):\n    return Service(code)\ncreate(input()).run()",
+        ):
+            with self.subTest(body=body):
+                self.assert_rules(definition + body + '\n', 'eval')
+
+    def test_distinct_allocations_and_field_read_snapshots_stay_separate(self):
+        definition = ('class Box:\n    def __init__(self, code):\n        self.code = code\n'
+                      '    def get(self):\n        return self.code\n')
+        self.assert_rules(definition + "unsafe = Box(input())\nsafe = Box('fixed')\neval(safe.get())\n")
+        self.assert_rules(definition + "def create(code):\n    return Box(code)\n"
+                          "unsafe = create(input())\nsafe = create('fixed')\neval(safe.get())\n")
+        self.assert_rules(definition + "box = Box('fixed')\nsaved = box.code\n"
+                          "box.code = input()\neval(saved)\n")
+
+    def test_helper_parameter_and_callback_receiver_aliases(self):
+        definition = ('class Service:\n    def __init__(self):\n        self.code = "fixed"\n'
+                      '    def run(self):\n        eval(self.code)\n')
+        helper = 'def write(first, second):\n    first.code = input()\n    second.run()\n'
+        self.assert_rules(definition + helper + 'service = Service()\nwrite(service, service)\n', 'eval')
+        self.assert_rules(definition + helper + 'write(Service(), Service())\n')
+        helper = 'def write(first, callback):\n    first.code = input()\n    callback()\n'
+        self.assert_rules(definition + helper + 'service = Service()\nwrite(service, service.run)\n', 'eval')
+        self.assert_rules(definition + helper + 'write(Service(), Service().run)\n')
+
+    def test_closure_and_parameter_aliases_reach_the_original_receiver(self):
+        definition = ('class Box:\n    def __init__(self):\n        self.code = "fixed"\n'
+                      '    def run(self):\n        eval(self.code)\n')
+        for capture, invocation in (('', 'box.run()'), ('    callback = box.run\n', 'callback()')):
+            for argument, expected in (('box', ('eval',)), ('Box()', ())):
+                with self.subTest(callback=bool(capture), argument=argument):
+                    self.assert_rules(definition + 'def route():\n    box = Box()\n' + capture
+                        + '    def fill(other):\n        other.code = input()\n        ' + invocation
+                        + '\n    fill(' + argument + ')\nroute()\n', *expected)
+
+    def test_positional_only_receiver_keywords_belong_to_keyword_pack(self):
+        for method, call in (('__init__', 'Box(self=input())'), ('run', 'Box().run(self=input())')):
+            with self.subTest(method=method):
+                self.assert_rules(f'class Box:\n    def {method}(self, /, **kwargs):\n'
+                                  f'        eval(kwargs["self"])\n{call}\n', 'eval')
+        self.assert_rules('def run(value, /, **kwargs):\n    eval(kwargs["value"])\n'
+                          'run("fixed", value=input())\n', 'eval')
+        self.assert_rules('def run(value, /, **kwargs):\n    eval(value)\n'
+                          'run("fixed", value=input())\n')
+
+    def test_local_class_capture_native_descriptors_and_call_defaults(self):
+        # Separate class allocations can own different lexical cells. The
+        # ordinary instance marker intentionally grants no such identity.
+        with self.assertRaisesRegex(taint_py.AnalysisLimit, 'instance class lexical captures'):
+            self.scan('''
+                def create(code):
+                    class Service:
+                        def run(self):
+                            eval(code)
+                    return Service()
+                create(input()).run()
+            ''')
+        self.assert_rules('''
+            class Service:
+                @staticmethod
+                def run(code):
+                    eval(code)
+                @classmethod
+                def call(cls, code):
+                    cls.run(code)
+            Service().call(input())
+        ''', 'eval')
+        self.assert_rules('''
+            class Service:
+                def run(self, code='fixed', *, ignored=None):
+                    eval(code)
+            Service().run(ignored=input())
+        ''')
+        self.assert_rules('''
+            class Service:
+                def run(self, code, /):
+                    eval(code)
+            try:
+                Service().run(code=input())
+            except TypeError:
+                pass
+        ''')
+
+    def test_method_return_values_keep_sink_specific_sanitizers(self):
+        for sanitizer, sink, expected in (
+            ('html.escape', 'HttpResponse', ()), ('html.escape', 'eval', ('eval',)),
+            ('shlex.quote', 'os.system', ()), ('shlex.quote', 'cursor.execute', ('sql',)),
+        ):
+            with self.subTest(sanitizer=sanitizer, sink=sink):
+                self.assert_rules(f'class Service:\n    def clean(self, code):\n'
+                                  f'        return {sanitizer}(code)\n'
+                                  f'{sink}(Service().clean(input()))\n', *expected)
+        self.assert_rules("class Service:\n    def query(self, value):\n"
+                          "        cursor.execute('select * from t where k = ?', (value,))\n"
+                          "Service().query(input())\n")
+        self.assert_rules("class Service:\n    def clean(self, value):\n        return 'fixed'\n"
+                          "eval(Service().clean(input()))\n")
+
+    def test_argument_evaluation_keeps_the_captured_instance(self):
+        self.assert_rules('''
+            class Service:
+                def __init__(self, code):
+                    self.code = code
+                def run(self, ignored):
+                    eval(self.code)
+            service = Service(input())
+            def replace():
+                global service
+                service = Service('fixed')
+            service.run(replace())
+        ''', 'eval')
+
+    def test_constructor_and_method_exceptions_keep_ordered_effects(self):
+        self.assert_rules('''
+            class Service:
+                def __init__(self, code):
+                    eval(code)
+                    raise ValueError('stopped')
+                def run(self, code):
+                    eval(code)
+            Service(input()).run(input())
+        ''', 'eval')
+        self.assert_rules('''
+            class Service:
+                def fail(self, code):
+                    raise ValueError(code)
+            try:
+                Service().fail(input())
+            except ValueError as error:
+                eval(str(error))
+        ''', 'eval')
+        self.assert_rules('''
+            class Service:
+                def __init__(self, code):
+                    self.code = code
+                def fail(self):
+                    try:
+                        raise ValueError('stopped')
+                    finally:
+                        eval(self.code)
+            Service(input()).fail()
+        ''', 'eval')
+
+    def test_async_instance_methods_execute_when_awaited(self):
+        definition = 'class Service:\n    async def run(self, code):\n        eval(code)\n'
+        self.assert_rules(definition + 'Service().run(input())\n')
+        self.assert_rules(definition + 'asyncio.run(Service().run(input()))\n', 'eval')
+
+    def test_unsupported_instance_protocols_and_escapes_remain_explicit(self):
+        for source in (
+            'class Service(Base):\n    def run(self, code):\n        eval(code)\nService().run(input())',
+            'class Service(metaclass=Factory):\n    pass\nService()',
+            '@decorate\nclass Service:\n    pass\nService()',
+            'class Service:\n    def __new__(cls):\n        return other\nService()',
+            'class Service:\n    @property\n    def code(self):\n        return input()\neval(Service().code)',
+            'class Service:\n    def __getattribute__(self, name):\n        return other\nService().run(input())',
+            'class Service:\n    def __del__(self):\n        pass\nService().run(input())',
+            'class Service:\n    def run(self, code):\n        eval(code)\nservice = Service()\nservice.run = other\nservice.run(input())',
+            'class Service:\n    def run(self, code):\n        eval(code)\nservice = Service()\nService.run = other\nservice.run(input())',
+            'class Service:\n    def run(self, code):\n        eval(code)\nservice = Service()\nunknown(service)\nservice.run(input())',
+            'class Service:\n    def run(self, code):\n        eval(code)\nunknown(Service)\nService().run(input())',
+            'class Service:\n    def run(self, code):\n        eval(code)\nunknown(Service().run)',
+            'class Service:\n    def __init__(self, value):\n        self.value = value\nbox = []\nservice = Service(box)\nbox.append(input())\neval(service.value[0])',
+            'class Service:\n    def __init__(self):\n        return 1\nService()',
+        ):
+            with self.subTest(source=source), self.assertRaisesRegex(taint_py.AnalysisLimit, 'instance|constructor'):
+                self.scan(source)
+
+    def test_partial_instance_analysis_retains_independent_findings(self):
+        engine = taint_py._Analysis(ast.parse("eval(input())\nclass Service(Base):\n    pass\nService()\n"))
+        with self.assertRaises(taint_py.AnalysisLimit) as raised:
+            engine.analyze()
+        self.assertIn(('eval', 1, 1), {key[:3] for key in raised.exception.effects})
+
+    def test_unowned_custom_finalizers_keep_disposal_explicit(self):
+        definition = ("value = 'fixed'\nclass Box:\n    def __del__(self):\n"
+                      '        global value\n        value = input()\n')
+        for disposal in ('Box()\n', 'box = Box()\ndel box\n',
+                         'def ignore(value):\n    pass\nignore(Box())\n'):
+            with self.subTest(disposal=disposal), self.assertRaisesRegex(taint_py.AnalysisLimit, 'finalizer disposal'):
+                self.scan(definition + disposal + 'eval(value)\n')
+        self.assert_rules(definition + 'box = Box()\nalias = box\ndel alias\neval(value)\n')
+
+    def test_native_instance_witnesses(self):
+        """Execute ordinary CPython objects with harmless sink recorders."""
+        cases = {
+            'direct': "class Service:\n    def run(self, value):\n        record(value)\nService().run(source)",
+            'saved': "class Service:\n    def __init__(self, value):\n        self.value = value\n"
+                     "    def run(self):\n        record(self.value)\nservice = Service(source)\n"
+                     "run = service.run\nservice = Service('fixed')\nrun()",
+            'helper': "class Service:\n    def run(self, value):\n        record(value)\n"
+                      "def invoke(service, value):\n    service.run(value)\ninvoke(Service(), source)",
+            'constructor': "class Service:\n    def __init__(self, value):\n        record(value)\nService(source)",
+            'field-write': "class Service:\n    def __init__(self):\n        self.value = 'fixed'\n"
+                           "    def run(self):\n        record(self.value)\nservice = Service()\n"
+                           "alias = service\nalias.value = source\nservice.run()",
+            'constructor-raises': "class Service:\n    def __init__(self, value):\n        record(value)\n"
+                                  "        raise ValueError('stopped')\n    def run(self):\n        record('unreachable')\n"
+                                  "try:\n    Service(source).run()\nexcept ValueError:\n    pass",
+        }
+        for label, source in cases.items():
+            with self.subTest(case=label):
+                observed = []
+                exec(source, {'source': 'external-value', 'record': observed.append})
+                self.assertEqual(observed, ['external-value'], label)
+                print(f'[instance-native-{label}] PASS', flush=True)
+
+
 class EscapingClosureCellTests(SourceTest):
     """Escaped lexical cells stay live and separate from evaluated defaults."""
 
@@ -1238,6 +1493,69 @@ class BoundClassMethodFlowTests(SourceTest):
 
 @unittest.skipUnless(os.environ.get('UBS_TAINT_E2E') == '1', 'Set UBS_TAINT_E2E=1 for real CLI scans')
 class CallableCliTests(unittest.TestCase):
+    def test_local_instances_module_runner_formats_and_selection(self):
+        from test_taint_python_dataflow import RunnerIntegrationTests
+
+        definition = ('class Repository:\n    def __init__(self, query):\n        self.query = query\n'
+                      '    def execute(self):\n        cursor.execute(self.query)\n')
+        cases = (
+            ('field', definition + 'Repository(input()).execute()\n', [(5, 9)], False),
+            ('saved', definition + 'repository = Repository(input())\nexecute = repository.execute\n'
+             'repository = Repository("SELECT 1")\nexecute()\n', [(5, 9)], False),
+            ('constructor', 'class Repository:\n    def __init__(self, query):\n'
+             '        cursor.execute(query)\nRepository(input())\n', [(3, 9)], False),
+            ('clean', definition + 'Repository("SELECT 1").execute()\n', [], False),
+            ('partial', 'cursor.execute(input())\nclass Repository(Base):\n    pass\nRepository()\n',
+             [(1, 1)], True),
+        )
+        artifacts = ROOT / 'test-suite/artifacts/python-local-instance-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='formats-', dir=artifacts))
+        for name, source, expected, partial in cases:
+            project = scratch / name
+            project.mkdir()
+            target = project / 'view.py'
+            target.write_text(source, encoding='utf-8')
+            (project / 'unselected.py').write_text('cursor.execute(input())\n', encoding='utf-8')
+            for meta in (False, True):
+                for output in ('json', 'sarif'):
+                    with self.subTest(case=name, meta=meta, output=output):
+                        RunnerIntegrationTests.zip_public_report(self, target, project / f'{meta}-{output}',
+                            meta=meta, output=output, expected=expected, partial=partial, partial_label='instance')
+
+    def test_local_instances_cache_edits_suppression_and_partial_nonreuse(self):
+        from test_taint_python_dataflow import RunnerIntegrationTests
+
+        artifacts = ROOT / 'test-suite/artifacts/python-local-instance-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='cache-', dir=artifacts))
+        target = scratch / 'view.py'
+        definition = ('class Repository:\n    def __init__(self, query):\n        self.query = query\n'
+                      '    def execute(self):\n        cursor.execute(self.query)\n')
+        unsafe = definition + 'Repository(input()).execute()\n'
+        clean = definition + 'Repository("SELECT 1").execute()\n'
+        suppressed = (definition.replace('cursor.execute(self.query)',
+                        'cursor.execute(self.query)  # ubs:ignore[python.taint.sql]')
+                      + 'Repository(input()).execute()\n')
+        for index, (source, expected, hits) in enumerate((
+                (unsafe, [(5, 9)], 0), (unsafe, [(5, 9)], 1),
+                (clean, [], 0), (suppressed, [], 0))):
+            with self.subTest(index=index):
+                target.write_text(source, encoding='utf-8')
+                report = RunnerIntegrationTests.zip_public_report(self, target, scratch / f'cache-{index}',
+                    meta=True, output='json', expected=expected, cache=True, partial_label='instance')
+                self.assertEqual(report['profile']['cache_hits'], hits, report)
+        entries = set((scratch / 'cache').glob('*/files/**/*.json'))
+        self.assertTrue(entries, 'Complete ordinary instance scans must be reusable')
+        target.write_text('cursor.execute(input())\nclass Repository(Base):\n    pass\nRepository()\n',
+                          encoding='utf-8')
+        for index in range(2):
+            with self.subTest(partial=index):
+                RunnerIntegrationTests.zip_public_report(self, target, scratch / f'partial-{index}',
+                    meta=True, output='json', expected=[(1, 1)], partial=True, cache=True, partial_label='instance')
+                self.assertEqual(set((scratch / 'cache').glob('*/files/**/*.json')), entries,
+                                 'Incomplete instance analysis must not enter the completed cache')
+
     def test_settled_global_callable_is_visible_in_json_and_sarif(self):
         source = '''import os
 def harmless(value):

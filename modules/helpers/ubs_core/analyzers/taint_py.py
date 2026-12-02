@@ -11,7 +11,10 @@ conservative opaque-call behavior. Known callable aliases and builtin
 classmethod descriptors retain captured receivers through local summaries.
 Plain class-qualified static and unbound functions retain their callable
 identity across selected modules and helper calls. Class namespace mutations
-revoke those contracts; arbitrary descriptors and instance dispatch are opaque.
+revoke those contracts. Ordinary local instances retain constructor and bound
+method summaries; custom allocation, descriptors and dynamic dispatch remain
+explicitly incomplete. Instance fields use the existing aggregate heap, with
+scalar storage separated from unsupported nested object aliases.
 Mutable objects use a finite, field-insensitive heap: aliases share writes,
 and local call summaries propagate output-parameter and captured-object writes.
 Pending returns, raises, breaks and continues pass through cleanup before
@@ -514,6 +517,34 @@ class _BoundClassMethod:
     references: References
     receiver: Fact = CLEAN
     valid: bool = True
+
+
+@dataclass(frozen=True)
+class _BoundInstanceMethod(_BoundClassMethod):
+    """A selected function captures an ordinary instance, not its class."""
+
+
+@dataclass(frozen=True)
+class _LocalInstance:
+    """An ordinary local class with scalar data and proven method dispatch."""
+    owner: ast.ClassDef
+
+
+@dataclass(frozen=True)
+class _InstanceScalar:
+    """An immutable field value, without any native protocol/type authority."""
+
+
+@dataclass(frozen=True)
+class _OpaqueClass:
+    """Keep revoked class identity so construction cannot become opaque-clean."""
+    owner: ast.ClassDef
+
+
+@dataclass(frozen=True)
+class _OpaqueInstance:
+    """Default allocation proves no authority for custom object protocols."""
+    owner: ast.ClassDef
 
 
 @dataclass(frozen=True)
@@ -1344,8 +1375,10 @@ def _without_object_contract(binding):
             value = _ByteBuffer(format_safe=value.format_safe)
         if isinstance(value, _NativeSequence):
             value = _NativeSequence(None, False)
-        if isinstance(value, (_ArgumentVector, _LiteralMapping, _LiteralJoinInstance,
-                              _LiteralMethodInstance, _ProcessInput, ast.ClassDef)):
+        if isinstance(value, ast.ClassDef):
+            value = _OpaqueClass(value)
+        elif isinstance(value, (_ArgumentVector, _LiteralMapping, _LiteralJoinInstance,
+                                _LiteralMethodInstance, _ProcessInput)):
             value = None
         elif isinstance(value, _BoundCallable) and value.name == _LITERAL_MAPPING_GET:
             value = _BoundCallable('<object>.get', value.references, value.receiver,
@@ -2228,6 +2261,12 @@ class FunctionSummary:
     # obligation; a generic zip diagnostic cannot identify an unresolved filter.
     filter_parameters: frozenset[str] = frozenset()
     map_parameters: frozenset[str] = frozenset()
+    # Scalar-only instance storage must be checked at concrete call sites;
+    # a symbolic parameter cannot prove that later aliased writes are absent.
+    instance_field_parameters: frozenset[str] = frozenset()
+    # Unsupported construction must remain partial without hiding a later,
+    # more specific native-consumer ownership diagnostic or observed sink.
+    instance_errors: tuple[str, ...] = ()
     # A generic prepared-request helper must be revisited with native input
     # identities. Keep that obligation instead of inventing a clean Request.
     http_parameters: frozenset[str] = frozenset()
@@ -2279,7 +2318,7 @@ class _GlobalOverrides:
                                       _LiteralMapping, _NativeSequence, _ArgumentVector, _ProcessInput, _ByteBuffer,
                                       _StdinCallableIterator, _LiteralMethodInstance, _FunctionValue, _ClosureValue,
                                       ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.Constant,
-                                      _BoundClassMethod))
+                                      _BoundClassMethod, _LocalInstance, _OpaqueClass))
                    for value in (*_binding_choices(binding), *_binding_choices(nominal)))
 
 
@@ -2415,6 +2454,8 @@ class _Flow:
         # through branches and until this flow ends, including after del.
         self.filter_capture_cells = set()
         self.map_parameters = set()
+        self.instance_field_parameters = set()
+        self.instance_errors = set()
         self.http_parameters = set()
         self.generator_predicate_parameters = set()
         self.generator_predicate_incomplete = False
@@ -2835,6 +2876,8 @@ class _Flow:
     def escape_literal_mapping(self, binding, references, state):
         """Heap aggregates do not retain these finite object contracts."""
         for value in _binding_choices(binding):
+            if isinstance(value, (_LocalInstance, _BoundInstanceMethod)):
+                raise AnalysisLimit('local instance storage or opaque escape is unresolved; analysis is incomplete')
             if _http_contract(value):
                 raise AnalysisLimit('HTTP client storage or escape is unresolved; analysis is incomplete')
             name = (value if isinstance(value, str) else value.name
@@ -3437,6 +3480,139 @@ class _Flow:
         selected = members.get(method.name)
         selected = selected.function if isinstance(selected, _FunctionValue) else selected
         return _LiteralMethodInstance(target, method) if selected is method else None
+
+    def instance_members(self, owner, state):
+        """Prove ordinary allocation and stable dispatch, without an MRO.
+
+        Data-field writes are separate from namespace/descriptor writes. The
+        latter cannot retain authority through the aggregate value heap.
+        Reflection and callable metadata replacement also revoke this bounded
+        contract, including aliases in selected peer modules.
+        """
+        self.engine.budget.spend()
+        if (owner not in self.engine.parents or not self.engine.plain_class(owner, _State())
+                or {owner, '@global:' + owner.name, '@free:' + owner.name} & state.mutated):
+            raise AnalysisLimit('local instance class construction or mutation is unresolved; analysis is incomplete')
+        members = self.engine.class_members.get(owner, {})
+        if self.engine.reads is not None:
+            self.engine.reads[('class_members', owner)] = members
+        methods = set()
+        for statement in owner.body:
+            if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                member = members.get(statement.name)
+                member = member.function if isinstance(member, _ClassMethodDescriptor) else member
+                if isinstance(member, _ClosureValue):
+                    raise AnalysisLimit('local instance class lexical captures need allocation identity; analysis is incomplete')
+                function = member.function if isinstance(member, (_FunctionValue, _ClosureValue)) else member
+                if function is not statement or statement.name.startswith('__') and statement.name != '__init__':
+                    raise AnalysisLimit('local instance descriptor or special method is unresolved; analysis is incomplete')
+                methods.add(statement.name)
+                if statement.name == '__init__' and (
+                        statement.decorator_list or isinstance(statement, ast.AsyncFunctionDef)
+                        or statement in self.engine.generators or any(
+                            isinstance(node, ast.Return) and node.value is not None and not (
+                                isinstance(node.value, ast.Constant) and node.value.value is None)
+                            for node in _scope_nodes(statement))):
+                    raise AnalysisLimit('local instance constructor return protocol is unresolved; analysis is incomplete')
+            elif isinstance(statement, (ast.Assign, ast.AnnAssign)):
+                value = statement.value
+                names = (statement.targets if isinstance(statement, ast.Assign) else [statement.target])
+                if (value is not None and not (isinstance(value, ast.Constant)
+                        and type(value.value) in {str, bytes, int, float, complex, bool, type(None)})
+                        or any(name.id.startswith('__') for name in names)):
+                    raise AnalysisLimit('local instance class data is not scalar; analysis is incomplete')
+        if any(engine.generator_builtin_reflection or engine.generator_namespace_exposed
+               or engine.generator_frame_exposed
+               or engine.generator_attribute_writes & (methods | {
+                   '__class__', '__bases__', '__code__', '__defaults__', '__kwdefaults__', '__closure__',
+                   '__getattribute__', '__getattr__', '__setattr__', '__delattr__', '__new__', '__del__'})
+               for engine in self.engine.generator_peers):
+            raise AnalysisLimit('local instance dynamic dispatch or namespace replacement is unresolved; analysis is incomplete')
+        for binding in state.bindings.values():
+            self.engine.budget.spend()
+            if any(isinstance(value, _OpaqueClass) and value.owner is owner for value in _binding_choices(binding)):
+                raise AnalysisLimit('local instance class escaped or changed; analysis is incomplete')
+        return members
+
+    def instance_field(self, binding):
+        """An aggregate object heap cannot preserve nested mutable aliases."""
+        self.require_value(binding)
+        for value in _binding_choices(binding):
+            self.engine.budget.spend()
+            if isinstance(value, _SymbolicValue):
+                self.instance_field_parameters.add(value.parameter)
+            elif not (isinstance(value, (_LiteralString, _GeneratorString, _InstanceScalar))
+                      or isinstance(value, ast.Constant)
+                      and type(value.value) in {str, bytes, int, float, complex, bool, type(None)}):
+                raise AnalysisLimit('local instance field requires scalar value identity; analysis is incomplete')
+
+    def instance_disposal(self, binding, references, state, *, excluded=(), retained=NO_REFERENCES):
+        """Do not certify an unowned custom finalizer's observable effects.
+
+        A borrowed argument or another live alias retains its owner. Explicit
+        disposal and discarded call results have no such proof;
+        record partial analysis without suppressing later findings.
+        """
+        if not any(isinstance(value, _OpaqueInstance) and any(
+                isinstance(method, ast.FunctionDef) and method.name == '__del__'
+                for method in value.owner.body) for value in _binding_choices(binding)):
+            return
+        if references and references <= retained:
+            return
+        for name, refs in state.references.items():
+            self.engine.budget.spend()
+            if name not in excluded and references and references <= refs:
+                return
+        self.instance_errors.add('local instance finalizer disposal requires lifetime analysis; analysis is incomplete')
+
+    def local_instance(self, node, owner, state, inputs):
+        try:
+            members = self.instance_members(owner, state)
+        except AnalysisLimit as error:
+            # A class with only non-constructor special methods still uses
+            # native default allocation. Preserve the existing opaque value
+            # for independently proved retention/consumer behavior; granting
+            # instance dispatch or flagging allocation as a protocol call
+            # would both misrepresent what actually executes here.
+            default_allocation = (owner in self.engine.parents
+                and self.engine.plain_class(owner, _State())
+                and not {owner, '@global:' + owner.name, '@free:' + owner.name} & state.mutated
+                and all(isinstance(statement, ast.Pass)
+                    or isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant)
+                    or isinstance(statement, ast.FunctionDef) and statement.name.startswith('__')
+                    and statement.name not in {'__init__', '__new__'} and not statement.decorator_list
+                    for statement in owner.body)
+                and not any(engine.generator_builtin_reflection or engine.generator_namespace_exposed
+                    or engine.generator_attribute_writes & {'__init__', '__new__', '__bases__', '__class__', '__del__'}
+                    for engine in self.engine.generator_peers))
+            if default_allocation:
+                if node.args or node.keywords:
+                    self.pending.append(_Completion('raise', state.copy(), exception_type='TypeError'))
+                    state.reachable = False
+                    return CLEAN
+                self.expression_bindings[node] = _OpaqueInstance(owner)
+                self.expression_references[node] = frozenset({node})
+                self.possible_exception(state)
+                return CLEAN
+            self.instance_errors.add(str(error))
+            return self.invoke(node, state, _CallTarget(None), inputs)
+        initializer = members.get('__init__')
+        references = frozenset({node})
+        if initializer is None:
+            if node.args or node.keywords:
+                # Native object.__init__ rejects arguments before an instance
+                # is available to any following method or assignment.
+                self.pending.append(_Completion('raise', state.copy(), exception_type='TypeError'))
+                state.reachable = False
+                return CLEAN
+        else:
+            self.invoke(node, state, _CallTarget(_BoundInstanceMethod(initializer, owner, references)), inputs)
+            if not state.reachable:
+                return CLEAN
+        self.expression_bindings[node] = _LocalInstance(owner)
+        self.expression_references[node] = references
+        self.possible_exception(state)
+        return join_facts(*(state.heap.get(reference, CLEAN) for reference in references))
 
     def discarded_generator_argument(self, node, state):
         """Prove this evaluated local consumer never observes the lazy argument.
@@ -4911,10 +5087,10 @@ class _Flow:
                 value = _ClosureValue(self.map_cell_bindings(value.value, map_ref, memo, map_objects=map_objects),
                                       tuple((name, map_ref(ref)) for name, ref in value.cells))
             elif isinstance(value, _BoundClassMethod):
-                value = _BoundClassMethod(self.map_cell_bindings(value.function, map_ref, memo,
-                                                                map_objects=map_objects), value.owner,
-                                          map_objects(value.references) if map_objects else value.references,
-                                          value.receiver, value.valid)
+                value = type(value)(self.map_cell_bindings(value.function, map_ref, memo,
+                                                          map_objects=map_objects), value.owner,
+                                    map_objects(value.references) if map_objects else value.references,
+                                    value.receiver, value.valid)
             elif isinstance(value, _BoundCallable) and map_objects is not None:
                 value = _BoundCallable(value.name, map_objects(value.references), value.receiver,
                                        value.namespace_proven, value.producer_unproved, value.receiver_binding)
@@ -5200,6 +5376,21 @@ class _Flow:
                 if isinstance(target, ast.Subscript):
                     self.expr(target.slice, state)
             namespace = self.expression_bindings.get(target.value)
+            if any(isinstance(choice, _OpaqueInstance) for choice in _binding_choices(namespace)):
+                raise AnalysisLimit('local instance custom attribute mutation is unresolved; analysis is incomplete')
+            instances = [choice for choice in _binding_choices(namespace) if isinstance(choice, _LocalInstance)]
+            if instances:
+                if (not isinstance(target, ast.Attribute) or deleting
+                        or len(instances) != len(_binding_choices(namespace))):
+                    raise AnalysisLimit('local instance data mutation protocol is unresolved; analysis is incomplete')
+                for instance in instances:
+                    members = self.instance_members(instance.owner, state)
+                    member = members.get(target.attr)
+                    if (target.attr.startswith('__') or isinstance(member, (
+                            _ClassMethodDescriptor, _FunctionValue, _ClosureValue,
+                            ast.FunctionDef, ast.AsyncFunctionDef))):
+                        raise AnalysisLimit('local instance method replacement is unresolved; analysis is incomplete')
+                self.instance_field(self.expression_bindings.get(value))
             if any(_http_contract(choice) for choice in _binding_choices(namespace)):
                 # A native base setter does not rewrite already-built Requests.
                 # Keep its client invalidated for subsequent client operations,
@@ -7967,9 +8158,10 @@ class _Flow:
         positions = self.call_positions(node, arguments, state)
         arguments = [fact for _expression, fact, _binding, _refs in positions]
         positional = [arg.arg for arg in (*function.args.posonlyargs, *function.args.args)]
+        positional_only = {arg.arg for arg in function.args.posonlyargs}
         bound = {name: fact for name, fact in zip(positional, arguments)}
         for name, fact in keywords.items():
-            if name is not None:
+            if name is not None and name not in positional_only:
                 bound[name] = fact
         defaults = dict(zip(positional[-len(function.args.defaults):], function.args.defaults)) if function.args.defaults else {}
         defaults.update((arg.arg, default) for arg, default in zip(function.args.kwonlyargs, function.args.kw_defaults)
@@ -7992,7 +8184,7 @@ class _Flow:
         if function.args.vararg:
             bound[function.args.vararg.arg] = join_facts(*arguments[len(positional):], expanded)
         if function.args.kwarg:
-            accepted = set(positional) | {arg.arg for arg in function.args.kwonlyargs}
+            accepted = {arg.arg for arg in (*function.args.args, *function.args.kwonlyargs)}
             bound[function.args.kwarg.arg] = join_facts(*(fact for name, fact in keywords.items() if name not in accepted))
         captured = self.closure_environment(function, state, closure)
         for name in self.engine.closures.get(function, ()):
@@ -8011,7 +8203,7 @@ class _Flow:
         object identity. Unknown expansion is conservatively a may-alias set.
         """
         positional = [arg.arg for arg in (*function.args.posonlyargs, *function.args.args)]
-        accepted = set(positional) | {arg.arg for arg in function.args.kwonlyargs}
+        accepted = {arg.arg for arg in (*function.args.args, *function.args.kwonlyargs)}
         positions = self.call_positions(node, state=state)
         bound = {name: item[3] for name, item in zip(positional, positions)}
         for name, expression in keyword_nodes.items():
@@ -8047,6 +8239,7 @@ class _Flow:
     def bind_values(self, function, node, arguments, keyword_nodes, state, globals_snapshot=None, captured_defaults=None,
                     closure=None):
         positional = [arg.arg for arg in (*function.args.posonlyargs, *function.args.args)]
+        positional_only = {arg.arg for arg in function.args.posonlyargs}
         positions = self.call_positions(node, arguments, state)
         bound = {name: item[2] for name, item in zip(positional, positions)}
         expanded = any(isinstance(item[0], ast.Starred) for item in positions)
@@ -8082,7 +8275,7 @@ class _Flow:
                 bound[function.args.vararg.arg] = (
                     None if expanded and positional else _ArgumentVector(tuple(operands), tuple(element_references)))
         bound.update((name, self.expression_bindings.get(value)) for name, value in keyword_nodes.items()
-                     if name is not None)
+                     if name is not None and name not in positional_only)
         defaults = (captured_defaults.values if captured_defaults is not None
                     else self.definition_table('default_bindings', function).items())
         for name, value in defaults:
@@ -8152,8 +8345,9 @@ class _Flow:
                                                                   for ref in value.references)))
                     refs.append(value.references)
                     if isinstance(value, _BoundClassMethod):
-                        value = _BoundClassMethod(value.function, value.owner, value.references, value.receiver,
-                                                  value.valid and not bool(value.references & state.mutated))
+                        value = type(value)(value.function, value.owner, value.references, value.receiver,
+                                            value.valid and (isinstance(value, _BoundInstanceMethod)
+                                                             or not bool(value.references & state.mutated)))
                     elif value.name == _LITERAL_MAPPING_GET and value.references & state.mutated:
                         value = _BoundCallable('<object>.get', value.references, value.receiver,
                                                producer_unproved=value.producer_unproved)
@@ -8163,6 +8357,44 @@ class _Flow:
                 bound[slot] = join_facts(*receivers)
                 references[slot] = frozenset().union(*refs)
                 values[name] = _join_bindings(*choices)
+
+    def instance_alias_context(self, function, values, references, candidate_keys=None):
+        """Canonical parameter alias groups, never concrete heap/context keys.
+
+        A write through one argument must reach another argument or saved
+        method bound to that same instance. Distinct allocations remain
+        distinct. Only names of the callee's finite input slots distinguish
+        summaries; allocation ASTs and concrete source facts stay outside.
+        """
+        owners, by_reference = {}, {}
+
+        def root(name):
+            while owners[name] != name:
+                name = owners[name]
+            return name
+
+        used = self.engine.owner(function).used_names[function]
+        items = ((name, values.get(name)) for name in dict.fromkeys(candidate_keys)) if candidate_keys is not None else values.items()
+        for name, binding in items:
+            if (name.startswith('@global:') and name[8:] not in used
+                    or name.startswith(('@default:', '@instance-'))):
+                continue
+            for value in _binding_choices(binding):
+                slot = name if isinstance(value, _LocalInstance) else '@method:' + name
+                refs = (references.get(name, NO_REFERENCES) if isinstance(value, _LocalInstance)
+                        else value.references if isinstance(value, _BoundInstanceMethod) else NO_REFERENCES)
+                if not refs:
+                    continue
+                owners.setdefault(slot, slot)
+                for reference in refs:
+                    self.engine.budget.spend()
+                    previous = by_reference.setdefault(reference, slot)
+                    first, second = sorted((root(previous), root(slot)))
+                    owners[second] = first
+        groups = {}
+        for name in owners:
+            groups.setdefault(root(name), []).append(name)
+        return tuple(sorted(tuple(sorted(group)) for group in groups.values() if len(group) > 1))
 
     def bind_function_defaults(self, bound, references, values, state, candidate_keys=None,
                                *, function=None, summary=None):
@@ -8440,8 +8672,8 @@ class _Flow:
                     for ref in target.references))
                 function = self.substitute_binding(target.function, bound, references, node, call_name,
                                                    values, substitute=substitute, cells=cells)
-                choices.append(_BoundClassMethod(function, target.owner, actual,
-                                                 substitute(target.receiver), target.valid))
+                choices.append(type(target)(function, target.owner, actual,
+                                            substitute(target.receiver), target.valid))
             elif isinstance(target, (_DeferredCall, _FunctionValue)):
                 arguments = tuple((name, substitute(fact))
                                   for name, fact in target.arguments)
@@ -8884,6 +9116,18 @@ class _Flow:
         state.replace(_join_states(*branches))
         self.expression_references[node] = frozenset().union(*references)
         self.expression_bindings[node] = _join_bindings(*bindings)
+        parent = self.engine.parents.get(original)
+        final_module_call = (isinstance(parent, ast.Expr)
+                             and self.engine.tree.body and self.engine.tree.body[-1] is parent
+                             and (self.engine.project is None or len(self.engine.project.sources) == 1))
+        if state.reachable and not final_module_call:
+            # A final module call has no following analyzed continuation.
+            # Otherwise, temporary arguments released after the call can
+            # affect subsequent source/sink flow even when its result is None.
+            for expression in (*node.args, *keyword_nodes.values()):
+                self.instance_disposal(self.expression_bindings.get(expression),
+                    self.expression_references.get(expression, NO_REFERENCES), state,
+                    retained=self.expression_references[node])
         if original is not node:
             # Parent expressions, await/yield-from and for loops refer to the
             # source AST, not the normalized call-site view used for binding.
@@ -9525,6 +9769,9 @@ class _Flow:
             return CLEAN
         if native_name == 'httpx.URL':
             raise AnalysisLimit('HTTPX URL object construction is unmodeled; analysis is incomplete')
+        if isinstance(target, _OpaqueClass):
+            self.instance_errors.add('local instance constructor class identity was revoked; analysis is incomplete')
+            return self.invoke(node, state, _CallTarget(None), inputs)
         if isinstance(target, ast.ClassDef):
             instance = self.literal_join_instance(node, target, state)
             if instance is None:
@@ -9534,6 +9781,7 @@ class _Flow:
                 self.expression_references[node] = frozenset({node, target})
                 self.possible_exception(state)
                 return CLEAN
+            return self.local_instance(node, target, state, inputs)
         sequence = self.native_string_sequence(node, target, state)
         if sequence is not None:
             self.expression_bindings[node] = sequence
@@ -9655,6 +9903,8 @@ class _Flow:
                    for value in _binding_choices(self.expression_bindings.get(expression))):
                 raise AnalysisLimit('globals mapping passed to a callable; analysis is incomplete')
         if isinstance(target, _BoundClassMethod):
+            if isinstance(target, _BoundInstanceMethod):
+                self.instance_members(target.owner, state)
             function = target.function.function if isinstance(target.function, (_ClosureValue, _FunctionValue)) else target.function
             signature = function.args
             positional = [arg.arg for arg in (*signature.posonlyargs, *signature.args)]
@@ -9674,6 +9924,10 @@ class _Flow:
                 definite_mismatch |= any(arg.arg not in named for arg, default
                                          in zip(signature.kwonlyargs, signature.kw_defaults) if default is None)
             if definite_mismatch:
+                if isinstance(target, _BoundInstanceMethod):
+                    self.pending.append(_Completion('raise', state.copy(), exception_type='TypeError'))
+                    state.reachable = False
+                    return CLEAN
                 # An unbindable invocation does not establish the callee's
                 # clean-return contract. Retain the ordinary opaque-call
                 # provenance rather than binding arguments to wrong slots.
@@ -9694,7 +9948,9 @@ class _Flow:
             value = join_facts(target.receiver, *(state.heap.get(ref, CLEAN) for ref in refs))
             self.expression_facts[implicit] = value
             self.expression_references[implicit] = refs
-            self.expression_bindings[implicit] = (target.owner if target.valid and not refs & state.mutated else None)
+            self.expression_bindings[implicit] = (
+                _LocalInstance(target.owner) if isinstance(target, _BoundInstanceMethod)
+                else target.owner if target.valid and not refs & state.mutated else None)
             result = self.invoke(call, state, _CallTarget(target.function),
                                  _CallInputs([value, *arguments], keywords, keyword_nodes))
             for table in (self.expression_bindings, self.expression_references,
@@ -9954,10 +10210,23 @@ class _Flow:
                 return CLEAN
             overrides = _GlobalOverrides(owner, values, summary_keys,
                                          self.context_globals if owner is self.engine else ())
+            aliases = self.instance_alias_context(function, values, references, summary_keys)
+            if aliases:
+                values['@instance-aliases'] = aliases
+                if summary_keys is not None:
+                    summary_keys = (*summary_keys, '@instance-aliases')
             prepared = []
 
             def cell_context(required):
                 result = self.prepare_cell_context(function, closure, values, state, summary_keys, required)
+                contextual, keys, cell_map, cell_bound, cell_refs, cell_values = result
+                aliases = self.instance_alias_context(function, {**contextual, **cell_values},
+                                                       {**references, **cell_refs},
+                                                       (*keys, *cell_values) if keys is not None else None)
+                if aliases:
+                    contextual = {**contextual, '@instance-aliases': aliases}
+                    keys = (*keys, '@instance-aliases') if keys is not None else None
+                    result = contextual, keys, cell_map, cell_bound, cell_refs, cell_values
                 prepared[:] = [result]
                 return result[:2]
 
@@ -9975,6 +10244,7 @@ class _Flow:
                     receiver_keys = set(receiver_keys) | cell_keys
             self.engine.budget.spend(len(summary.capture_globals))
             self.capture_globals.update(summary.capture_globals)
+            self.instance_errors.update(summary.instance_errors)
             captured_keys = self.bind_function_defaults(bound, references, values, state, receiver_keys,
                                                         function=function, summary=summary)
             vector_keys = (None if summary_keys is None else
@@ -10026,6 +10296,8 @@ class _Flow:
                 else:
                     raise AnalysisLimit('native map helper requires proven iterator and callback inputs; '
                                         'analysis is incomplete')
+            for name in summary.instance_field_parameters:
+                self.instance_field(values.get(name))
             predicate_incomplete = summary.generator_predicate_incomplete
             for name in summary.generator_predicate_parameters:
                 choices = _binding_choices(values.get(name))
@@ -10535,7 +10807,8 @@ class _Flow:
                                   and node.id not in self.context_globals)
                 identity = (str, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda,
                             ast.ClassDef, _FunctionValue, _ClosureValue, _BoundCallable,
-                            _BoundClassMethod, _ModuleBinding, _ArgumentVector, _LiteralString, _GeneratorString,
+                            _BoundClassMethod, _LocalInstance, _OpaqueClass, _ModuleBinding,
+                            _ArgumentVector, _LiteralString, _GeneratorString,
                             _UnprovedProducer, _LiteralMapping, _NativeSequence, _NativeRange, _LiteralJoinInstance, _LiteralMethodInstance,
                             _ProcessInput, _StdinCallableIterator, _ZipIterator, _ByteBuffer, ast.Constant)
                 if (not nominal_helper and any(isinstance(value, identity)
@@ -10769,6 +11042,33 @@ class _Flow:
                 if isinstance(base, _LiteralMapping) and node.attr == 'get':
                     candidates.append(_BoundCallable(_LITERAL_MAPPING_GET, receiver_refs, receiver_fact,
                                                       True, receiver_binding=base))
+                    continue
+                if isinstance(base, _OpaqueInstance):
+                    raise AnalysisLimit('local instance custom attribute dispatch is unresolved; analysis is incomplete')
+                if isinstance(base, (_OpaqueClass, _BoundInstanceMethod)):
+                    if isinstance(base, _BoundInstanceMethod):
+                        raise AnalysisLimit('local instance method metadata access is unresolved; analysis is incomplete')
+                    candidates.append(None)
+                    continue
+                if isinstance(base, _LocalInstance):
+                    members = self.instance_members(base.owner, state)
+                    member = members.get(node.attr)
+                    function = member.function if isinstance(member, (_ClosureValue, _FunctionValue)) else member
+                    if isinstance(member, _ClassMethodDescriptor):
+                        candidates.append(_BoundClassMethod(member.function, base.owner,
+                                                            frozenset({base.owner})))
+                    elif isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        candidates.append(member if function.decorator_list else
+                                          _BoundInstanceMethod(member, base.owner, receiver_refs, receiver_fact))
+                    else:
+                        parent = self.engine.parents.get(node)
+                        if (node.attr.startswith('__') or isinstance(parent, ast.Call) and parent.func is node):
+                            raise AnalysisLimit('local instance dynamic member dispatch is unresolved; analysis is incomplete')
+                        # Proven fields contain immutable scalar data. Reading
+                        # one snapshots its facts; subsequent writes through
+                        # the instance must not taint this old scalar alias.
+                        candidates.append(_InstanceScalar())
+                        self.expression_references[node] = NO_REFERENCES
                     continue
                 if isinstance(base, ast.ClassDef):
                     members = self.engine.class_members.get(base, {})
@@ -11853,6 +12153,8 @@ class _Flow:
                 return None
         elif isinstance(node, ast.Expr):
             self.expr(node.value, state)
+            self.instance_disposal(self.expression_bindings.get(node.value),
+                                   self.expression_references.get(node.value, NO_REFERENCES), state)
         elif isinstance(node, ast.Return):
             value = self.expr(node.value, state)
             if not state.reachable:
@@ -11909,6 +12211,9 @@ class _Flow:
         elif isinstance(node, ast.Delete):
             for target in node.targets:
                 if isinstance(target, ast.Name):
+                    self.instance_disposal(state.bindings.get(target.id),
+                                           state.references.get(target.id, NO_REFERENCES), state,
+                                           excluded={target.id})
                     self.write_name(state, target.id, CLEAN, None, bound=False)
                 elif isinstance(target, (ast.Subscript, ast.Attribute)):
                     self.assign(target, CLEAN, state, deleting=True)
@@ -12071,6 +12376,8 @@ class _Flow:
             zip_parameters=frozenset(self.zip_parameters),
             filter_parameters=frozenset(self.filter_parameters),
             map_parameters=frozenset(self.map_parameters),
+            instance_field_parameters=frozenset(self.instance_field_parameters),
+            instance_errors=tuple(sorted(self.instance_errors)),
             http_parameters=frozenset(self.http_parameters),
             generator_predicate_parameters=frozenset(self.generator_predicate_parameters),
             generator_predicate_incomplete=self.generator_predicate_incomplete,
@@ -12499,8 +12806,8 @@ class _Analysis:
         self.class_globals = tuple(
             f'@global:{name}'
             for name in self.global_names
-            if isinstance(bindings.get(name), (frozenset, ast.ClassDef, _BoundClassMethod))
-            and any(isinstance(v, (ast.ClassDef, _BoundClassMethod))
+            if isinstance(bindings.get(name), (frozenset, ast.ClassDef, _OpaqueClass, _LocalInstance, _BoundClassMethod))
+            and any(isinstance(v, (ast.ClassDef, _OpaqueClass, _LocalInstance, _BoundClassMethod))
                     for v in _binding_choices(bindings.get(name)))
         )
 
@@ -13371,7 +13678,7 @@ class _Analysis:
                 function = (self.callable_context(name, value.function, captured=captured,
                                                   value_parameters=value_parameters)
                             if isinstance(value, _BoundClassMethod) else None)
-                value = (_BoundClassMethod(function, value.owner, frozenset({slot}), symbolic, value.valid)
+                value = (type(value)(function, value.owner, frozenset({slot}), symbolic, value.valid)
                          if isinstance(value, _BoundClassMethod)
                          else _BoundCallable(qualified, frozenset({slot}), symbolic,
                                              value.namespace_proven, value.producer_unproved, value.receiver_binding))
@@ -13408,7 +13715,10 @@ class _Analysis:
                 # Partial captures may retain exact scalar options such as
                 # shell=False. Their source AST identities are finite.
                 pass
-            elif not isinstance(value, (str, _LiteralMapping, _ProcessInput, _CsvReader, _StdinCallableIterator, _ZipCursor, _ByteBuffer, ast.FunctionDef, ast.AsyncFunctionDef,
+            elif isinstance(value, _InstanceScalar) and (captured or name in value_parameters):
+                pass
+            elif not isinstance(value, (str, _LocalInstance, _OpaqueClass, _OpaqueInstance, _LiteralMapping,
+                                        _ProcessInput, _CsvReader, _StdinCallableIterator, _ZipCursor, _ByteBuffer, ast.FunctionDef, ast.AsyncFunctionDef,
                                         ast.Lambda, ast.ClassDef)):
                 value = _SymbolicValue(name) if captured else None
             choices.append(value)
@@ -13477,6 +13787,10 @@ class _Analysis:
                                   if module is owner.tree and name in owner.namespace_read_names)
         items = ((name, values.get(name)) for name in dict.fromkeys(candidate_keys)) if candidate_keys is not None else values.items()
         for name, binding in items:
+            if name == '@instance-aliases':
+                if binding:
+                    context.append((name, binding))
+                continue
             if name.startswith('@default:'):
                 continue  # Captures are carried by the enclosing callback identity.
             if name.startswith('@presence:'):
@@ -13513,7 +13827,8 @@ class _Analysis:
                         and _same_witness(binding, nominal)):
                     continue
                 if (binding is nominal
-                        and not isinstance(binding, (frozenset, _BoundCallable, _BoundClassMethod, _FunctionValue, _ClosureValue,
+                        and not isinstance(binding, (frozenset, _BoundCallable, _BoundClassMethod,
+                                                     _LocalInstance, _OpaqueClass, _FunctionValue, _ClosureValue,
                                                      _ArgumentVector, _LiteralString, _GeneratorString, _NativeSequence, _UnprovedProducer,
                                                      _LiteralMapping, _ProcessInput, _CsvReader, _StdinCallableIterator, _ZipIterator, _ByteBuffer))
                         and not explicit_override
@@ -13526,7 +13841,8 @@ class _Analysis:
                     continue
                 if not explicit_override and not any(
                         isinstance(value, (str, ast.FunctionDef, ast.AsyncFunctionDef,
-                                           ast.Lambda, ast.ClassDef, _BoundCallable, _BoundClassMethod, _FunctionValue, _ClosureValue,
+                                           ast.Lambda, ast.ClassDef, _BoundCallable, _BoundClassMethod,
+                                           _LocalInstance, _OpaqueClass, _FunctionValue, _ClosureValue,
                                            _ArgumentVector, _LiteralString, _GeneratorString, _NativeSequence, _UnprovedProducer,
                                            _LiteralMapping, _ProcessInput, _CsvReader, _StdinCallableIterator, _ZipIterator, _ByteBuffer, ast.Constant))
                         for value in (*_binding_choices(binding), *_binding_choices(nominal))):
@@ -13634,7 +13950,11 @@ class _Analysis:
             if context:
                 ctx_globals = []
                 cell_graph = None
+                instance_aliases = ()
                 for name, binding in context:
+                    if name == '@instance-aliases':
+                        instance_aliases = binding
+                        continue
                     if name == '@cells':
                         cell_graph = binding
                         continue
@@ -13677,6 +13997,20 @@ class _Analysis:
                     for name, slot in cell_graph.roots:
                         cells.names[name] = slot
                         state.put_cell(slot, cells.contents[slot])
+                if instance_aliases:
+                    aliases = {name: group[0] for group in instance_aliases for name in group}
+
+                    def aliased(refs):
+                        return frozenset(aliases.get(ref, ref) for ref in refs)
+
+                    state.references = {name: aliased(refs) for name, refs in state.references.items()}
+                    state.bindings = {name: flow.map_cell_bindings(value, lambda ref: ref, map_objects=aliased)
+                                      for name, value in state.bindings.items()}
+                    if state.cells is not None:
+                        for ref, contents in tuple(state.cells.contents.items()):
+                            state.put_cell(ref, _CellContents(contents.fact, aliased(contents.references),
+                                flow.map_cell_bindings(contents.binding, lambda ref: ref, map_objects=aliased),
+                                contents.bound))
             # A cell exists for the whole defining invocation, including
             # branches that have not yet created a closure. Allocating these
             # exact cell variables here also models uninitialized/deleted
@@ -13806,6 +14140,22 @@ class _Analysis:
             reason = f'native {operation} helper has unresolved iterator inputs; analysis is incomplete'
             diagnostics.extend(self.scope_diagnostic(function, reason) for function in functions
                                if function not in qualified or not self.generator_helper_identity(function))
+        return tuple(diagnostics)
+
+    def instance_diagnostics(self):
+        """Keep unsupported constructors and unresolved field aliases partial."""
+        diagnostics = []
+        for function in self.functions:
+            summary = self.summaries.get(function, FunctionSummary())
+            diagnostics.extend(self.scope_diagnostic(function, reason) for reason in summary.instance_errors)
+            if summary.instance_field_parameters:
+                self.budget.spend(len(self.summaries))
+                qualified = any(isinstance(key, tuple) and key[0] is function
+                                and not value.instance_field_parameters and not value.incomplete
+                                for key, value in self.summaries.items())
+                if not qualified or not self.generator_helper_identity(function):
+                    diagnostics.append(self.scope_diagnostic(function,
+                        'local instance helper has unresolved scalar fields; analysis is incomplete'))
         return tuple(diagnostics)
 
     def generator_predicate_diagnostics(self):
@@ -14236,6 +14586,8 @@ class _Analysis:
                 diagnostics = list(self.scope_diagnostics)
                 for items in self.failed_scope_diagnostics.values():
                     diagnostics.extend(items)
+                problems.extend(module.instance_errors)
+                diagnostics.extend(self.scope_diagnostic(self.tree, reason) for reason in module.instance_errors)
                 predicate_failures = [function for function in self.functions
                                       if self.summaries.get(function, FunctionSummary()).generator_predicate_incomplete]
                 if module.generator_predicate_incomplete:
@@ -14257,6 +14609,9 @@ class _Analysis:
                     zip_diagnostics = self.zip_diagnostics()
                     problems.extend(item['reason'] for item in zip_diagnostics)
                     diagnostics.extend(zip_diagnostics)
+                    instance_diagnostics = self.instance_diagnostics()
+                    problems.extend(item['reason'] for item in instance_diagnostics)
+                    diagnostics.extend(instance_diagnostics)
                     http_diagnostics = self.http_diagnostics()
                     problems.extend(item['reason'] for item in http_diagnostics)
                     diagnostics.extend(http_diagnostics)
@@ -14766,6 +15121,15 @@ class _Project:
             except AnalysisLimit as exc:
                 unresolved_zips.append(engine.scope_diagnostic(engine.tree, str(exc)))
         diagnostics.extend(unresolved_zips)
+        unresolved_instances = []
+        for _path, _text, engine, _offset in self.sources:
+            if engine not in self.ready or engine.project is None:
+                continue
+            try:
+                unresolved_instances.extend(engine.instance_diagnostics())
+            except AnalysisLimit as exc:
+                unresolved_instances.append(engine.scope_diagnostic(engine.tree, str(exc)))
+        diagnostics.extend(unresolved_instances)
         unresolved_http = []
         for _path, _text, engine, _offset in self.sources:
             if engine not in self.ready or engine.project is None:
@@ -14808,6 +15172,9 @@ class _Project:
         if unresolved_zips:
             problems.append(f'{len(unresolved_zips)} zip scope(s): '
                             + '; '.join(item['reason'] for item in unresolved_zips[:3]))
+        if unresolved_instances:
+            problems.append(f'{len(unresolved_instances)} instance scope(s): '
+                            + '; '.join(item['reason'] for item in unresolved_instances[:3]))
         if unresolved_http:
             problems.append(f'{len(unresolved_http)} HTTP scope(s): '
                             + '; '.join(item['reason'] for item in unresolved_http[:3]))

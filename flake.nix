@@ -35,12 +35,17 @@
                 --run "$daemon_declaration" \
                 --prefix PATH : ${pkgs.lib.makeBinPath [
                   pkgs.bash pkgs.coreutils pkgs.curl pkgs.git pkgs.jq
-                  pkgs.ripgrep pkgs.python314 pkgs.findutils pkgs.gnused
+                  pkgs.ripgrep pkgs.python314 pkgs.ast-grep pkgs.rsync pkgs.findutils pkgs.gnused
                   pkgs.gawk pkgs.gnugrep pkgs.unzip
                 ]} \
                 --set-default UBS_NO_AUTO_UPDATE 1
               install -Dm644 README.md $out/share/doc/ultimate_bug_scanner/README.md
               runHook postInstall
+            '';
+            # The runner locates bundled modules beside itself. Copy after
+            # fixup so patchShebangs leaves the pinned module/helper bytes intact.
+            postFixup = ''
+              cp -R modules "$out/libexec/ubs/"
             '';
             doInstallCheck = true;
             installCheckPhase = ''
@@ -50,6 +55,20 @@
               grep -Fx "$(grep '^UBS_DAEMON_SHA256=' $out/libexec/ubs/ubs)" $out/bin/ubs
               $out/bin/ubs serve --help
               $out/bin/ubs --client --help
+              diff -r modules "$out/libexec/ubs/modules"
+              export HOME="$TMPDIR/ubs-home" UBS_NO_CACHE=1 ENABLE_UV_TOOLS=0
+              mkdir -p "$HOME" "$TMPDIR/ubs-project"
+              printf 'from math import *\n' > "$TMPDIR/ubs-project/example.py"
+              printf 'export const answer = 42;\n' > "$TMPDIR/ubs-project/example.js"
+              scan_status=0
+              $out/bin/ubs --ci --no-config --only=python,js --fail-on-warning --format=json \
+                "$TMPDIR/ubs-project" > "$TMPDIR/ubs-report.json" || scan_status=$?
+              test "$scan_status" -eq 1
+              ${pkgs.jq}/bin/jq -e '
+                .status == "ok" and .totals.files == 2 and
+                ([.scanners[] | select(.status == "ok") | .language] | sort) == ["js","python"] and
+                any(.findings[]; .rule_id == "py.variables.wildcard-import" and .line == 1)
+              ' "$TMPDIR/ubs-report.json"
               # A runner-only payload must fail to load the canonical service.
               mkdir missing-daemon
               cp $out/libexec/ubs/ubs missing-daemon/ubs

@@ -6859,11 +6859,9 @@ is_module_v2(){
   fi
   if [[ -n "$module_path" && -e "$module_path" ]]; then
     local help_out=""
-    if [[ -x "$module_path" ]]; then
-      help_out="$("$module_path" --help 2>&1 || true)"
-    else
-      help_out="$("$BASH" "$module_path" --help 2>&1 || true)"
-    fi
+    # Probe with the same Bash as run_module. A byte-preserved module's
+    # /usr/bin/env shebang need not resolve inside a Nix build sandbox.
+    help_out="$("$BASH" "$module_path" --help 2>&1 || true)"
     if printf '%s' "$help_out" | grep -q 'contract: v2'; then
       printf '1' > "$cache_file" 2>/dev/null || true
       return 0

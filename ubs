@@ -101,7 +101,7 @@ if [[ "$UBS_KEEP_TEMP" == "1" ]]; then
   unset _ubs_arg
 fi
 
-UBS_VERSION="5.5.212"
+UBS_VERSION="5.5.213"
 # Installed releases prepare a complete, version-bound cache before publication.
 # This literal marker is parsed as data by the updater, never evaluated remotely.
 UBS_RELEASE_GENERATIONS=1
@@ -4098,6 +4098,8 @@ class IgnoreMatcher:
         except ValueError:
             return False
         project_rel = os.path.relpath(candidate, self.config_root).replace(os.sep, "/")
+        if rel.endswith("/"):
+            project_rel += "/"
         return self.config_matcher.excluded(project_rel)
 PY
 }
@@ -4120,7 +4122,9 @@ list_scan_files(){
     for g in "${globs[@]}"; do rg_args+=( -g "$g" ); done
     # rg exits 1 when nothing matched (an empty tree is a valid answer), 2 on error.
     (cd "$root" && rg "${rg_args[@]}" > "$raw" 2>/dev/null) || rg_rc=$?
-    if [[ "$rg_rc" -gt 1 ]]; then ubs_remove_temp -f "$raw" 2>/dev/null; return 1; fi
+    # Discard a partial listing. A full walk can still succeed when a project
+    # config exclusion prunes an unreadable directory before descent.
+    if [[ "$rg_rc" -gt 1 ]]; then mode="retry-rg"; fi
   else
     mode="walk"
     : > "$raw"
@@ -4130,6 +4134,7 @@ list_scan_files(){
 import fnmatch
 import json
 import os
+import stat
 import sys
 import time
 
@@ -4340,17 +4345,20 @@ def excluded(rel):
 
 
 entries = []
-if mode == "walk":
-    for base, dirs, files in os.walk(root, topdown=True):
+if mode in ("walk", "retry-rg"):
+    def fail_inventory(error):
+        raise SystemExit(f"Could not enumerate scan inputs: {error}")
+
+    for base, dirs, files in os.walk(root, topdown=True, onerror=fail_inventory):
         rel_root = os.path.relpath(base, root)
         keep = []
         for d in dirs:
-            rel = d if rel_root == "." else os.path.join(rel_root, d)
-            if not excluded(rel):
+            rel = d if rel_root == b"." else os.path.join(rel_root, d)
+            if not excluded(rel) and not excluded(rel + b"/"):
                 keep.append(d)
         dirs[:] = keep
         for f in files:
-            rel = f if rel_root == "." else os.path.join(rel_root, f)
+            rel = f if rel_root == b"." else os.path.join(rel_root, f)
             if not excluded(rel):
                 entries.append(rel)
 else:
@@ -4388,11 +4396,21 @@ for rel in entries:
         if skip:
             scoped_skipped += 1
             continue
+    path = os.path.join(root, rel)
     try:
-        st = os.lstat(os.path.join(root, rel))
-    except OSError:
-        continue
-    if not os.path.isfile(os.path.join(root, rel)):
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            if mode == "retry-rg":
+                continue  # rg --files does not follow file symlinks.
+            try:
+                target_mode = os.stat(path).st_mode
+            except FileNotFoundError:
+                continue  # A dangling link supplies no regular-file input.
+        else:
+            target_mode = st.st_mode
+    except OSError as error:
+        raise SystemExit(f"Could not inspect scan input: {error}")
+    if not stat.S_ISREG(target_mode):
         continue
     if cap and st.st_size > cap:
         big += 1
@@ -4654,8 +4672,8 @@ build_scan_file_list(){
 # Delay listing until module-dir normalization and asset/download definitions
 # are available. Previously this ran before any installed assets could be fetched.
 check_scan_size(){
-if [[ "$RUN_SCAN_GUARDS" -eq 1 && "$TARGETED_SCAN_MODE" -eq 0 && -d "$SOURCE_PROJECT_DIR" && -n "$GLOBAL_EXCLUDE_PATTERNS" ]]; then
-  build_scan_file_list || true
+if [[ "$RUN_SCAN_GUARDS" -eq 1 && "$TARGETED_SCAN_MODE" -eq 0 && -d "$SOURCE_PROJECT_DIR" ]] && need_cmd python3; then
+  build_scan_file_list || refuse_scan "file-list-failed" "Could not enumerate the selected scan inputs" ""
 fi
 
 # Check 2: Refuse directories larger than MAX_DIR_SIZE_MB (unless set to 0)
@@ -5316,8 +5334,7 @@ prepare_files_workspace(){
       # copy OUTSIDE the workspace, and the scan would then silently omit the
       # named target while still reporting success.
       if ! abs="$(cd "$f" 2>/dev/null && pwd -P)"; then
-        say "${RED}$X cannot access directory target${RESET}: $f"
-        exit 2
+        refuse_scan "file-list-failed" "Cannot access directory target: $f" ""
       fi
       f="$abs"
       if [[ "$f" == "$scan_root"/* ]]; then
@@ -5410,8 +5427,7 @@ prepare_files_workspace(){
       ensure_dir "$dest/${dir_rel[$i]}"
       dir_list="$TMPDIR_RUN/dir_target_$i.0"
       if ! list_scan_files "${dir_src[$i]}" "$dir_list" >/dev/null; then
-        say "${RED}$X Failed to list directory target${RESET}: ${dir_src[$i]} (needs python3)"
-        fail_files_workspace
+        refuse_scan "file-list-failed" "Failed to prepare files workspace: could not list directory target ${dir_src[$i]}" ""
       fi
       if [[ -s "$dir_list" ]] && ! copy_file_list "${dir_src[$i]}" "$dir_list" "$dest/${dir_rel[$i]}" "directory target"; then
         say "${RED}$X Failed to copy directory target${RESET}: ${dir_src[$i]}"

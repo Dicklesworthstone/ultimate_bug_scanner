@@ -308,6 +308,56 @@ class SelectionPathParityTest(unittest.TestCase):
                 self.assertEqual(scanned_count(without_rg), len(survivors))
 
 
+class DirectoryInventoryFailureTest(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "requires POSIX directory permissions")
+    def test_unreadable_selected_subtree_cannot_publish_a_clean_scan(self):
+        with tempfile.TemporaryDirectory(prefix="ubs-inventory-failure-") as work:
+            base = Path(work)
+            project = base / "project"
+            locked = project / "locked"
+            locked.mkdir(parents=True)
+            (locked / "second.py").write_text("second = 2\n", encoding="utf-8")
+            (project / "first.py").write_text("first = 1\n", encoding="utf-8")
+            outside = base / "external.py"
+            outside.write_text("external = 3\n", encoding="utf-8")
+            (project / "linked.py").symlink_to(outside)
+            locked.chmod(0)
+            try:
+                if os.access(locked, os.R_OK):
+                    self.skipTest("host can traverse a mode-000 directory")
+                common = {"HOME": str(base), "XDG_DATA_HOME": str(base / "data"),
+                          "UBS_MAX_DIR_SIZE_MB": "0", "ENABLE_UV_TOOLS": "0"}
+                for no_rg in ("0", "1"):
+                    env = dict(common, UBS_TEST_NO_RG=no_rg)
+                    for fmt, targets in (("json", ["."]), ("sarif", ["first.py", "locked"])):
+                        with self.subTest(no_rg=no_rg, fmt=fmt):
+                            result = run_ubs(["--ci", "--no-cache", "--only=python", "--format=" + fmt,
+                                              *targets], project, env)
+                            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                            doc = summary(result)
+                            if fmt == "json":
+                                self.assertEqual(doc["reason"], "file-list-failed")
+                            else:
+                                invocation = doc["runs"][0]["invocations"][0]
+                                self.assertFalse(invocation["executionSuccessful"])
+                                self.assertEqual(invocation["properties"]["reason"], "file-list-failed")
+                            self.assertIn("locked", result.stderr)
+                    # The root-anchored project exclusion must be applied
+                    # before traversing its children on either listing path.
+                    config = project / ".ubs.json"
+                    config.write_text(json.dumps({"exclude": ["/locked/**"]}), encoding="utf-8")
+                    try:
+                        clean = run_ubs(["--ci", "--no-cache", "--only=python", "."], project, env)
+                        self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+                        # A policy-aware retry must keep rg's symlink contract.
+                        # Without rg the original walk includes the file link.
+                        self.assertEqual(scanned_count(clean), 2 if no_rg == "1" else 1)
+                    finally:
+                        config.rename(base / ("policy-" + no_rg + ".json"))
+            finally:
+                locked.chmod(0o700)
+
+
 class GoInventorySelectionTest(unittest.TestCase):
     """Go inventory must consume the same selected files as every other pass."""
 

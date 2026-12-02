@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import io
 import os
@@ -13,7 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import chdir
+from contextlib import chdir, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -40,6 +41,50 @@ class FindingsIntegrityTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         print(f"[{self.id()}] END ({time.monotonic() - self.started:.3f}s)", flush=True)
+
+    def test_native_drivers_count_records_with_unicode_separators(self) -> None:
+        from ubs_core.cache import ScanCache
+
+        extensions = {"bash": "sh", "cpp": "cpp", "csharp": "cs", "elixir": "ex",
+                      "go": "go", "java": "java", "kotlin": "kt", "py": "py",
+                      "ruby": "rb", "swift": "swift"}
+        for name, extension in extensions.items():
+            with self.subTest(driver=name):
+                module = importlib.import_module(f"ubs_core.{name}_scan")
+                source = self.root / f"source\u2028name.{extension}"
+                source.write_text("\n", encoding="utf-8")
+                selected = self.root / "files.nul"
+                selected.write_bytes(os.fsencode(source) + b"\0")
+                sink = self.root / f"{name}.ndjson"
+                report = self.root / f"{name}.json"
+                # Exercise each driver's normal sink writer, recount and exit
+                # policy, independently of its individual detector rules.
+                record = {"rule": "fixture.unicode", "severity": "critical",
+                          "category_id": f"{name}.test", "path": str(source),
+                          "line": 1, "col": 1, "message": "first\u0085next\u2029last"}
+                expected = 3 if name == "swift" else 1
+                if name == "swift":
+                    record["count"] = expected
+                args = ["--files-from", str(selected), "--sink", str(sink),
+                        "--project-dir", str(self.root),
+                        "--status-out" if name == "csharp" else "--json-out", str(report)]
+                if name == "bash":
+                    text_report = self.root / "bash.txt"
+                    args.extend(["--no-shellcheck", "--text-out", str(text_report)])
+                stderr = io.StringIO()
+                with mock.patch.object(ScanCache, "partition_files", return_value=({source: [record]}, [])), \
+                     mock.patch.dict(os.environ, {"UBS_NO_CACHE": "1"}), \
+                     redirect_stderr(stderr), redirect_stdout(io.StringIO()):
+                    code = module.main(args)
+                self.assertEqual(code, 1, stderr.getvalue())
+                summary = json.loads(report.read_text(encoding="utf-8"))
+                counters = summary["counters"] if name == "csharp" else summary
+                self.assertEqual(counters["critical"], expected, summary)
+                with sink.open(encoding="utf-8") as stream:
+                    rows = [json.loads(line) for line in stream]
+                self.assertIn(record, rows)
+                if name == "bash":
+                    self.assertIn(record["message"], text_report.read_text(encoding="utf-8"))
 
     def summary(self, *, critical: int = 0, warning: int = 0, info: int = 0,
                 lang: str = "python", scanners: bool = True) -> dict:

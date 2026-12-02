@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 from ubs_core.registry import RunContext
-from ubs_core.io import read_ndjson
+from ubs_core.io import iter_ndjson_lines, read_ndjson
 from ubs_core.suppression import SourceSuppressions
 
 MARKER = "ubs:ignore"
@@ -762,14 +762,10 @@ def main(argv: list[str] | None = None) -> int:
     # The sink is the single source of truth: recount severities from it so
     # every layer (patterns, detectors, analyzers, ast) is reflected in totals.
     counters = {"critical": 0, "warning": 0, "info": 0}
-    for line in Path(args.sink).read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            severity = json.loads(line).get("severity", "info")
-        except ValueError:
-            continue
-        counters[severity] = counters.get(severity, 0) + 1
+    with Path(args.sink).open(encoding="utf-8") as stream:
+        for record in iter_ndjson_lines(stream, args.sink):
+            severity = record.get("severity", "info")
+            counters[severity] = counters.get(severity, 0) + 1
 
     exit_code = 1 if counters["critical"] else 0
     if args.fail_on_warning and (counters["critical"] + counters["warning"]) > 0:

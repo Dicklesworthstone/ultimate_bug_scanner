@@ -21,7 +21,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
-from ubs_core.io import read_ndjson
+from ubs_core.io import iter_ndjson_lines, read_ndjson
 from ubs_core.suppression import SourceSuppressions
 
 _CATEGORY_SLUGS = {
@@ -555,16 +555,11 @@ def main(argv: list[str] | None = None) -> int:
 
     counters = {"critical": 0, "warning": 0, "info": 0}
     records = []
-    for line in Path(args.sink).read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            rec = json.loads(line)
-            records.append(rec)
-            sev = rec.get("severity", "info")
-            counters[sev] = counters.get(sev, 0) + 1
-        except ValueError:
-            continue
+    with Path(args.sink).open(encoding="utf-8") as stream:
+        for record in iter_ndjson_lines(stream, args.sink):
+            records.append(record)
+            severity = record.get("severity", "info")
+            counters[severity] = counters.get(severity, 0) + 1
 
     exit_code = 1 if counters["critical"] else 0
     if args.fail_on_warning and (counters["critical"] + counters["warning"]) > 0:

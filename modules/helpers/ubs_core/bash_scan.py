@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 from ubs_core.registry import RunContext
-from ubs_core.io import read_ndjson
+from ubs_core.io import iter_ndjson_lines, read_ndjson
 from ubs_core.suppression import SourceSuppressions
 
 _CATEGORY_SLUGS = {
@@ -904,15 +904,9 @@ def _render_text(args, files: Sequence[Path], counters: dict[str, int],
     sink_path = Path(args.sink)
     records: list[dict] = []
     if sink_path.is_file():
-        for line in sink_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            if not line.strip():
-                continue
-            try:
-                rec = json.loads(line)
-                if not rec.get("suppressed"):
-                    records.append(rec)
-            except ValueError:
-                continue
+        with sink_path.open(encoding="utf-8", errors="replace") as stream:
+            records = [rec for rec in iter_ndjson_lines(stream, str(sink_path))
+                       if not rec.get("suppressed")]
 
     by_cat: dict[int, list[dict]] = {}
     for r in records:
@@ -1090,19 +1084,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     counters = {"critical": 0, "warning": 0, "info": 0}
     # Recount sink records to be 100% accurate
     if Path(sink_path).is_file():
-        recount = {"critical": 0, "warning": 0, "info": 0}
-        for line in Path(sink_path).read_text(encoding="utf-8", errors="replace").splitlines():
-            if not line.strip():
-                continue
-            try:
-                rec = json.loads(line)
-                if not rec.get("suppressed"):
-                    sev = rec.get("severity", "info")
-                    if sev in recount:
-                        recount[sev] += 1
-            except ValueError:
-                continue
-        counters = recount
+        with sink_path.open(encoding="utf-8", errors="replace") as stream:
+            for rec in iter_ndjson_lines(stream, str(sink_path)):
+                sev = rec.get("severity", "info")
+                if not rec.get("suppressed") and sev in counters:
+                    counters[sev] += 1
 
     exit_code = 1 if counters["critical"] else 0
     if args.fail_on_warning and (counters["critical"] + counters["warning"]) > 0:

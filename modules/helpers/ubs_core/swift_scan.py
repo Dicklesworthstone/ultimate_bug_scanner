@@ -41,7 +41,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
-from ubs_core.io import read_ndjson
+from ubs_core.io import iter_ndjson_lines, read_ndjson
 from ubs_core.lexer import strip_comments_and_strings
 from ubs_core.suppression import SourceSuppressions
 
@@ -1262,16 +1262,11 @@ def main(argv: list[str] | None = None) -> int:
     # The sink is the single source of truth: recount severities from it so
     # every layer (patterns, derived, detectors, analyzers, ast) is reflected.
     counters = {"critical": 0, "warning": 0, "info": 0}
-    for line in Path(args.sink).read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            record = json.loads(line)
-        except ValueError:
-            continue
-        severity = record.get("severity", "info")
-        if severity in counters:
-            counters[severity] += int(record.get("count", 1) or 0)
+    with Path(args.sink).open(encoding="utf-8") as stream:
+        for record in iter_ndjson_lines(stream, args.sink):
+            severity = record.get("severity", "info")
+            if severity in counters:
+                counters[severity] += int(record.get("count", 1) or 0)
 
     try:
         taint_drops, taint_warn = _swift_taint_source_drops(files)

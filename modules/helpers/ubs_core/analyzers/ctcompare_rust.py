@@ -254,11 +254,33 @@ def is_sensitive_operand_text(text: str, public_metadata=()) -> bool:
 
 
 def operand_identifiers(operand: str):
-    return {
-        token
-        for token in identifier_re.findall(blank_string_literals(operand))
-        if token not in keywords
-    }
+    """Return possible value reads, not member or namespace spellings.
+
+    The taint sets describe local/module bindings. A local `hash` says
+    nothing about `block.hash`, `chain.hash()` or `Hasher::hash()`. Keep the
+    receiver and call arguments, which can carry that binding's value, and
+    leave explicit secret member names to is_sensitive_operand_text.
+    """
+    code = strip_comments_and_strings(operand, "rust")
+    names = set()
+    for match in re.finditer(r"(?:r#)?[A-Za-z_][A-Za-z0-9_]*", code):
+        token = match.group(0).removeprefix("r#")
+        if token in keywords or token == "_":
+            continue
+        before = code[:match.start()].rstrip()
+        after = code[match.end():].lstrip()
+        if before.endswith(("::", "'")) or after.startswith("::"):
+            # Both the root and later segments of a qualified path belong
+            # to a namespace, as do lifetimes, not to an alias binding.
+            continue
+        if before.endswith(".") and not before.endswith(".."):
+            # A range endpoint remains a value read: lower..hash.
+            continue
+        if re.match(r"!\s*[(\[{]", after):
+            # Macro names live in a separate namespace from local values.
+            continue
+        names.add(token)
+    return names
 
 
 def comparison_operands(statement: str):
@@ -624,6 +646,10 @@ def collect_sensitive_vars(lines, stripped_lines, statement_at, line_numbers, se
             if not match:
                 continue
             name = match.group("lhs")
+            if name == "_":
+                # A wildcard discards the value; it never creates an alias
+                # that later wildcard patterns could read.
+                continue
             rhs = mask_safe_compare_results(match.group("rhs"))
             identifiers = operand_identifiers(rhs)
             if name not in sensitive and (

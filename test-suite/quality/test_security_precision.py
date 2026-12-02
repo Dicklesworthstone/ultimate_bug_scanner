@@ -5094,6 +5094,150 @@ fn check(expected_signature: &[u8], supplied: &[u8], ready: bool) -> bool {
     def test_real_restore_match_arm_does_not_taint_namespace(self) -> None:
         self.assertEqual(ctcompare_rust.scan_file(self.RESTORE), [])
 
+    def test_tainted_local_names_do_not_taint_members_paths_or_patterns(self) -> None:
+        # These reads have the same meaning before and after renaming the
+        # unrelated secret local. In particular, fields, types and macros
+        # are not references to a value binding with the same spelling.
+        cases = (
+            ("field", "hash", "a.hash == b.hash"),
+            ("raw-field", "hash", "a.r#hash == b.r#hash"),
+            ("method", "tip", "chain.tip() == height"),
+            ("method-comment", "tip", "chain. /* member */ tip() == height"),
+            ("path-member", "now", "Instant::now() == at"),
+            ("path-root", "Instant", "Instant::now() == at"),
+            ("path-middle", "time", "std::time::Instant::now() == at"),
+            ("path-alias", "now", "let start = Instant::now();\n    start == at"),
+            ("member-alias", "hash", "let selected = a.hash;\n    selected == b.hash"),
+            ("macro", "stamp", "stamp!() == other"),
+            ("discard", "_", "pairs.iter().any(|(first, _)| *first == height)"),
+            ("lifetime", "data", "let selected = value as &'data str;\n    selected == other"),
+        )
+        for kind, name, expression in cases:
+            for binding in (name, "stored"):
+                with self.subTest(case=kind, binding=binding):
+                    source = ("fn compare<'data>(password: &str, other: &str) {\n"
+                              f"    let {binding} = hash_password(password);\n"
+                              f"    {expression};\n}}\n")
+                    self.assertEqual(ctcompare_rust.scan_file(source), [], source)
+
+    def test_reference_filter_preserves_secret_receivers_arguments_and_ranges(self) -> None:
+        source = '''fn compare(password: &str, other: Value, lower: Value) {
+    let hash = hash_password(password);
+    let alias = hash;
+    alias == other; // expect: local-alias
+    hash.value == other; // expect: receiver
+    hash.clone() != other; // expect: receiver-call
+    convert(hash) == other; // expect: call-argument
+    converter::convert(&hash) == other; // expect: qualified-call-argument
+    (lower..hash) == other; // expect: range-upper
+    (lower..=hash) == other; // expect: inclusive-range-upper
+    (hash..other) == lower; // expect: range-lower
+    r#hash == other; // expect: raw-identifier
+    wrapper!(hash) == other; // expect: macro-argument
+    self.api_key == other; // expect: explicit-secret-member
+    settings::API_KEY != other; // expect: explicit-secret-path
+    let copied = helper::convert(hash);
+    copied == other; // expect: qualified-call-alias
+}
+'''
+        self.assertEqual(ctcompare_rust.scan_file(source), self.expected_sites(source))
+
+    def test_ambiguous_signature_aliases_use_the_same_reference_boundaries(self) -> None:
+        source = '''fn contains(row: Row, a: Block, b: Block, other: Value) {
+    let hash = row.get("sig");
+    a.hash == b.hash;
+    let selected = a.hash;
+    selected == b.hash;
+    let copy = hash;
+    copy == other;
+    hash.value == other;
+}
+'''
+        self.assertEqual(self.classified_sites(source), [(7, "warning"), (8, "warning")])
+
+    def test_reference_boundaries_reach_native_reports_and_cached_replay(self) -> None:
+        artifacts = REPO_ROOT / "test-suite" / "artifacts"
+        artifacts.mkdir(exist_ok=True)
+        root = Path(tempfile.mkdtemp(prefix="rust-reference-boundaries-", dir=artifacts))
+        project = root / "project"
+        project.mkdir()
+        clean = project / "public.rs"
+        clean.write_text('''fn same_block(password: &str, a: &Block, b: &Block) -> bool {
+    let hash = hash_password(password);
+    store(&hash);
+    a.hash == b.hash
+}
+''', encoding="utf-8")
+        unsafe = project / "material.rs"
+        unsafe.write_text('''fn same_value(password: &str, other: &str) -> bool {
+    let hash = hash_password(password);
+    let copied = helper::convert(&hash);
+    copied == other
+}
+''', encoding="utf-8")
+        for entry in ("module", "runner"):
+            env = {key: value for key, value in os.environ.items()
+                   if not key.startswith("UBS_")}
+            env.update(PYTHONDONTWRITEBYTECODE="1", UBS_NO_AUTO_UPDATE="1", NO_COLOR="1",
+                       UBS_NO_CACHE="0", UBS_PROFILE="1")
+            for output_format in ("json", "sarif"):
+                statistics = root / f"{entry}-{output_format}-stats.json"
+                env.update(UBS_CACHE_DIR=str(root / f"{entry}-{output_format}-cache"),
+                           UBS_CACHE_FILE=str(statistics))
+                for phase in ("cold", "warm"):
+                    with self.subTest(entry=entry, format=output_format, phase=phase):
+                        prefix = root / f"{entry}-{output_format}-{phase}"
+                        report = prefix.with_suffix(".ndjson")
+                        if entry == "module":
+                            command = [str(REPO_ROOT / "modules/ubs-rust.sh"), "--only=8",
+                                       f"--report-json={report}"]
+                        else:
+                            command = [str(REPO_ROOT / "ubs"), "--only=rust",
+                                       "--no-auto-update", "--no-config"]
+                        command += ["--ci", "--no-color", "--no-cargo",
+                                    f"--format={output_format}", str(project)]
+                        started = time.monotonic()
+                        proc = subprocess.run(command, cwd=root, env=env, text=True,
+                                              capture_output=True, timeout=180)
+                        prefix.with_suffix(".stdout").write_text(proc.stdout, encoding="utf-8")
+                        prefix.with_suffix(".stderr").write_text(proc.stderr, encoding="utf-8")
+                        prefix.with_suffix(".receipt.json").write_text(json.dumps({
+                            "command": command, "exit": proc.returncode,
+                            "seconds": time.monotonic() - started,
+                            "source_sha256": hashlib.sha256(unsafe.read_bytes()).hexdigest(),
+                            "helper_sha256": hashlib.sha256(Path(ctcompare_rust.__file__).read_bytes()).hexdigest(),
+                        }, indent=2) + "\n", encoding="utf-8")
+                        context = f"{command!r}; exit={proc.returncode}; stdout={proc.stdout!r}; stderr={proc.stderr!r}"
+                        print(f"[rust-references-{entry}-{output_format}-{phase}] "
+                              f"exit={proc.returncode} artifacts={root}")
+                        self.assertEqual(proc.returncode, 1, context)
+                        document = json.loads(proc.stdout)
+                        if output_format == "json":
+                            self.assertEqual(document["status"], "ok", context)
+                            totals = document if entry == "module" else document["totals"]
+                            self.assertEqual((totals["files"], totals["critical"], totals["warning"]),
+                                             (2, 1, 0), context)
+                            rows = (document["findings"] if entry == "runner" else
+                                    [json.loads(line) for line in report.read_text(encoding="utf-8").splitlines()])
+                            rows = [row for row in rows if row.get("rule", row.get("rule_id")) == self.RULE]
+                            self.assertEqual([(row["line"], row["severity"]) for row in rows],
+                                             [(4, "critical")], context)
+                            path = rows[0]["path"] if entry == "module" else rows[0]["file"]
+                            self.assertEqual((root / path).resolve(), unsafe, context)
+                        else:
+                            rows = [row for run in document["runs"] for row in run["results"]
+                                    if row["ruleId"] == self.RULE]
+                            self.assertEqual(len(rows), 1, context)
+                            self.assertEqual(rows[0]["level"], "error", context)
+                            location = rows[0]["locations"][0]["physicalLocation"]
+                            self.assertEqual(location["region"]["startLine"], 4, context)
+                            self.assertEqual(sarif_location_path(location["artifactLocation"]["uri"], root).resolve(),
+                                             unsafe, context)
+                        if entry == "module":
+                            stats = json.loads(statistics.read_text(encoding="utf-8"))
+                            self.assertEqual((stats["hits"], stats["misses"]),
+                                             (0, 2) if phase == "cold" else (2, 0), context)
+
     def test_quoted_equals_fields_do_not_seed_or_revoke_module_taint(self) -> None:
         literals = (
             ("ordinary", "&'static str", '"KEY=VALUE credential secret"'),

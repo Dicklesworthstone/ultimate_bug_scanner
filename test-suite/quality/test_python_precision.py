@@ -986,6 +986,44 @@ class OpenMissingWithTests(unittest.TestCase):
                 hits = run_detector(io_open_checks, {name + '.py': source})
                 self.assertEqual(tuple(row[1] for row in hits), (line,), hits)
 
+    def test_descriptor_imports_belong_to_their_lexical_scope(self) -> None:
+        cases = (
+            ('leak_despite_sibling_parameter',
+             'from os import open as acquire\n'
+             'def leak(path):\n    fd = acquire(path, 0)\n'
+             'def unrelated(acquire):\n    return acquire\n', (3,)),
+            ('owned_despite_sibling_parameter',
+             'import os\ndef owned(path):\n    fd = os.open(path, 0)\n    os.close(fd)\n'
+             'def unrelated(os):\n    return os\n', ()),
+            ('sibling_imports',
+             'def owned(path):\n    import os as fs\n    fd = fs.open(path, 0)\n    fs.close(fd)\n'
+             'def unrelated():\n    import pathlib as fs\n    return fs.Path.cwd()\n', ()),
+            ('sibling_escaped_shadow',
+             'import os as fs\ndef owned(path):\n    fd = fs.open(path, 0)\n    fs.close(fd)\n'
+             'def unrelated(fs):\n    fs.close = lambda x: None\n', ()),
+            ('closer_changed_through_another_import',
+             'import os as first, os as second\nsecond.close = lambda fd: None\n'
+             'def leak(path):\n    fd = first.open(path, 0)\n    first.close(fd)\n', (4,)),
+            ('escaped_real_module',
+             'import os as first, os as second\nmodify(second)\n'
+             'def leak(path):\n    fd = first.open(path, 0)\n    first.close(fd)\n', (4,)),
+            ('global_read_only',
+             'from os import open as acquire\ndef leak(path):\n    global acquire\n'
+             '    fd = acquire(path, 0)\n', (4,)),
+            ('closer_rebound_globally',
+             'import os\nfrom os import close as finish\n'
+             'def replace():\n    global finish\n    finish = lambda fd: None\n'
+             'def leak(path):\n    fd = os.open(path, 0)\n    finish(fd)\n', (7,)),
+            ('closer_rebound_nonlocally',
+             'import os\ndef leak(path):\n    from os import close as finish\n'
+             '    def replace():\n        nonlocal finish\n        finish = lambda fd: None\n'
+             '    replace()\n    fd = os.open(path, 0)\n    finish(fd)\n', (8,)),
+        )
+        for label, source, expected in cases:
+            with self.subTest(case=label):
+                hits = run_detector(io_open_checks, {label + '.py': source})
+                self.assertEqual(tuple(row[1] for row in hits), expected, hits)
+
 
 # ─────────────────────── json.loads without a handler ───────────────────────
 class OpenNoEncodingCalleeTests(unittest.TestCase):

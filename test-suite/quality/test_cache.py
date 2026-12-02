@@ -2211,6 +2211,30 @@ class ExecutionToolCacheTests(unittest.TestCase):
         self.assertTrue(changed)
         self.assertEqual(current.stats['hits'], 0)
 
+    def test_hash_initialization_failure_does_not_leak_selected_tool(self):
+        from ubs_core import cache as module
+        opened = []
+        real_open = os.open
+
+        def record_open(*args, **kwargs):
+            fd = real_open(*args, **kwargs)
+            opened.append(fd)
+            return fd
+
+        commands = {'UBS_CACHE_TEST_TOOL': 'ast-grep'}
+        with patch.object(module.os, 'open', side_effect=record_open), patch.object(
+                module.hashlib, 'sha256', side_effect=ValueError('digest unavailable')):
+            with self.assertRaisesRegex(ValueError, 'digest unavailable'):
+                module._execution_tool_snapshot(commands, contents=True)
+        for fd in opened:
+            try:
+                os.fstat(fd)
+            except OSError as exc:
+                self.assertEqual(exc.errno, errno.EBADF)
+            else:
+                os.close(fd)
+                self.fail('executable descriptor remained open after hash construction failed')
+
     def test_changes_during_analysis_or_store_cannot_publish_cache_entries(self):
         current = self.cache()
         current.partition_files([self.source])

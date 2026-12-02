@@ -120,11 +120,11 @@ def _execution_tool_snapshot(commands: dict[str, str], *, contents: bool = False
         remaining -= before.st_size
         flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0)
         descriptor = os.open(target, flags)
-        digest = hashlib.sha256() if contents else None
         try:
             if _tool_stamp(os.fstat(descriptor)) != _tool_stamp(before):
                 raise OSError(f'analysis executable changed while opening: {target}')
-            if digest is not None:
+            if contents:
+                digest = hashlib.sha256()
                 count = 0
                 while chunk := os.read(descriptor, min(65536, before.st_size - count + 1)):
                     count += len(chunk)

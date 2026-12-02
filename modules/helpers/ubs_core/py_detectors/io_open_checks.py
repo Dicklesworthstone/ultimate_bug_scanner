@@ -115,88 +115,100 @@ def _owned_descriptors(tree: ast.AST) -> tuple[set[int], set[int]]:
             parent = parents.get(parent)
         return parent
 
-    aliases: dict[str, str] = {}
-    imports: dict[str, list[ast.AST]] = {}
+    imports: dict[tuple[ast.AST, str], list[tuple[ast.AST, str]]] = {}
+    shadowed: set[tuple[ast.AST, str]] = set()
+    outer_bindings: set[tuple[ast.AST, str]] = set()
+    dynamic_names = False
     for node in nodes:
-        if isinstance(node, ast.Import):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
             for name in node.names:
-                if name.name in {'os', 'contextlib'}:
-                    aliases[name.asname or name.name] = name.name
-                    imports.setdefault(name.asname or name.name, []).append(node)
-        elif (isinstance(node, ast.ImportFrom) and not node.level
-              and node.module in {'os', 'contextlib'}):
-            for name in node.names:
-                if name.name in {'open', 'close', 'fdopen', 'ExitStack'}:
-                    aliases[name.asname or name.name] = f'{node.module}.{name.name}'
-                    imports.setdefault(name.asname or name.name, []).append(node)
-
-    def root_name(node):
-        while isinstance(node, ast.Attribute):
-            node = node.value
-        return node.id if isinstance(node, ast.Name) else ''
-
-    invalid = set()
-    for node in nodes:
-        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            invalid.add(node.id)
+                local = name.asname or name.name.split('.')[0]
+                if isinstance(node, ast.Import):
+                    identity = name.name if name.asname else local
+                else:
+                    identity = '.' * node.level + f'{node.module}.{name.name}'
+                if name.name == '*':
+                    dynamic_names = True
+                imports.setdefault((scope_of(node), local), []).append((node, identity))
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            outer_bindings.update((scope_of(node), name) for name in node.names)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            shadowed.add((scope_of(node), node.id))
         elif isinstance(node, ast.arg):
-            invalid.add(node.arg)
+            shadowed.add((scope_of(node), node.arg))
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            invalid.add(node.name)
+            shadowed.add((scope_of(node), node.name))
         elif isinstance(node, ast.ExceptHandler) and node.name:
-            invalid.add(node.name)
+            shadowed.add((scope_of(node), node.name))
         elif isinstance(node, pattern_bindings):
-            invalid.update(name for name in (getattr(node, 'name', None), getattr(node, 'rest', None))
-                           if name)
-        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            invalid.add(root_name(node))
+            shadowed.update((scope_of(node), name) for name in
+                            (getattr(node, 'name', None), getattr(node, 'rest', None)) if name)
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {
                 'exec', 'eval', 'globals', 'locals', 'vars'}:
-            invalid.update(aliases)
-        elif isinstance(node, (ast.Import, ast.ImportFrom)):
-            for name in node.names:
-                if name.name == '*':
-                    invalid.update(aliases)
-                local = name.asname or name.name.split('.')[0]
-                actual = (name.name if isinstance(node, ast.Import)
-                          else '.' * node.level + f'{node.module}.{name.name}')
-                if local in aliases and aliases[local] != actual:
-                    invalid.add(local)
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in aliases:
-            identity = aliases[node.id]
-            parent = parents.get(node)
-            if identity in {'os', 'contextlib'} and not (
-                    isinstance(parent, ast.Attribute) and parent.value is node):
-                invalid.add(node.id)
-            elif identity == 'contextlib.ExitStack' and not (
-                    isinstance(parent, ast.Call) and parent.func is node):
-                invalid.add(node.id)
-    aliases = {name: value for name, value in aliases.items() if name not in invalid}
+            dynamic_names = True
 
-    def qualified(node):
+    if dynamic_names or not any(identity in {'os', 'os.open'}
+                                for origins in imports.values() for _, identity in origins):
+        return set(), set()
+    # A write through a global or nonlocal declaration can affect another scope.
+    invalid = {name for scope, name in outer_bindings
+               if (scope, name) in shadowed or (scope, name) in imports}
+
+    def imported(node):
         if isinstance(node, ast.Name):
+            if node.id in invalid:
+                return ''
             # An import in another function or an unexecuted branch cannot
             # establish cleanup. Function bodies also cannot see class locals.
             owner = scope_of(node)
             scope = owner
             while scope is not None:
                 if not isinstance(scope, ast.ClassDef) or scope is owner:
-                    local_imports = [origin for origin in imports.get(node.id, ())
-                                     if scope_of(origin) is scope]
+                    binding = (scope, node.id)
+                    if binding in shadowed:
+                        return ''
+                    local_imports = imports.get(binding)
                     if local_imports:
                         # A later or conditional function-local import still
                         # shadows an earlier import in an enclosing scope.
-                        if any(parents.get(origin) is scope
-                               and (origin.lineno, origin.col_offset) < (node.lineno, node.col_offset)
-                               for origin in local_imports):
-                            return aliases.get(node.id, '')
+                        identities = {identity for _, identity in local_imports}
+                        if len(identities) == 1 and any(
+                                parents.get(origin) is scope
+                                and (origin.lineno, origin.col_offset) < (node.lineno, node.col_offset)
+                                for origin, _ in local_imports):
+                            return local_imports[0][1]
                         return ''
                 scope = scope_of(scope)
             return ''
         if isinstance(node, ast.Attribute):
-            base = qualified(node.value)
+            base = imported(node.value)
             return f'{base}.{node.attr}' if base else ''
         return ''
+
+    # Aliases of an imported module or ExitStack refer to the same mutable
+    # object. Invalidate the actual API rather than every use of a spelling.
+    changed = set()
+    for node in nodes:
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            identity = imported(node)
+            changed.add(identity)
+            if identity.startswith('contextlib.ExitStack.'):
+                changed.add('contextlib.ExitStack')
+        elif isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
+            identity = imported(node)
+            parent = parents.get(node)
+            if identity in {'os', 'contextlib'} and not (
+                    isinstance(parent, ast.Attribute) and parent.value is node):
+                changed.add(identity)
+            elif identity == 'contextlib.ExitStack' and not (
+                    isinstance(parent, ast.Call) and parent.func is node):
+                changed.add(identity)
+
+    def qualified(node):
+        identity = imported(node)
+        if identity in changed or identity.partition('.')[0] in changed:
+            return ''
+        return identity
 
     descriptors = {id(node) for node in nodes if isinstance(node, ast.Call)
                    and qualified(node.func) == 'os.open'}
@@ -205,9 +217,7 @@ def _owned_descriptors(tree: ast.AST) -> tuple[set[int], set[int]]:
     # A builtin open context owns the descriptor returned by its opener.
     # Require the inline callback to return os.open directly, and prove that
     # `open` is not rebound/imported or replaced through dynamic code.
-    bound_names = invalid | {name.asname or name.name.split('.')[0]
-                             for node in nodes if isinstance(node, (ast.Import, ast.ImportFrom))
-                             for name in node.names}
+    bound_names = {name for _, name in imports} | {name for _, name in shadowed}
     builtin_open = 'open' not in bound_names and not any(
         (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
          and node.func.id in {'exec', 'eval', 'globals', 'locals', 'vars'})

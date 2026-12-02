@@ -1292,8 +1292,8 @@ class _Parser:
         self.code = scope.code
         self.pairs = _pairs(self.code, scope.body_start, scope.body_end)
 
-    def skip(self, start, end):
-        while start < end and (self.code[start].isspace() or self.code[start] == ';'):
+    def skip(self, start, end, *, semicolons=True):
+        while start < end and (self.code[start].isspace() or (semicolons and self.code[start] == ';')):
             start += 1
         return start
 
@@ -1307,6 +1307,8 @@ class _Parser:
 
     def statement(self, start, end):
         code = self.code
+        if code[start] == ';':
+            return _Statement('block', start, start + 1), start + 1
         if code[start] == '{' and start in self.pairs:
             closing = self.pairs[start]
             return _Statement('block', start, closing + 1, self.sequence(start + 1, closing)), closing + 1
@@ -1334,7 +1336,7 @@ class _Parser:
                         final = [tail]
                 return _Statement('try', start, after, [body], handlers, final, catch_names, catch_range), after
         if keyword and keyword.group(1) == 'do':
-            body_start = self.skip(start + keyword.end(), end)
+            body_start = self.skip(start + keyword.end(), end, semicolons=False)
             if body_start < end:
                 body, after = self.statement(body_start, end)
                 lookahead = self.skip(after, end)
@@ -1379,13 +1381,16 @@ class _Parser:
             opening = self.skip(start + keyword.end(), end)
             if code[opening:opening + 1] == '(' and opening in self.pairs:
                 closing = self.pairs[opening]
-                body_start = self.skip(closing + 1, end)
+                # A required body can be the empty statement. Consuming its
+                # semicolon here would move the following statement into the
+                # loop/branch and suppress it on a zero-iteration path.
+                body_start = self.skip(closing + 1, end, semicolons=False)
                 if body_start < end:
                     body, after = self.statement(body_start, end)
                     alternate = []
                     lookahead = self.skip(after, end)
                     if keyword.group(1) == 'if' and re.match(r'else\b', code[lookahead:end]):
-                        other_start = self.skip(lookahead + 4, end)
+                        other_start = self.skip(lookahead + 4, end, semicolons=False)
                         if other_start < end:
                             other, after = self.statement(other_start, end)
                             alternate = [other]
@@ -5629,6 +5634,193 @@ class _Flow:
         except _NoNormalCompletion:
             return None
 
+    def for_of_constants(self, scope):
+        """Cache immutable lexical identities, separately from their initializers."""
+        constants, initializers, owner = set(), [], scope
+        while owner is not None:
+            cached = self.engine.for_of_const_cache.get(owner)
+            if cached is None:
+                keys, spans = set(), []
+                pending = list(self.engine.scope_statements(owner))
+                while pending:
+                    statement = pending.pop()
+                    self.engine.budget.spend()
+                    for kind, names, left, rhs, end in _declaration_entries(
+                            self.engine.text, owner.code, statement.start, statement.end):
+                        if kind == 'const':
+                            keys.update(self.engine.binding(owner, name, left) for name in names)
+                            spans.append((left, rhs - 1 if rhs is not None else end))
+                    if statement.kind == 'for':
+                        declaration = re.match(r'\s*const\s+(.+?)\s+(?:of|in)\s+',
+                                               self.engine.text[statement.start:statement.end], re.S)
+                        if declaration:
+                            keys.update(self.engine.binding(owner, name, statement.start)
+                                        for name in _binding_names(declaration.group(1)))
+                    pending.extend((*statement.body, *statement.alternate))
+                    if statement.kind == 'try':
+                        pending.extend(statement.extra or ())
+                cached = self.engine.for_of_const_cache[owner] = keys, spans
+            constants.update(cached[0])
+            initializers.extend(cached[1])
+            owner = owner.parent
+        return constants, initializers
+
+    def for_of_binding_boundary(self, node, iterator, local_names, state):
+        """Keep unsupported immutable/TDZ completion from proving cleanup."""
+        pattern = self.scope.code[node.start + iterator.start(2):node.start + iterator.end(2)]
+        if local_names and any(
+                name in local_names
+                for default in re.finditer(r'=(?!=|>)([^,}\]]+)', pattern)
+                for name in re.findall(r'(?<![\w$.])[A-Za-z_$][\w$]*', default.group(1))):
+            self.incomplete.add('Native array for.of destructuring default needs lexical initialization order')
+            self.throws.append((frozenset(), state.copy()))
+
+        spans = [(self.scope, min(statement.start for statement in node.body),
+                  max(statement.end for statement in node.body))]
+        visited = set()
+        while spans:
+            scope, start, end = spans.pop()
+            if (scope, start, end) in visited:
+                continue
+            visited.add((scope, start, end))
+            constants, initializers = self.for_of_constants(scope)
+            code = scope.code[start:end]
+            writes = []
+            for expression in (
+                r'(?<![\w$.])([A-Za-z_$][\w$]*)\s*(?:=(?!=|>)|\+=|-=|\*=|/=|\?\?=|&&=|\|\|=|\+\+|--)',
+                r'(?<![\w$])(?:\+\+|--)\s*([A-Za-z_$][\w$]*)',
+            ):
+                writes.extend((match.group(1), start + match.start(1)) for match in re.finditer(expression, code))
+            pairs = _pairs(scope.code, start, end)
+            for opening, closing in pairs.items():
+                if (opening < closing and scope.code[opening] in '[{'
+                        and re.match(r'\s*=(?!=|>)', scope.code[closing + 1:end])):
+                    writes.extend((name, opening) for name in _binding_names(self.engine.text[opening:closing + 1]))
+            if any(self.engine.binding(scope, name, position) in constants
+                   and not any(left <= position < right for left, right in initializers)
+                   for name, position in writes):
+                self.incomplete.add('Native array for.of immutable binding assignment requires abrupt completion')
+                self.throws.append((frozenset(), state.copy()))
+                return
+            # A selected helper can abort before its apparent cleanup too.
+            # Inspect visible callable references without executing a body;
+            # recursive helpers share the same finite visited set.
+            for match in re.finditer(r'(?<![\w$.])[A-Za-z_$][\w$]*', code):
+                if code[match.end():].lstrip().startswith(':'):
+                    continue
+                name = match.group()
+                target = (self.callable(start + match.start(), start + match.end(), state)
+                          if scope is self.scope else self.engine.lookup(scope, name))
+                if isinstance(target, _Scope):
+                    spans.append((target, target.body_start, target.body_end))
+
+    def native_for_of(self, node, iterator, value, state, outer, local_names):
+        """Visit a proven native array's live indexed values in iteration order.
+
+        GetIterator captures the array once. Each subsequent next operation
+        reads its current length and indexed value, so body writes, shifts and
+        truncation must be visible without replacing the captured receiver.
+        Unknown iterators and lengths retain the ordinary conservative loop
+        path, with an explicit boundary whenever native array proof is lost.
+        """
+        refs = _refs(value)
+        arrays = refs & state.array_lengths.keys()
+        if not arrays:
+            return False, None
+        if (refs != arrays or frozenset(value) or getattr(value, 'absent', False)
+                or getattr(value, 'scalar_alternative', False)
+                or not self.ordinary_spread_iterator(refs, state)):
+            self.incomplete.add('Native array for.of requires a known ordinary iterator and finite extent')
+            return False, None
+        if any(state.array_lengths[ref] is None for ref in refs):
+            # Widened recursive arrays still have finite element facts. Their
+            # cardinality is unknown, so use the monotone loop transfer and
+            # preserve its possible zero-iteration path rather than unrolling.
+            return False, None
+
+        self.for_of_binding_boundary(node, iterator, local_names, state)
+        pattern = (node.start + iterator.start(2), node.start + iterator.end(2))
+        outer_breaks, outer_continues = self.breaks, self.continues
+        return_count, throw_count = len(self.returns), len(self.throws)
+        loop_keys = {self.engine.binding(self.scope, name, node.start) for name in local_names}
+        captured = any(loop_keys & keys for keys in self.engine.capture_keys.values())
+        exits = []
+        try:
+            for ref in refs:
+                current, cursor = state.copy(), 0
+                while current is not None:
+                    self.engine.budget.spend()
+                    length = current.array_lengths.get(ref)
+                    if length is None or not self.ordinary_spread_iterator((ref,), current):
+                        self.incomplete.add('Native array for.of iteration requires a known ordinary live extent')
+                        exits.append(current)
+                        break
+                    if cursor >= length:
+                        exits.append(current)
+                        break
+                    if cursor and captured:
+                        self.incomplete.add('Native array for.of per-iteration captured bindings require closure identity')
+                        exits.append(current)
+                        break
+                    self.breaks, self.continues = [], []
+                    selected = self.property(_Fact(refs=(ref,)), str(cursor), current)
+                    constrained = {target for target in _refs(selected) if any(
+                        marker in current.heap.get(target, {}) for marker in _HEAP_METADATA)}
+                    if constrained:
+                        # An element can be frozen or have nonwritable/accessor
+                        # properties even when the array itself is ordinary.
+                        # The property model does not distinguish those cases.
+                        # Keep the no-write and throwing alternatives, and
+                        # prevent a selected helper from strongly erasing them.
+                        self.incomplete.add('Native array for.of element property contracts require unsupported write semantics')
+                        exits.append(current.copy())
+                        self.throws.append((frozenset(), current.copy()))
+                        current.weak_refs.update(constrained)
+                    missing = selected is _ABSENT or (getattr(selected, 'absent', False)
+                                                     and not _refs(selected) and not frozenset(selected))
+                    if (not _refs(selected) or frozenset(selected)
+                            or getattr(selected, 'scalar_alternative', False)
+                            or getattr(selected, 'absent', False)):
+                        # Heap scalar facts do not distinguish a string from
+                        # null/undefined. Member access (including in a selected
+                        # helper) can throw before a later element cleans an
+                        # object. Preserve that exceptional store; only proven
+                        # object elements justify unconditional cleanup.
+                        self.throws.append((frozenset(), current.copy()))
+                    for name in local_names:
+                        current.owners[name] = self.engine.binding(self.scope, name, node.start)
+                    try:
+                        self.bind_pattern(*pattern, selected, current, node.start, missing=missing,
+                                          input_kind='undefined' if missing else None)
+                        current = self.block(node.body, current)
+                    except _NoNormalCompletion:
+                        current = None
+                    exits.extend(self.breaks)
+                    current = _join_states(current, *self.continues)
+                    cursor += 1
+                    if current is not None:
+                        remaining = current.array_lengths.get(ref)
+                        if remaining is not None and remaining - cursor > self.engine.budget.remaining:
+                            self.incomplete.add('Native array for.of remaining visits exceed the taint work limit')
+                            exits.append(current)
+                            break
+        finally:
+            self.breaks, self.continues = outer_breaks, outer_continues
+            for _, exit_state in (*self.returns[return_count:], *self.throws[throw_count:]):
+                self.restore(exit_state, outer, local_names)
+        return True, self.restore(_join_states(*exits), outer, local_names)
+
+    def for_of_elements(self, iterable, state):
+        """Read widened array element alternatives without flattening aliases."""
+        if iterable is None:
+            return None
+        refs = _refs(iterable)
+        if not refs or any(ref not in state.array_lengths for ref in refs):
+            return iterable
+        elements = [value for ref in refs for key, value in state.heap.get(ref, {}).items()
+                    if key is None or self.array_index(key) is not None]
+        return _join(frozenset(iterable), _alternatives(*elements))
+
     def transfer(self, node, state):
         if node.kind == 'commonjs_import':
             for name in node.extra:
@@ -5761,6 +5953,7 @@ class _Flow:
             outer = state.copy()
             loop_names = set()
             iteration = None
+            iterable_value = None
             mandatory_iteration = False
             if node.kind == 'for' and len(header) == 1:
                 iterator = re.match(r'\s*(?:(const|let|var)\s+)?(.+?)\s+(of|in)\s+(.+)',
@@ -5781,6 +5974,25 @@ class _Flow:
                     )
                     if iterator.group(1) in {'const', 'let'}:
                         loop_names.update(iteration[0])
+                    if iterator.group(3) == 'of':
+                        # Lexical loop bindings already shadow outer names
+                        # while the iterable expression runs. They are still
+                        # uninitialized: reading the outer array here could
+                        # incorrectly certify a cleanup in an unreachable body.
+                        iterable_code = self.scope.code[iteration[1]:iteration[2]]
+                        if loop_names and any(
+                                match.group() in loop_names
+                                for match in re.finditer(r'(?<![\w$.])[A-Za-z_$][\w$]*(?![\w$])', iterable_code)
+                                if not iterable_code[match.end():].lstrip().startswith(':')):
+                            self.throws.append((frozenset(), state.copy()))
+                            if iterable_code.strip() in loop_names:
+                                return None
+                            self.incomplete.add('Native array for.of iterable depends on an uninitialized lexical binding')
+                        iterable_value = self.value(iteration[1], iteration[2], state)
+                        handled, result = self.native_for_of(
+                            node, iterator, iterable_value, state, outer, loop_names)
+                        if handled:
+                            return result
             if node.kind == 'for' and len(header) == 3:
                 loop_names.update(name for kind, names, _, _, _ in _declaration_entries(
                     self.engine.text, self.scope.code, *header[0]) if kind != 'var' for name in names)
@@ -5797,7 +6009,8 @@ class _Flow:
                 self.breaks, self.continues = [], []
                 if mandatory_iteration:
                     names, left, right = iteration
-                    fact = self.value(left, right, current)
+                    fact = (self.for_of_elements(iterable_value, current) if iterable_value is not None
+                            else self.value(left, right, current))
                     for name in names:
                         if name in loop_names:
                             current.owners[name] = self.engine.binding(self.scope, name, node.start)
@@ -5828,14 +6041,16 @@ class _Flow:
                 # actually evaluate it.
                 condition_state = current.copy()
                 try:
-                    self.value(*condition, condition_state)
+                    if iterable_value is None:
+                        self.value(*condition, condition_state)
                 except _NoNormalCompletion:
                     self.breaks, self.continues = outer_breaks, outer_continues
                     return self.restore(_join_states(*exits), outer, loop_names)
                 body_state = condition_state.copy()
                 if iteration:
                     names, left, right = iteration
-                    fact = self.value(left, right, body_state)
+                    fact = (self.for_of_elements(iterable_value, body_state) if iterable_value is not None
+                            else self.value(left, right, body_state))
                     for name in names:
                         if name in loop_names:
                             body_state.owners[name] = self.engine.binding(self.scope, name, node.start)
@@ -5995,6 +6210,7 @@ class _Engine:
         self.solving = set()
         self.pending, self.queued = deque(), set()
         self.binding_regions = {}
+        self.for_of_const_cache = {}
         for scope in self.scopes:
             scope.statements = _Parser(scope).sequence(scope.body_start, scope.body_end) if not scope.concise else []
             if scope.parent is not None:

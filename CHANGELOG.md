@@ -10,6 +10,13 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Preserve JavaScript array element identities through native `for...of` loops,
+  including live element and length changes, destructuring, selected helpers,
+  and abrupt exits. Retain tainted alternatives at unsupported iterator,
+  property-contract and lexical-binding boundaries so apparent cleanup cannot
+  hide a reachable vulnerability. Preserve explicit empty statement bodies so a
+  semicolon loop or conditional cannot swallow the following statement's sink.
+
 - Trace Python `itertools.starmap` arguments and callback effects when native
   iterators are consumed. Preserve lazy execution, shared cursors, argument
   positions, selected helper factories and sink-specific sanitizers; keep

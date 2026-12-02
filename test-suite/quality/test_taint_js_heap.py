@@ -1221,6 +1221,316 @@ class HeapTaintTests(unittest.TestCase):
     def test_loop_cleanup_keeps_zero_iteration_path(self):
         self.scan('const box = {html: req.query.html}; while (flag) { box.html = "safe"; } res.send(box.html);', 'xss')
 
+    def test_native_for_of_preserves_element_aliases(self):
+        for iterable in ('[box]', 'items', 'flag ? [box] : [box]'):
+            source = ('const flag=true; const box={html:"safe"}; const items=[box]; '
+                      f'for(const item of {iterable}) item.html=req.query.html; '
+                      'res.send(box.html);')
+            with self.subTest(iterable=iterable):
+                self.scan_sort(source, 'xss')
+                self.assert_runtime_sends(source, ['review-input'])
+
+    def test_native_for_of_reads_values_without_tainting_unrelated_fields(self):
+        source = ('const items=[{html:req.query.html,kind:"safe"},{html:"fixed",kind:"safe"}]; '
+                  'for(const item of items){res.send(item.html);res.send(item.kind);}')
+        self.scan_sort(source, 'xss')
+        self.assert_runtime_sends(source, ['review-input', 'safe', 'fixed', 'safe'])
+
+    def test_native_for_of_destructures_elements_and_defaults(self):
+        for pattern, iterable, statement in (
+            ('{child:item}', '[{child:box}]', 'item.html=req.query.html'),
+            ('[item]', '[[box]]', 'item.html=req.query.html'),
+            ('{child:item=box}', '[{}]', 'item.html=req.query.html'),
+            ('[item=box]', '[[]]', 'item.html=req.query.html'),
+        ):
+            source = (f'const box={{html:"safe"}}; for(const {pattern} of {iterable}) '
+                      f'{{{statement};}} res.send(box.html);')
+            with self.subTest(pattern=pattern):
+                self.scan_sort(source, 'xss')
+                self.assert_runtime_sends(source, ['review-input'])
+
+    def test_native_for_of_nested_arrays_and_selected_helpers(self):
+        for operation in (
+            'for(const row of [[box]]) for(const item of row) item.html=req.query.html;',
+            'function fill(items,value){for(const item of items) item.html=value;} '
+            'fill([box],req.query.html);',
+            'function rows(item){return [item];} '
+            'for(const item of rows(box)) item.html=req.query.html;',
+        ):
+            source = 'const box={html:"safe"}; ' + operation + ' res.send(box.html);'
+            with self.subTest(operation=operation):
+                self.scan_sort(source, 'xss')
+                self.assert_runtime_sends(source, ['review-input'])
+
+    def test_native_for_of_reads_live_future_slots(self):
+        source = ('const items=["first","safe"]; for(const item of items) '
+                  '{res.send(item);items[1]=req.query.html;}')
+        self.scan_sort(source, 'xss')
+        self.assert_runtime_sends(source, ['first', 'review-input'])
+
+    def test_native_for_of_observes_live_length_and_shifted_positions(self):
+        source = ('const first={html:"safe"}; const middle={html:"safe"}; '
+                  'const last={html:"safe"}; const items=[first,middle,last]; '
+                  'for(const item of items){item.html=req.query.html;items.shift();} '
+                  'res.send(first.html);res.send(middle.html);res.send(last.html);')
+        self.scan_sort(source, 'xss', 'xss')
+        self.assert_runtime_sends(source, ['review-input', 'safe', 'review-input'])
+
+    def test_native_for_of_captures_iterable_before_body_rebinding(self):
+        source = ('const box={html:"safe"}; const other={html:"fixed"}; let items=[box]; '
+                  'for(const item of items){items=[other];item.html=req.query.html;} '
+                  'res.send(box.html);res.send(other.html);')
+        self.scan_sort(source, 'xss')
+        self.assert_runtime_sends(source, ['review-input', 'fixed'])
+
+    def test_native_for_of_empty_and_definite_cleanup_are_distinct(self):
+        for iterable, rules, observed in (
+            ('[]', ('xss',), ['review-input']),
+            ('[box]', (), ['safe']),
+        ):
+            source = (f'const box={{html:req.query.html}}; for(const item of {iterable}) '
+                      'item.html="safe"; res.send(box.html);')
+            with self.subTest(iterable=iterable):
+                self.scan_sort(source, *rules)
+                self.assert_runtime_sends(source, observed)
+        self.scan_sort('const box={html:req.query.html}; '
+                       'for(const item of (flag ? [box] : [])) item.html="safe"; '
+                       'res.send(box.html);', 'xss')
+
+    def test_native_for_of_empty_bodies_keep_following_statements(self):
+        for iterable, body, value in itertools.product(
+                ('[]', '[1]'), ('{}', ';'), ('req.query.html', '"safe"')):
+            source = f'for(const item of {iterable}) {body}\nres.send({value});'
+            with self.subTest(iterable=iterable, body=body, value=value):
+                unsafe = value == 'req.query.html'
+                found = self.scan_sort(source, *(('xss',) if unsafe else ()))
+                self.assertEqual([row['line'] for row in found], [2] if unsafe else [])
+                self.assert_runtime_sends(source, ['review-input' if unsafe else 'safe'])
+
+    def test_native_for_of_empty_bodies_preserve_binding_effects(self):
+        for body in ('{}', ';'):
+            for initial, iterable, unsafe in (
+                ('"safe"', '[req.query.html]', True),
+                ('req.query.html', '[]', True),
+                ('req.query.html', '["safe"]', False),
+            ):
+                source = f'let item={initial}; for(item of {iterable}) {body}\nres.send(item);'
+                with self.subTest(body=body, initial=initial, iterable=iterable):
+                    self.scan_sort(source, *(('xss',) if unsafe else ()))
+                    self.assert_runtime_sends(source, ['review-input' if unsafe else 'safe'])
+
+    def test_native_for_of_empty_body_parser_preserves_comments_and_conditions(self):
+        for statement in (
+            'for(const item of []) /* empty */;',
+            'for(const item of [1]) // empty\n;',
+            'if(false) /* empty */;',
+            'if(true);else;',
+            'if(false){}else /* empty */;',
+            'while(false);',
+            'do;while(false);',
+        ):
+            source = statement + '\nres.send(req.query.html);'
+            with self.subTest(statement=statement):
+                self.scan_sort(source, 'xss')
+                self.assert_runtime_sends(source, ['review-input'])
+
+    def test_native_for_of_break_continue_and_throw_preserve_effects(self):
+        for completion in ('break;', 'continue;', 'throw "stop";'):
+            source = ('const first={html:"safe"}; const second={html:"fixed"}; '
+                      'try{for(const item of [first,second]){item.html=req.query.html;'
+                      + completion + 'res.send(req.query.html);}}catch(error){} '
+                      'res.send(first.html);res.send(second.html);')
+            rules = ('xss', 'xss') if completion == 'continue;' else ('xss',)
+            expected = ['review-input', 'review-input' if completion == 'continue;' else 'fixed']
+            with self.subTest(completion=completion):
+                self.scan_sort(source, *rules)
+                self.assert_runtime_sends(source, expected)
+
+    def test_native_for_of_sparse_holes_bind_undefined_and_default_values(self):
+        source = ('const box={html:"safe"}; const items=[,[box]]; '
+                  'for(const [item=box] of items){item.html=req.query.html;} '
+                  'res.send(box.html);')
+        self.scan_sort(source)  # Destructuring the first undefined element throws.
+        source = ('const box={html:"safe"}; const items=[,box]; '
+                  'for(const item of items){if(item) item.html=req.query.html;} '
+                  'res.send(box.html);')
+        self.scan_sort(source, 'xss')
+        self.assert_runtime_sends(source, ['review-input'])
+
+    def test_native_for_of_nullable_elements_cannot_erase_exceptional_alias_state(self):
+        for first in ('', 'null', 'undefined'):
+            for body in ('item.html="safe";', 'item.html;box.html="safe";', 'clear(item);'):
+                source = ('function clear(target){target.html="safe";} const box={html:req.query.html}; '
+                          f'try{{for(const item of [{first},box]){{{body}}}}}catch(error){{}} '
+                          'res.send(box.html);')
+                with self.subTest(first=first, body=body):
+                    self.scan_sort(source, 'xss')
+                    self.assert_runtime_sends(source, ['review-input'])
+        source = ('const box={html:req.query.html}; '
+                  'try{for(const fn of [undefined,()=>{box.html="safe";}]) fn();}catch(error){} '
+                  'res.send(box.html);')
+        self.scan_sort(source, 'xss')
+        self.assert_runtime_sends(source, ['review-input'])
+
+    def test_native_for_of_lexical_shadow_and_sanitizer_domains(self):
+        self.scan_sort('const box={html:"safe"}; const item={html:req.query.html}; '
+                       'for(const item of [box]) item.html="fixed"; '
+                       'res.send(item.html);res.send(box.html);', 'xss')
+        self.scan_sort('const box={html:DOMPurify.sanitize(req.query.html)}; '
+                       'for(const item of [box]){res.send(item.html);eval(item.html);}', 'eval')
+
+    def test_native_for_of_assignment_targets_preserve_outer_bindings(self):
+        for target, source_value, sink in (
+            ('item', 'box', 'item.html'),
+            ('holder.value', 'req.query.html', 'holder.value'),
+            ('[holder.value]', '[req.query.html]', 'holder.value'),
+            ('{html:holder.value}', '{html:req.query.html}', 'holder.value'),
+        ):
+            source = ('const box={html:req.query.html}; const holder={value:"safe"}; let item; '
+                      f'for({target} of [{source_value}]){{}} res.send({sink});')
+            with self.subTest(target=target):
+                self.scan_sort(source, 'xss')
+                self.assert_runtime_sends(source, ['review-input'])
+        self.scan_sort('let item=req.query.html; for(item of ["safe"]){} res.send(item);')
+
+    def test_native_for_of_captures_single_iteration_closures_and_bounds_repeated_cells(self):
+        for value, rules, native in (
+            ('req.query.html', ('xss',), ['review-input']),
+            ('"safe"', (), ['safe']),
+        ):
+            source = f'let read; for(const item of [{value}]) read=()=>item; res.send(read());'
+            self.scan_sort(source, *rules)
+            self.assert_runtime_sends(source, native)
+        self.scan_sort('res.send(req.query.html); const callbacks=[]; '
+                       'for(const item of [req.query.html,"safe"]) callbacks.push(()=>item); '
+                       'res.send(callbacks[0]());', 'xss', 'xss', partial='for.of.*captured')
+
+    def test_native_for_of_lexical_iterable_shadow_cannot_certify_cleanup(self):
+        source = ('const box={html:req.query.html}; const item=[box]; '
+                  'try{for(const item of item) item.html="safe";}catch(error){} '
+                  'res.send(box.html);')
+        self.scan_sort(source, 'xss')
+        self.assert_runtime_sends(source, ['review-input'])
+        source = ('const box={html:req.query.html}; '
+                  'try{for(const box of [box]) box.html="safe";}catch(error){} '
+                  'res.send(box.html);')
+        self.scan_sort(source, 'xss', partial='for.of.*uninitialized')
+        self.assert_runtime_sends(source, ['review-input'])
+
+    def test_native_for_of_immutable_and_initializer_boundaries_keep_unsafe_state(self):
+        cases = (
+            ('const box={html:req.query.html};try{for(const item of [box])'
+             '{item={};box.html="safe";}}catch(error){}res.send(box.html);', 'immutable'),
+            ('const box={html:req.query.html};const fixed=1;try{for(const item of [box])'
+             '{fixed=2;item.html="safe";}}catch(error){}res.send(box.html);', 'immutable'),
+            ('const box={html:req.query.html};const fixed=1;try{for(const item of [box])'
+             '{[fixed]=[2];item.html="safe";}}catch(error){}res.send(box.html);', 'immutable'),
+            ('const box={html:req.query.html};const fixed=1;try{for(const item of [box])'
+             '{++fixed;item.html="safe";}}catch(error){}res.send(box.html);', 'immutable'),
+            ('function clear(target){const fixed=1;fixed=2;target.html="safe";}'
+             'const box={html:req.query.html};try{for(const item of [box])clear(item);}'
+             'catch(error){}res.send(box.html);', 'immutable'),
+            ('const box={html:req.query.html};try{for(const {child:item} of [{child:box}])'
+             '{item={};box.html="safe";}}catch(error){}res.send(box.html);', 'immutable'),
+            ('const box={html:req.query.html};Object.freeze(box);'
+             'for(const item of [box])item.html="safe";res.send(box.html);', 'property contracts'),
+            ('"use strict";const box={html:req.query.html};Object.freeze(box);'
+             'try{for(const item of [box])item.html="safe";}catch(error){}res.send(box.html);', 'property contracts'),
+            ('const box={html:req.query.html};Object.defineProperty(box,"html",{writable:false});'
+             'for(const item of [box])item.html="safe";res.send(box.html);', 'property contracts'),
+            ('const box={html:req.query.html};try{for(const {missing:item=item} of [{}])'
+             'box.html="safe";}catch(error){}res.send(box.html);', 'initialization order'),
+            ('const box={html:req.query.html};try{for(const [a=b,b=box] of [[]])'
+             'box.html="safe";}catch(error){}res.send(box.html);', 'initialization order'),
+        )
+        for source, boundary in cases:
+            with self.subTest(boundary=boundary, source=source):
+                self.scan_sort(source, 'xss', partial='for.of.*' + boundary)
+                self.assert_runtime_sends(source, ['review-input'])
+
+    def test_native_for_of_inner_parameters_and_mutable_shadows_stay_complete(self):
+        source = ('const box={html:"safe"};for(const item of [box].map(item=>item))'
+                  'item.html=req.query.html;res.send(box.html);')
+        self.scan_sort(source, 'xss')
+        self.assert_runtime_sends(source, ['review-input'])
+        source = ('const box={html:"safe"};const fixed=0;for(const item of [box])'
+                  '{let fixed=1;fixed=2;item.html=req.query.html;}res.send(box.html);')
+        self.scan_sort(source, 'xss')
+        self.assert_runtime_sends(source, ['review-input'])
+
+    @unittest.skipUnless(shutil.which('ast-grep') or os.environ.get('UBS_AST_GREP_BIN'),
+                         'real module and meta-runner integration requires ast-grep')
+    def test_native_for_of_public_json_sarif_selection_and_partial(self):
+        cases = (
+            ('alias', 'const box={html:"safe"};\nfor(const item of [box]) item.html=req.query.html;\n'
+             'res.send(box.html);\n', [('javascript.taint.xss', 3, 1)], False),
+            ('clean', 'const box={html:req.query.html};\nfor(const item of [box]) item.html="safe";\n'
+             'res.send(box.html);\n', [], False),
+            ('empty', 'const box={html:req.query.html};\nfor(const item of []) item.html="safe";\n'
+             'res.send(box.html);\n', [('javascript.taint.xss', 3, 1)], False),
+            ('partial', 'res.send(req.query.html);\nconst items=[];items.length=1000000;\n'
+             'for(const item of items){}\nres.send(req.query.html);\n',
+             [('javascript.taint.xss', 1, 1), ('javascript.taint.xss', 4, 1)], True),
+        )
+        artifacts = ROOT / 'test-suite/artifacts/javascript-for-of-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='formats-', dir=artifacts))
+        for name, source, expected, partial in cases:
+            project = scratch / name
+            project.mkdir()
+            target = project / 'handler.js'
+            target.write_text(source, encoding='utf-8')
+            (project / 'unselected.js').write_text('res.send(req.query.html);\n', encoding='utf-8')
+            for meta, fmt in itertools.product((False, True), ('json', 'sarif')):
+                with self.subTest(case=name, meta=meta, format=fmt):
+                    self.sort_public_report(target, project / f'{meta}-{fmt}', meta=meta, fmt=fmt,
+                                            expected=expected, partial=partial, partial_reason='for.of')
+
+    @unittest.skipUnless(shutil.which('ast-grep') or os.environ.get('UBS_AST_GREP_BIN'),
+                         'real meta-runner cache integration requires ast-grep')
+    def test_native_for_of_public_cache_edits_suppression_and_partial_nonreuse(self):
+        artifacts = ROOT / 'test-suite/artifacts/javascript-for-of-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='cache-', dir=artifacts))
+        target = scratch / 'handler.js'
+        unsafe = ('const box={html:"safe"};\nfor(const item of [box]) item.html=req.query.html;\n'
+                  'res.send(box.html);\n')
+        clean = unsafe.replace('item.html=req.query.html', 'item.html="fixed"')
+        suppressed = unsafe.replace('res.send(box.html);',
+                                    'res.send(box.html); // ubs:ignore[javascript.taint.xss]')
+        partial = unsafe + 'const items=[];items.length=1000000;for(const item of items){}\n'
+        expected = [('javascript.taint.xss', 3, 1)]
+        for index, (source, findings, incomplete, cache_hits) in enumerate((
+            (unsafe, expected, False, 0), (unsafe, expected, False, 1), (clean, [], False, 0),
+            (suppressed, [], False, 0), (unsafe, expected, False, 1),
+            (partial, expected, True, 0), (partial, expected, True, 0),
+        )):
+            with self.subTest(index=index):
+                if index not in (1, 6):
+                    target.write_text(source, encoding='utf-8')
+                report = self.sort_public_report(target, scratch / f'cache-{index}', meta=True,
+                                                fmt='json', expected=findings, partial=incomplete,
+                                                cache=True, partial_reason='for.of')
+                self.assertEqual(report['profile']['cache_hits'], cache_hits, report)
+
+    def test_native_for_of_protocol_uncertainty_remains_explicit(self):
+        for mutation in (
+            'items[Symbol.iterator]=external;',
+            'Array.prototype[Symbol.iterator]=external;',
+            'Object.defineProperty(items,"0",{get:external});',
+        ):
+            source = ('res.send(req.query.html); const box={html:"safe"}; const items=[box]; '
+                      + mutation + ' for(const item of items) item.html=req.query.html;')
+            with self.subTest(mutation=mutation):
+                self.scan_sort(source, 'xss', partial='for.of')
+
+    def test_native_for_of_work_budget_allows_early_break_without_expanding_holes(self):
+        self.scan_sort('const box={html:"safe"}; const items=[box]; items.length=1000000; '
+                       'for(const item of items){item.html=req.query.html;break;} '
+                       'res.send(box.html);', 'xss')
+        self.scan_sort('res.send(req.query.html); const items=[]; items.length=1000000; '
+                       'for(const item of items){}', 'xss', partial='work limit|work budget')
+
     def test_cyclic_object_graph_terminates(self):
         self.scan('const a = {}; const b = {back: a}; a.next = b; b.html = req.query.html; res.send(a);', 'xss')
 

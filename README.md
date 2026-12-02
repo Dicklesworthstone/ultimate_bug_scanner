@@ -9,7 +9,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT%2BOpenAI%2FAnthropic%20Rider-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
-[![Version](https://img.shields.io/badge/version-5.5.201-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
+[![Version](https://img.shields.io/badge/version-5.5.202-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
 
 <div align="center">
 
@@ -2155,6 +2155,24 @@ selected helper and method identities, and flattens array arguments once.
 Unknown argument lengths, spreadability, species and property protocols retain
 known findings and report incomplete analysis. Conditional object/scalar
 elements cannot turn a possible property write into a definite sanitization.
+
+### JavaScript array iteration
+
+Native array `for...of` loops preserve the identity of object elements, so writes
+through the loop variable reach aliases outside the loop:
+
+```javascript
+const box = { html: "safe" };
+for (const item of [box]) item.html = req.query.html;
+res.send(box.html); // The original object retains the loop's write.
+```
+
+The loop captures its array once and reads live elements and length on each
+iteration. Supported destructuring, selected helpers, nested loops, breaks,
+continues and exceptions retain their heap effects. Proven empty arrays leave
+the body unexecuted. Unknown extents, custom iterators, unsupported property
+contracts and lexical-binding completion cases preserve known findings and
+report incomplete analysis instead of certifying a later cleanup.
 
 ### JavaScript array predicate callbacks
 

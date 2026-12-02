@@ -1166,10 +1166,22 @@ version_compare() {
 resolve_release_tag() {
   [ "$VERSION" = "main" ] || return 0
   [ -n "${UBS_ARTIFACT_BASE:-}" ] && return 0
-  command -v curl >/dev/null 2>&1 || return 0
-  local effective tag
-  effective="$(curl -fsSL --max-time 5 -o /dev/null -w '%{url_effective}' \
-    "https://github.com/Dicklesworthstone/ultimate_bug_scanner/releases/latest" 2>/dev/null)" || return 0
+  local effective tag latest_url
+  latest_url="https://github.com/Dicklesworthstone/ultimate_bug_scanner/releases/latest"
+  if command -v curl >/dev/null 2>&1; then
+    effective="$(curl -fsSL --max-time 5 -o /dev/null -w '%{url_effective}' "$latest_url" 2>/dev/null)" || return 0
+  elif command -v wget >/dev/null 2>&1; then
+    # GNU Wget exposes redirect headers with --server-response. Accept a
+    # single redirect and a successful terminal response before pinning it.
+    effective="$(LC_ALL=C wget --spider --server-response --tries=1 --timeout=5 \
+      --max-redirect=1 --https-only --secure-protocol=TLSv1_2 -- "$latest_url" 2>&1 | awk '
+      /^  HTTP\// { status = $2; if (status ~ /^3/) redirects++ }
+      /^  / && status ~ /^3/ && tolower($1) == "location:" { locations++; url = $2 }
+      END { if (redirects != 1 || locations != 1 || status !~ /^2[0-9][0-9]$/) exit 1; print url }
+    ')" || return 0
+  else
+    return 0
+  fi
   tag="${effective##*/}"
   if [[ "$effective" == "https://github.com/Dicklesworthstone/ultimate_bug_scanner/releases/tag/$tag" \
         && "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then

@@ -47,6 +47,11 @@ entry = mapping[url]
 effective_url = url
 if isinstance(entry, dict):
     effective_url = entry['effective_url']
+    if '--spider' in args and '--server-response' in args:
+        print('  HTTP/1.1 302 Found', file=sys.stderr)
+        print('  Location: ' + effective_url, file=sys.stderr)
+        print('  HTTP/1.1 200 OK', file=sys.stderr)
+        sys.exit(0)
     data = b''
 else:
     source = pathlib.Path(entry)
@@ -315,6 +320,41 @@ class ReleaseCandidateInstallTests(unittest.TestCase):
                     for name, pin in self.manifest.assets.items() if pin != empty_digest}
         self.assertEqual({url for url in fetched if "/modules/" in url}, expected)
         self.assertFalse(any("/main/" in url for url in fetched), fetched)
+        self.assert_offline_scan()
+
+    def test_wget_only_latest_install_rejects_foreign_tag_and_accepts_the_selected_release(self):
+        self.use_default_delivery()
+        tools = self.root / "wget-only"
+        tools.mkdir()
+        # Keep every other executable available to the installer and scanner.
+        # Both Bash and the Python runtime publisher must actually use wget.
+        for directory in os.get_exec_path(self.env):
+            if not os.path.isdir(directory):
+                continue
+            for source in Path(directory).iterdir():
+                target = tools / source.name
+                if source.name != "curl" and not target.is_symlink() and source.is_file() and os.access(source, os.X_OK):
+                    target.symlink_to(source.resolve())
+        self.env["PATH"] = str(tools)
+        self.assertIsNone(shutil.which("curl", path=self.env["PATH"]))
+        self.assertIsNotNone(shutil.which("wget", path=self.env["PATH"]))
+
+        latest = RELEASE_URL + "/latest"
+        mapping = json.loads(self.url_map.read_text())
+        selected = mapping[latest]
+        mapping[latest] = {"effective_url": f"https://other.invalid/releases/tag/v{self.version}"}
+        self.url_map.write_text(json.dumps(mapping))
+        result = self.run_install(standalone=True, expected=1)
+        self.assertIn("Could not resolve latest release to an exact version", result.stdout + result.stderr)
+        self.assertEqual(self.fetches(), [latest])
+        self.assertFalse((self.destination / "ubs").exists())
+
+        mapping[latest] = selected
+        self.url_map.write_text(json.dumps(mapping))
+        self.run_install(standalone=True)
+        self.assert_complete_install()
+        self.assertIn(self.artifact_base + "/SHA256SUMS.minisig", self.fetches())
+        self.assertNotIn(RELEASE_URL + "/latest/download/ubs", self.fetches())
         self.assert_offline_scan()
 
     def test_default_latest_rejects_actual_v5526_without_publishing(self):

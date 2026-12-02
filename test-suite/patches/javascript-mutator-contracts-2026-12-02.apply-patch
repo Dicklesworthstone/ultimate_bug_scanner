@@ -1,0 +1,184 @@
+*** Begin Patch
+*** Update File: modules/helpers/ubs_core/analyzers/taint_js.py
+@@
+         for ref in refs:
+             slots = state.heap[ref]
+             length = state.array_lengths[ref]
+             precise = len(refs) == 1 and ref not in state.weak_refs and length is not None
+             numeric = {key: value for key, value in slots.items() if self.array_index(key) is not None}
++            if (method != 'join' and not (method == 'reverse' and length in {0, 1})
++                    and not self.array_mutation_contract(ref, state)):
++                self.incomplete.add(f'Array.{method} requires ordinary writable indexed properties')
++                # Native mutators can fail before or between indexed writes
++                # (nonwritable length, frozen/sealed slots, inherited setters).
++                # Neither their successful result nor the pre-call array is
++                # an exact model of every exceptional path. Retain both old
++                # elements and possible moved/inserted elements on the shared
++                # allocation, including stores visible to a caught failure.
++                inherited = [value for name in ('Array.prototype', 'Object.prototype')
++                             for key, value in state.heap.get(('builtin', name), {}).items()
++                             if key is None or self.array_index(key) is not None]
++                possible = _join(*numeric.values(), slots.get(None, frozenset()), *inherited)
++                if method in {'push', 'unshift'}:
++                    possible = _join(possible, *values)
++                elif method in {'pop', 'shift'}:
++                    returned = _join(returned, possible)
++                self.engine.budget.spend(1 + len(numeric) + len(inherited))
++                for key, previous in numeric.items():
++                    slots[key] = _alternatives(previous, possible)
++                slots[None] = _alternatives(slots.get(None, _ABSENT), possible)
++                state.array_lengths[ref] = None
++                self.throws.append((frozenset(), state.copy()))
++                continue
+             if method == 'join':
+*** Update File: test-suite/quality/test_taint_js_heap.py
+@@
+-    def test_splice_insertions_and_shifts_reach_aliases(self):
++    def test_mutators_preserve_frozen_array_evidence_through_aliases_and_helpers(self):
++        for method, initializer in (('pop', '[req.query.html]'),
++                                    ('shift', '[req.query.html,"safe"]'),
++                                    ('reverse', '[req.query.html,"safe"]')):
++            for helper in (False, True):
++                call = (f'function change(value){{value.{method}();}} change(alias);'
++                        if helper else f'alias.{method}();')
++                source = (f'const items={initializer}; const alias=items; Object.freeze(items); '
++                          f'try{{{call}}}catch(error){{}} res.send(items[0]);')
++                with self.subTest(method=method, helper=helper):
++                    self.assert_runtime_sends(source, ['review-input'])
++                    self.scan_sort(source, 'xss', partial=f'Array.{method}.*writable')
++
++    def test_mutators_preserve_partial_writes_before_native_failure(self):
++        cases = (
++            ('shift', 'Object.seal(items);', 'items.shift();'),
++            ('reverse', 'Object.defineProperty(items,"1",{writable:false});', 'items.reverse();'),
++            ('unshift', 'Object.defineProperty(items,"length",{writable:false});', 'items.unshift("fixed");'),
++        )
++        for method, setup, call in cases:
++            source = ('const items=["safe",req.query.html]; ' + setup
++                      + ' try{' + call + '}catch(error){} res.send(items[1]);')
++            with self.subTest(method=method):
++                self.assert_runtime_sends(source, ['review-input'])
++                self.scan_sort(source, 'xss', partial=f'Array.{method}.*writable')
++        source = ('const items=["safe",req.query.html]; Object.seal(items); '
++                  'try{items.shift();}catch(error){} res.send(items[0]); res.send(items[1]);')
++        self.assert_runtime_sends(source, ['review-input', 'review-input'])
++        self.scan_sort(source, 'xss', 'xss', partial='Array.shift.*writable')
++
++    def test_mutator_catch_local_sinks_observe_partial_writes(self):
++        for method, setup in (
++            ('shift', 'Object.seal(items);'),
++            ('reverse', 'Object.defineProperty(items,"1",{writable:false});'),
++        ):
++            for helper in (False, True):
++                call = (f'function change(value){{value.{method}();}} change(items);'
++                        if helper else f'items.{method}();')
++                source = ('const items=["safe",req.query.html]; ' + setup + ' try{' + call
++                          + 'items[0]="fixed";}catch(error){res.send(items[0]);}')
++                with self.subTest(method=method, helper=helper):
++                    self.assert_runtime_sends(source, ['review-input'])
++                    self.scan_sort(source, 'xss', partial=f'Array.{method}.*writable')
++
++    def test_mutator_failures_keep_argument_effects_and_skip_later_cleanup(self):
++        for method in ('push', 'unshift', 'pop', 'shift'):
++            source = ('const items=[]; const box={html:"safe"}; Object.freeze(items); '
++                      f'try{{items.{method}(box.html=req.query.html);box.html="fixed";}}'
++                      'catch(error){} res.send(box.html);')
++            with self.subTest(method=method):
++                self.assert_runtime_sends(source, ['review-input'])
++                self.scan_sort(source, 'xss', partial=f'Array.{method}.*writable')
++        source = ('const items=[]; Object.defineProperty(items,"length",{writable:false}); '
++                  'try{items.push(req.query.html);}catch(error){} res.send(items[0]);')
++        self.assert_runtime_sends(source, [None])
++        # Descriptor details are deliberately unresolved. The retained inserted
++        # alternative is a conservative partial result, not a native finding.
++        self.scan_sort(source, 'xss', partial='Array.push.*writable')
++
++    def test_mutators_keep_clean_metadata_and_ordinary_array_precision(self):
++        for source, expected, rules in (
++            ('const items=[req.query.html]; items.pop(); res.send(items[0]);', [None], ()),
++            ('const items=[req.query.html,"safe"]; items.shift(); res.send(items[0]);', ['safe'], ()),
++            ('const items=[req.query.html,"safe"]; items.reverse(); res.send(items[0]);', ['safe'], ()),
++            ('const items=[req.query.html]; items.unshift("safe"); res.send(items[0]); res.send(items[1]);',
++             ['safe', 'review-input'], ('xss',)),
++            ('const items=[]; const size=items.push(req.query.html); res.send(size); res.send(items[0]);',
++             [1, 'review-input'], ('xss',)),
++        ):
++            with self.subTest(source=source):
++                self.assert_runtime_sends(source, expected)
++                self.scan_sort(source, *rules)
++        for method in ('push', 'unshift'):
++            source = ('const items=[]; Object.freeze(items); let count=0; '
++                      f'try{{count=items.{method}(req.query.html);}}catch(error){{}} res.send(count);')
++            with self.subTest(method=method):
++                self.assert_runtime_sends(source, [0])
++                self.scan_sort(source, partial=f'Array.{method}.*writable')
++
++    def test_mutators_preserve_inherited_slots_and_noop_reverse_precision(self):
++        for prototype in ('Array.prototype', 'Object.prototype'):
++            source = (f'{prototype}[0]=req.query.html; const items=[,"safe"]; '
++                      'res.send(items.shift());')
++            with self.subTest(prototype=prototype):
++                self.assert_runtime_sends(source, ['review-input'])
++                self.scan_sort(source, 'xss', partial='Array.shift.*writable')
++        for initializer, expected, rules in (('[]', [None], ()),
++                                              ('[req.query.html]', ['review-input'], ('xss',))):
++            source = f'const items={initializer}; Object.freeze(items); items.reverse(); res.send(items[0]);'
++            with self.subTest(initializer=initializer):
++                self.assert_runtime_sends(source, expected)
++                self.scan_sort(source, *rules)
++        self.scan_sort('const items=[req.query.html]; Object.freeze({items}); '
++                       'items.pop(); res.send(items[0]);')
++
++    @unittest.skipUnless(shutil.which('ast-grep') or os.environ.get('UBS_AST_GREP_BIN'),
++                         'real module and meta-runner integration requires ast-grep')
++    def test_mutator_contracts_public_json_sarif_preserve_partial_findings(self):
++        cases = (
++            ('frozen', 'const items=[req.query.html];\nObject.freeze(items);\n'
++             'try{items.pop();}catch(error){}\nres.send(items[0]);\n',
++             [('javascript.taint.xss', 4, 1)], True),
++            ('partial-write', 'const items=["safe",req.query.html];\nObject.seal(items);\n'
++             'try{items.shift();}catch(error){}\nres.send(items[0]);\nres.send(items[1]);\n',
++             [('javascript.taint.xss', 4, 1), ('javascript.taint.xss', 5, 1)], True),
++            ('ordinary', 'const items=[req.query.html];\nitems.pop();\nres.send(items[0]);\n', [], False),
++        )
++        artifacts = ROOT / 'test-suite/artifacts/javascript-mutator-contracts-public'
++        artifacts.mkdir(parents=True, exist_ok=True)
++        scratch = Path(tempfile.mkdtemp(prefix='formats-', dir=artifacts))
++        for name, source, expected, partial in cases:
++            project = scratch / name
++            project.mkdir()
++            target = project / 'handler.js'
++            target.write_text(source, encoding='utf-8')
++            (project / 'unselected.js').write_text('res.send(req.query.html);\n', encoding='utf-8')
++            for meta, fmt in itertools.product((False, True), ('json', 'sarif')):
++                with self.subTest(case=name, meta=meta, format=fmt):
++                    self.sort_public_report(target, project / f'{meta}-{fmt}', meta=meta, fmt=fmt,
++                                            expected=expected, partial=partial, partial_reason='writable')
++
++    @unittest.skipUnless(shutil.which('ast-grep') or os.environ.get('UBS_AST_GREP_BIN'),
++                         'real meta-runner cache integration requires ast-grep')
++    def test_mutator_contracts_public_cache_edits_and_suppression(self):
++        artifacts = ROOT / 'test-suite/artifacts/javascript-mutator-contracts-public'
++        artifacts.mkdir(parents=True, exist_ok=True)
++        scratch = Path(tempfile.mkdtemp(prefix='cache-', dir=artifacts))
++        target = scratch / 'handler.js'
++        unsafe = ('const items=[req.query.html];\nObject.freeze(items);\n'
++                  'try{items.pop();}catch(error){}\nres.send(items[0]);\n')
++        clean = unsafe.replace('Object.freeze(items);', '')
++        suppressed = unsafe.replace('res.send(items[0]);',
++                                    'res.send(items[0]); // ubs:ignore[javascript.taint.xss]')
++        expected = [('javascript.taint.xss', 4, 1)]
++        for index, (source, findings, partial, hits) in enumerate((
++            (clean, [], False, 0), (clean, [], False, 1),
++            (unsafe, expected, True, 0), (unsafe, expected, True, 0),
++            (suppressed, [], True, 0), (clean, [], False, 1),
++        )):
++            with self.subTest(index=index):
++                target.write_text(source, encoding='utf-8')
++                report = self.sort_public_report(target, scratch / f'cache-{index}', meta=True,
++                                                fmt='json', expected=findings, partial=partial,
++                                                cache=True, partial_reason='writable')
++                self.assertEqual(report['profile']['cache_hits'], hits, report)
++
++    def test_splice_insertions_and_shifts_reach_aliases(self):
+*** End Patch

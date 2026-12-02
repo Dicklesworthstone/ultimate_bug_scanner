@@ -270,23 +270,18 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.layer == "findings-sarif":
-        from ubs_core.findings_merge import load_sink, to_sarif
+        from ubs_core.findings_merge import write_sarif
 
         try:
-            doc = json.loads(Path(args.combined).read_text(encoding="utf-8"))
-            if args.findings:
-                # Module summaries group and cap samples. SARIF needs the
-                # complete concrete records, not one locationless group.
-                doc["findings"] = list(load_sink(Path(args.findings)))
-            sarif = to_sarif(
-                doc,
+            write_sarif(
+                Path(args.combined), sys.stdout,
+                findings=Path(args.findings) if args.findings else None,
                 git_blob_base=args.blob,
                 git_top=args.top,
                 git_remote=args.repo,
                 git_commit=args.rev,
                 sarif_automation_id=args.auto,
             )
-            sys.stdout.write(json.dumps(sarif, indent=2) + "\n")
             return 0
         except Exception as exc:
             print(f"findings-sarif: {exc}", file=sys.stderr)

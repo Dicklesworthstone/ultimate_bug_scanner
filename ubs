@@ -101,7 +101,7 @@ if [[ "$UBS_KEEP_TEMP" == "1" ]]; then
   unset _ubs_arg
 fi
 
-UBS_VERSION="5.5.205"
+UBS_VERSION="5.5.206"
 # Installed releases prepare a complete, version-bound cache before publication.
 # This literal marker is parsed as data by the updater, never evaluated remotely.
 UBS_RELEASE_GENERATIONS=1
@@ -215,21 +215,21 @@ MODULE_PATH_TEMPLATE_LATEST="$REPO_RAW_LATEST/modules/ubs-%s.sh"
 
 # Known-good module digests (sha256) for supply-chain verification.
 declare -A MODULE_CHECKSUMS=(
-  [bash]='458e4ec5587c0fe5df9ead8ddfcbe2085a2dbbeccf7b925f366b326ac2923515'
-  [cpp]='d941f4a03d7756fd3cd4a95bf727931c67fc200f9569314b3e9fda602ef604d6'
-  [csharp]='febb657f39f64ccb8303bc57acb07cff2d327ed053f8a0200e8fa0fa034811b9'
-  [elixir]='71733aa1a8bd591f84cf7954d24b89f55de9fec3778198baa57f4bdfc93f5228'
-  [golang]='f9869fbd1a070b5c90a44862746d2ecd369461703df704ba38ec52f1cc459892'
-  [hcl]='fbda36d8830f2d4a4ee60d5890ede69bddc86b9318172fa257651bdcfcb7ec90'
-  [java]='8634b5a8ffa7734e8ab537dc4c20f0277a3253a91d73a4fb7f22d4e48858512c'
-  [js]='1a7259dedcdbb18a07679fff74f363cea3ca04b3cd605203f6210aa1ddfdbd60'
-  [kotlin]='8f5f69f36dedc16408f315621c6543923e1700816f05b7d424c84bbad0c694da'
-  [php]='4d607c89be784a2dc7c00c5436644f1f40a351e5964ca4bc61f33a82528a4744'
-  [python]='f52c88f567d255fc090bb8fcb485fd7b656136c934804b4f8c37da4bffb4a7c2'
-  [ruby]='096746cc070c73d2e9a1c1345912033790af756e3b2e30f8f17e0f33dc5fe4b1'
-  [rust]='2ee8625a1bd1beb73d3ecf0ed742466dd1c4efbb0bf4f6d33a85bf2ec7e4bdfb'
-  [sql]='55c28429fab847fb4fb8c4e5cc8ef5ada7c90d02cf63b13c3b1b55b450a127a0'
-  [swift]='1be7d5b5f072d49b090dc8e395b302fb72eff0ce7f16e51f88d32da0c0713b78'
+  [bash]='f47a40156fbe7922c83393e28278f883038de4734b91d571bc52f3e5753fc49e'
+  [cpp]='6b387638141466bc37cad5b341fea21c56fb74b1baef1edc89e84af93573d246'
+  [csharp]='03c91ba02c420d2d65d32febd980dfc8ae244b176da1769ea6bf161ac85d4f94'
+  [elixir]='9c1557118d7544366cf762a4c7c7cc5c6cf5459212bd8f8c34c42161c53d6a12'
+  [golang]='10e16cf895796efeba058cf6a232ea97a22a1216401564560a16376f0327150e'
+  [hcl]='beb160889c31b56b8f7067fd7da87cc7a049400f4691cdfa683188d82a4aae4b'
+  [java]='8a52445b00d2a42758bb098c62f99660b5e3d53c91fa2018eb678abc1f5bedfe'
+  [js]='a9b06e77899461cbc6d716c296833328fe8ced4c2280230479af035544d2785e'
+  [kotlin]='c95b541e732e1699895e027731b870c7ecb346e368b8d05d4c9afdf22cd20f7a'
+  [php]='7d193209deffca334886500744289f6b299c0363a64727f7d6c7d2d7b32e94b4'
+  [python]='7b4c7360aa523988397eca7ff1b460a09f274c8cca9265955acf9b3caf5b028c'
+  [ruby]='3999a8bbd0ddccbd5d2c31601fb816c60b33c9d94e2d79011daeb9feef056a7b'
+  [rust]='3b2dd734d45396163996726be4d9a2d9dc6f1878b43082b72e97bb9483d4ebdb'
+  [sql]='897d5eb13df8ecc3ae036d12c732f45323aacd4c6e20c0465c11b9daa5b6b9bb'
+  [swift]='f23b132fa9c0632164d9f81e907a38d1ced4d01c14bf06af4bf4da46143d338e'
 )
 
 # Helper assets used by some modules (AST correlation and type narrowing).
@@ -346,7 +346,7 @@ declare -A HELPER_CHECKSUMS=(
   ['helpers/ubs_core/bash_rules.py']='8c4f1c6cffd143580876f2596494249966feb5eecf4104f531d45b837ed2d5a1'
   ['helpers/ubs_core/bash_scan.py']='8eb81829045a842c136839137e0d5b59b3ba11cb6b04e0e471aa3f6be8a27db1'
   ['helpers/ubs_core/cache.py']='6adc6bdfb0f6d6b7024720e9fc9ba9968580d73822469441ffcc0f1387d53c77'
-  ['helpers/ubs_core/cli.py']='6d8d9a4628eb12fb83f2d031895e0ab29411493485cb0639e3055aa433f453eb'
+  ['helpers/ubs_core/cli.py']='380acd70e0fb48f0c9ab851dbf89d0190cbaac4cd59898000c47d00fa2c92393'
   ['helpers/ubs_core/cpp_detectors/__init__.py']='b74840d5af31f44ac13703f3c66f6968af4207c9ce08f3c0ae1010cd62c4fabd'
   ['helpers/ubs_core/cpp_detectors/archive_entry.py']='dd83df898f3c856fa769aaa754e172afc2607b22202a9984dd11802bb429b44e'
   ['helpers/ubs_core/cpp_detectors/async_errors.py']='e3c03636656ec7477e940520806c8080326ec7700b0e0cb6d702c8ef0a0ed713'
@@ -409,7 +409,7 @@ declare -A HELPER_CHECKSUMS=(
   ['helpers/ubs_core/elixir_scan.py']='8f67a307a4d7b4c989ff54f948bf3e6ed77dacc5c77a2c251df7594784982e06'
   ['helpers/ubs_core/explain.py']='9838afd5b0e30c9638be1a003d790ac970cabc4c658cc6cd43abd2de9335d2b6'
   ['helpers/ubs_core/external_tools.py']='c827634594248cfcd892f45b2ee9432d16a8160157a2150fe279d6ae20afbe93'
-  ['helpers/ubs_core/findings_merge.py']='9f96aefd70746dbdc4b4ddfd15c7261c2a63f28e33e24ad1123a0c8ca76c4865'
+  ['helpers/ubs_core/findings_merge.py']='b14182b067b9a440270d8f3a05e7bd25ba3662d70459aae20b226dac5a718d8b'
   ['helpers/ubs_core/go_ast.py']='f459406b41a7aa4b5fd0af7cce5a961811d0bffd499fb99825ed631ec96d0f0d'
   ['helpers/ubs_core/go_detectors/__init__.py']='70cc7219036b6d704d9a9e9414c623b4d0eb65ef26e12aac19c8ba6aa055ba41'
   ['helpers/ubs_core/go_detectors/archive_extraction.py']='f0b25a44ccf1b0f374feb9e8fc7486b618eccf817348151d1a0583b7496fe6a7'
@@ -605,7 +605,7 @@ declare -A HELPER_CHECKSUMS=(
   ['helpers/ubs_core/swift_rules.py']='a832cfbaa194d08944d2cc18b4683eb0ddc78b845da8de77163cb6882d605826'
   ['helpers/ubs_core/swift_scan.py']='91504af9bed66c81d0adf97323701d42e2cb54066f854a0c2beed03e8cca251b'
   ['helpers/ubs_core/taint_flow.py']='b50925e0f4bf7263f41650a1274c208b5e2c2a994d7cdfd518fb26b3dd5251cf'
-  ['lib/ubs-common.sh']='434a09949d30af1f14dbe94df9ba34abb1ee1fb3a88b1c60a119f88c4dcce930'
+  ['lib/ubs-common.sh']='06d9cebbd72c1850aba3b4ceb9aa7d369a6bac0e603e4e1939431730e3e6ee1b'
 )
 
 # contract.json as shipped by earlier releases (sha256 -> first tag), kept out
@@ -10389,11 +10389,9 @@ merge_json_scanners(){
     ' "${jsons[@]}"
 }
 
-# Re-assert run-level completion state on the combined document, after every
-# transformation that could have rewritten it (findings merge, --new-only
-# filtering). Execution state is an invariant of the run: a finding filter
-# changes findings, never whether every requested scanner completed (issue
-# #104). An abnormal module exit is recorded here — with the same
+# Record run-level completion on the compact scanner summaries. The merger
+# carries these fields through baseline filtering and ledger publication.
+# An abnormal module exit is recorded here — with the same
 # error/reason/exit_code identity the old minimal envelope carried — instead
 # of replacing the whole result and throwing away the healthy scanners'
 # evidence (issue #105).
@@ -10442,6 +10440,7 @@ generate_combined_json(){
   local COMBINED_JSON_FILE="$TMPDIR_RUN/combined.pending.json"
   local t0; t0="$(now_ms)"
   merge_json_scanners >"$COMBINED_JSON_FILE" 2>/dev/null || return 1
+  qualify_combined_json || return 1
   # K2 findings parity: merge any contract-v2 module's NDJSON findings sink
   # (<lang>.findings.json) into a top-level findings[] array. A no-op for
   # modules still on the per-category summary schema.
@@ -10482,10 +10481,12 @@ generate_combined_json(){
           '. + [{language:"ubs",status:"error",module_error:"FINDINGS_MERGE_ERROR",message:$message}]')"
         say_err "${RED}${X}${RESET} FINDINGS_MERGE_ERROR: $merge_message"
         [[ ! -s "$TMPDIR_RUN/findings-merge.err" ]] || tail -n 20 "$TMPDIR_RUN/findings-merge.err" >&2
+        # The atomic merger left the summary in place. Record the new failure
+        # there without rereading a successfully assembled findings ledger.
+        qualify_combined_json || return 1
       fi
     fi
   fi
-  qualify_combined_json || return 1
   mv -f -- "$COMBINED_JSON_FILE" "$published" || return 1
   PROFILE_MERGE_MS=$(( PROFILE_MERGE_MS + $(now_ms) - t0 ))
   return 0

@@ -22,7 +22,7 @@ HELPERS_DIR = REPO_ROOT / "modules" / "helpers"
 if str(HELPERS_DIR) not in sys.path:
     sys.path.insert(0, str(HELPERS_DIR))
 
-from ubs_core.findings_merge import load_sink, merge, to_sarif  # noqa: E402
+from ubs_core.findings_merge import load_sink, merge, to_sarif, write_sarif  # noqa: E402
 
 
 def sarif_uri(path) -> str:
@@ -77,6 +77,59 @@ def decode_report(test: unittest.TestCase, text: str, context: str = "scanner ou
 
 
 class FindingsMergeTests(unittest.TestCase):
+    def test_streamed_sarif_preserves_late_metadata_ast_and_interleaved_languages(self):
+        records = [{"rule": str(i), "path": "a b", "line": i + 1, "lang": lang}
+                   for i, lang in enumerate(("", "js", "python", "", "js"))]
+        doc = {"findings": records, "scanners": [
+            {"extras": {"ast_findings": [records[0], records[1]]}, "language": "python"},
+            {"language": "ruby", "extras": {"ast_findings": []}}],
+            "extras": {"ast_findings": [records[1]]}, "language": "python",
+            "status": "partial", "exit_code": 2, "version": "test", "message": "scan incomplete"}
+        options = dict(git_blob_base="https://example.invalid/code", git_top=".",
+                       git_remote="https://example.invalid", git_commit="a", sarif_automation_id="ci")
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "combined.json"
+            path.write_text(json.dumps(doc), encoding="utf-8")
+            output = io.StringIO()
+            write_sarif(path, output, **options)
+        report = json.loads(output.getvalue())
+        self.assertEqual(report, to_sarif(doc, **options))
+        self.assertEqual([(r["tool"]["driver"]["name"], [f["ruleId"] for f in r["results"]])
+                          for r in report["runs"]], [
+            ("ubs-python-heuristics", ["0", "2", "3"]), ("ubs-ruby-heuristics", []),
+            ("ubs-js", ["1", "4"]), ("ubs-python-ast", ["1"]),
+            ("ubs-python-ast", ["0"]), ("ubs-python-ast", ["1"]), ("ubs-ruby-ast", [])])
+        self.assertTrue(all(r["invocations"][0]["exitCode"] == 2 for r in report["runs"]))
+
+    def test_streamed_sarif_validates_entire_ledger_before_stdout(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            path = root / "combined.json"
+            # The malformed last record is beyond the parser's first read.
+            good = {"rule": "sample", "message": "x" * 1024}
+            bad = {"rule": "bad", "extras": {"taint_path": [{}]}}
+            path.write_text(json.dumps({"findings": [good] * 100 + [bad]}), encoding="utf-8")
+            output = io.StringIO()
+            with self.assertRaisesRegex(ValueError, "invalid evidence step"):
+                write_sarif(path, output)
+            self.assertEqual(output.getvalue(), "")
+
+            complete = json.dumps({"findings": [good] * 100})
+            for invalid in (complete[:-1], complete + " trailing"):
+                path.write_text(invalid, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    write_sarif(path, output)
+                self.assertEqual(output.getvalue(), "")
+
+            sink = root / "python.findings.json"
+            path.write_text(json.dumps({"findings": [bad], "language": "python"}), encoding="utf-8")
+            sink.write_text(SINK_PY, encoding="utf-8")
+            write_sarif(path, output, findings=sink)
+            result, = json.loads(output.getvalue())["runs"][0]["results"]
+            self.assertEqual(result["ruleId"], "python.narrowing.partial_none_guard")
+            self.assertEqual(result["locations"][0]["physicalLocation"]["region"],
+                             {"startLine": 17, "startColumn": 9})
+
     def read_report(self, path: Path) -> dict:
         try:
             return json.loads(path.read_text(encoding="utf-8"))

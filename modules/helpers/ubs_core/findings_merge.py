@@ -14,6 +14,7 @@ lights up as each A4 port starts writing the sink.
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import os
 import re
@@ -959,195 +960,91 @@ def _artifact_uri(path: str) -> str:
     return "file://" + encoded if path.startswith("/") else encoded
 
 
-def to_sarif(
-    doc: dict,
-    *,
-    git_blob_base: str = "",
-    git_top: str = "",
-    git_remote: str = "",
-    git_commit: str = "",
-    sarif_automation_id: str = "",
-) -> dict:
-    """Build a SARIF 2.1.0 document from the combined summary document and its findings[].
+def _sarif_result(f: dict, git_blob_base: str, git_top: str) -> dict:
+    project_scoped = f.get("scope") in ("project", "project_aggregate")
+    if project_scoped:
+        _validate_project_record(f)
+    rule_id = str(f.get("rule_id") or f.get("rule") or "")
+    sev = str(f.get("severity") or "warning").lower()
+    level = "error" if sev == "critical" else ("warning" if sev == "warning" else "note")
+    msg = str(f.get("message") or rule_id)
+    res = {"ruleId": rule_id, "level": level, "message": {"text": msg}}
+    if f.get("scope") == "project":
+        res["kind"] = "informational"
+        res["level"] = "none"
+    elif f.get("scope") == "project_aggregate":
+        res["kind"] = "fail"
+    file_path = str(f.get("file") or f.get("path") or "")
+    if file_path:
+        try:
+            line_no = max(1, int(f.get("line", 1) or 1))
+        except (TypeError, ValueError):
+            line_no = 1
+        try:
+            col_no = max(1, int(f.get("col", 1) or 1))
+        except (TypeError, ValueError):
+            col_no = 1
+        loc = {"physicalLocation": {
+            "artifactLocation": {"uri": _artifact_uri(file_path)},
+            "region": {"startLine": line_no, "startColumn": col_no},
+        }}
+        if git_blob_base:
+            # Percent-encode native paths exactly once, including permalinks.
+            encoded = file_path.startswith("file://")
+            rel = file_path[7:] if encoded else file_path
+            top = _uri_path(git_top) if encoded else git_top
+            if top and rel.startswith(top + "/"):
+                rel = rel[len(top) + 1:]
+            elif rel.startswith("./"):
+                rel = rel[2:]
+            if not encoded:
+                rel = _uri_path(rel)
+            loc["properties"] = {"permalink": f"{git_blob_base}/{rel}#L{line_no}"}
+        res["locations"] = [loc]
 
-    Each module scanner is given a run. If scanners is empty, runs are formed
-    from the distinct languages present in findings[], or a default 'ubs' run.
-    """
-    version = str(doc.get("version", "5.3.13"))
-    scanners = doc.get("scanners", []) or []
-    findings = doc.get("findings", []) or []
-    ast_reports = _ast_report_sources(doc)
-    ast_languages = {lang for lang, _ in ast_reports}
+    props = {}
+    if "extras" in f:
+        extras = f["extras"]
+        if not isinstance(extras, dict):
+            raise ValueError("finding extras must be an object")
+        props["extras"] = extras
+        if "taint_path" in extras:
+            steps = extras["taint_path"]
+            if not isinstance(steps, list) or len(steps) > 64:
+                raise ValueError("taint_path must be an array of at most 64 evidence steps")
+            locations = []
+            for order, step in enumerate(steps):
+                if (not isinstance(step, dict)
+                        or not isinstance(step.get("path"), str) or not step["path"]
+                        or type(step.get("line")) is not int or step["line"] < 1
+                        or type(step.get("col")) is not int or step["col"] < 1
+                        or not isinstance(step.get("kind"), str)
+                        or not isinstance(step.get("label"), str)):
+                    raise ValueError("taint_path contains an invalid evidence step")
+                locations.append({"executionOrder": order, "kinds": [step["kind"]], "location": {
+                    "physicalLocation": {"artifactLocation": {"uri": _artifact_uri(step["path"])},
+                                         "region": {"startLine": step["line"], "startColumn": step["col"]}},
+                    "message": {"text": step["kind"] + ": " + step["label"]}}})
+            if locations:
+                res["codeFlows"] = [{"threadFlows": [{"locations": locations}]}]
+    if project_scoped:
+        props["scope"] = f["scope"]
+        props["count"] = f["count"]
+    for field in ("category_id", "confidence", "remediation", "fix"):
+        if f.get(field):
+            props[field] = str(f[field])
+    if f.get("fingerprint"):
+        fp_str = str(f["fingerprint"])
+        props["fingerprint"] = fp_str
+        res["partialFingerprints"] = {"ubs/v1": fp_str}
+    if f.get("suppressed") is not None:
+        props["suppressed"] = bool(f["suppressed"])
+    if props:
+        res["properties"] = props
+    return res
 
-    # Map findings by language
-    findings_by_lang: dict[str, list[dict]] = {}
-    default_lang = str(doc.get("language") or "")
-    for f in findings:
-        lang = str(f.get("lang") or default_lang or "unknown")
-        findings_by_lang.setdefault(lang, []).append(f)
 
-    # Determine ordered list of languages for runs
-    languages: list[str] = []
-    if scanners:
-        for s in scanners:
-            if isinstance(s, dict):
-                l = str(s.get("language") or "")
-                if l and l not in languages:
-                    languages.append(l)
-    for l in findings_by_lang:
-        if l not in languages:
-            languages.append(l)
-    if not languages and default_lang:
-        languages = [default_lang]
-    elif not languages:
-        languages = ["ubs"]
-
-    runs: list[dict] = []
-    for lang in languages:
-        driver_name = f"ubs-{lang}" if lang != "ubs" else "ubs"
-        if lang in ast_languages:
-            driver_name += "-heuristics"
-        run: dict = {
-            "tool": {
-                "driver": {
-                    "name": driver_name,
-                    "version": version,
-                    "informationUri": "https://github.com/Dicklesworthstone/ultimate_bug_scanner",
-                }
-            },
-            "results": [],
-        }
-        if git_remote:
-            prov = {"repositoryUri": git_remote}
-            if git_commit:
-                prov["revisionId"] = git_commit
-            run["versionControlProvenance"] = [prov]
-        if sarif_automation_id:
-            run["automationDetails"] = {"id": sarif_automation_id}
-
-        lang_findings = findings_by_lang.get(lang, [])
-        for f in lang_findings:
-            project_scoped = f.get("scope") in ("project", "project_aggregate")
-            if project_scoped:
-                _validate_project_record(f)
-            rule_id = str(f.get("rule_id") or f.get("rule") or "")
-            sev = str(f.get("severity") or "warning").lower()
-            level = "error" if sev == "critical" else ("warning" if sev == "warning" else "note")
-            msg = str(f.get("message") or rule_id)
-            res: dict = {
-                "ruleId": rule_id,
-                "level": level,
-                "message": {"text": msg},
-            }
-            if f.get("scope") == "project":
-                # SARIF 2.1.0 sections 3.27.9-10: informational results have
-                # level none. Section 3.27.12 permits no source location.
-                res["kind"] = "informational"
-                res["level"] = "none"
-            elif f.get("scope") == "project_aggregate":
-                # A positive aggregate retains its diagnostic level. SARIF
-                # requires kind fail for results whose level is not none.
-                res["kind"] = "fail"
-            file_path = str(f.get("file") or f.get("path") or "")
-            if file_path:
-                try:
-                    line_no = max(1, int(f.get("line", 1) or 1))
-                except (TypeError, ValueError):
-                    line_no = 1
-                try:
-                    col_no = max(1, int(f.get("col", 1) or 1))
-                except (TypeError, ValueError):
-                    col_no = 1
-                loc: dict = {
-                    "physicalLocation": {
-                        "artifactLocation": {"uri": _artifact_uri(file_path)},
-                        "region": {
-                            "startLine": line_no,
-                            "startColumn": col_no,
-                        },
-                    }
-                }
-                if git_blob_base:
-                    # The permalink is a URL too: its path part is encoded
-                    # exactly once, whether the finding named a native path
-                    # or an already encoded file URI.
-                    rel = file_path
-                    encoded = rel.startswith("file://")
-                    top = git_top
-                    if encoded:
-                        rel = rel[7:]
-                        top = _uri_path(git_top) if git_top else ""
-                    if top and rel.startswith(top + "/"):
-                        rel = rel[len(top) + 1:]
-                    elif rel.startswith("./"):
-                        rel = rel[2:]
-                    if not encoded:
-                        rel = _uri_path(rel)
-                    loc["properties"] = {"permalink": f"{git_blob_base}/{rel}#L{line_no}"}
-                res["locations"] = [loc]
-
-            props: dict = {}
-            if "extras" in f:
-                extras = f["extras"]
-                if not isinstance(extras, dict):
-                    raise ValueError("finding extras must be an object")
-                props["extras"] = extras
-                if "taint_path" in extras:
-                    steps = extras["taint_path"]
-                    if not isinstance(steps, list) or len(steps) > 64:
-                        raise ValueError("taint_path must be an array of at most 64 evidence steps")
-                    locations = []
-                    for order, step in enumerate(steps):
-                        if (not isinstance(step, dict)
-                                or not isinstance(step.get("path"), str) or not step["path"]
-                                or type(step.get("line")) is not int or step["line"] < 1
-                                or type(step.get("col")) is not int or step["col"] < 1
-                                or not isinstance(step.get("kind"), str)
-                                or not isinstance(step.get("label"), str)):
-                            raise ValueError("taint_path contains an invalid evidence step")
-                        locations.append({"executionOrder": order, "kinds": [step["kind"]], "location": {
-                            "physicalLocation": {"artifactLocation": {"uri": _artifact_uri(step["path"])},
-                                                 "region": {"startLine": step["line"], "startColumn": step["col"]}},
-                            "message": {"text": step["kind"] + ": " + step["label"]}}})
-                    if locations:
-                        res["codeFlows"] = [{"threadFlows": [{"locations": locations}]}]
-            if project_scoped:
-                props["scope"] = f["scope"]
-                props["count"] = f["count"]
-            if f.get("category_id"):
-                props["category_id"] = str(f["category_id"])
-            if f.get("fingerprint"):
-                fp_str = str(f["fingerprint"])
-                props["fingerprint"] = fp_str
-                res["partialFingerprints"] = {"ubs/v1": fp_str}
-            if f.get("suppressed") is not None:
-                props["suppressed"] = bool(f["suppressed"])
-            if f.get("confidence"):
-                props["confidence"] = str(f["confidence"])
-            if f.get("remediation"):
-                props["remediation"] = str(f["remediation"])
-            if f.get("fix"):
-                props["fix"] = str(f["fix"])
-            if props:
-                res["properties"] = props
-            run["results"].append(res)
-
-        runs.append(run)
-
-    for lang, records in ast_reports:
-        # Reuse the normal location/severity/provenance conversion. This leaf
-        # document has no extras or scanners, so conversion stops after one
-        # level and never counts report-only records in the JSON summary.
-        pack = to_sarif(
-            {"language": lang, "version": version, "findings": records},
-            git_blob_base=git_blob_base, git_top=git_top,
-            git_remote=git_remote, git_commit=git_commit,
-            sarif_automation_id=sarif_automation_id,
-        )
-        for run in pack["runs"]:
-            run["tool"]["driver"]["name"] = f"ubs-{lang}-ast"
-        runs.extend(pack["runs"])
-
+def _sarif_invocations(doc):
     # Invocations for incomplete runs / failed modules. `exitCode` is part of
     # the failed-invocation identity, not decoration: consumers use it to tell
     # an environment failure (2) apart from a findings result, and dropping it
@@ -1185,15 +1082,158 @@ def to_sarif(
             exit_code = int(doc.get("exit_code", 2))
         except (TypeError, ValueError):
             exit_code = 2
-        for r in runs:
-            r["invocations"] = [{
-                "executionSuccessful": False,
-                "exitCode": exit_code,
-                "toolExecutionNotifications": notifications,
-            }]
+        return [{"executionSuccessful": False, "exitCode": exit_code,
+                 "toolExecutionNotifications": notifications}]
+    return []
 
-    return {
-        "version": "2.1.0",
-        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
-        "runs": runs,
-    }
+
+_SARIF_HEADER = {"version": "2.1.0", "$schema": "https://json.schemastore.org/sarif-2.1.0.json"}
+
+
+def _sarif_runs(doc, groups, ast_sources, git_remote, git_commit, sarif_automation_id):
+    """Yield each run header and its ordered finding streams.
+
+    An absent record language inherits its source's language, even when the
+    source declares it after the findings. An empty report-only AST channel
+    still has its own run. Scanner order precedes first-seen finding order.
+    """
+    invocations = _sarif_invocations(doc)
+    version = str(doc.get("version", "5.3.13"))
+    ast_languages = {lang for _, lang in ast_sources}
+    for channel, default in [(0, str(doc.get("language") or "")), *ast_sources]:
+        languages = {}
+        if channel == 0:
+            for scanner in doc.get("scanners") or []:
+                if isinstance(scanner, dict) and scanner.get("language"):
+                    languages.setdefault(str(scanner["language"]), [])
+        for name in groups.get(channel, {}):
+            languages.setdefault(name or default or "unknown", []).append(name)
+        if not languages:
+            languages[default or "ubs"] = []
+        for lang, names in languages.items():
+            driver = f"ubs-{lang}" if lang != "ubs" else "ubs"
+            if channel:
+                driver = f"ubs-{default}-ast"
+            elif lang in ast_languages:
+                driver += "-heuristics"
+            run = {"tool": {"driver": {"name": driver, "version": version,
+                    "informationUri": "https://github.com/Dicklesworthstone/ultimate_bug_scanner"}}}
+            if git_remote:
+                provenance = {"repositoryUri": git_remote}
+                if git_commit:
+                    provenance["revisionId"] = git_commit
+                run["versionControlProvenance"] = [provenance]
+            if sarif_automation_id:
+                run["automationDetails"] = {"id": sarif_automation_id}
+            if invocations:
+                run["invocations"] = invocations
+            yield run, channel, names
+
+
+def to_sarif(doc: dict, *, git_blob_base: str = "", git_top: str = "",
+             git_remote: str = "", git_commit: str = "", sarif_automation_id: str = "") -> dict:
+    """Convert an already materialized module report to SARIF."""
+    groups = {}
+    ast_sources = []
+
+    def add(channel, records, default):
+        by_language = groups.setdefault(channel, {})
+        for record in records:
+            name = str(record.get("lang") or default or "unknown")
+            by_language.setdefault(name, []).append(_sarif_result(record, git_blob_base, git_top))
+
+    add(0, doc.get("findings") or [], doc.get("language"))
+    for channel, (language, records) in enumerate(_ast_report_sources(doc), start=1):
+        ast_sources.append((channel, language))
+        add(channel, records, language)
+    runs = []
+    for run, channel, names in _sarif_runs(doc, groups, ast_sources, git_remote, git_commit, sarif_automation_id):
+        run["results"] = groups[channel][names[0]] if names else []
+        runs.append(run)
+    return {**_SARIF_HEADER, "runs": runs}
+
+
+def write_sarif(combined: Path, output, *, findings: Path | None = None,
+                git_blob_base: str = "", git_top: str = "", git_remote: str = "",
+                git_commit: str = "", sarif_automation_id: str = "") -> None:
+    """Validate and group the report on disk before emitting any public bytes."""
+    db, retained = _open_spill_database("ubs-sarif-")
+    try:
+        db.execute("PRAGMA cache_size = -2048")
+        db.execute("CREATE TABLE results (channel INTEGER, language BLOB, seq INTEGER, payload TEXT,"
+                   " PRIMARY KEY (channel, language, seq)) WITHOUT ROWID")
+        groups = {}
+        sequence = 0
+
+        def add(channel, record):
+            nonlocal sequence
+            if not isinstance(record, dict):
+                raise ValueError("SARIF findings must be objects")
+            name = str(record.get("lang") or "")
+            groups.setdefault(channel, {}).setdefault(name, None)
+            result = _sarif_result(record, git_blob_base, git_top)
+            db.execute("INSERT INTO results VALUES (?,?,?,?)", (
+                channel, name.encode("utf-8", "surrogatepass"), sequence, json.dumps(result)))
+            sequence += 1
+
+        with combined.open(encoding="utf-8") as source:
+            reader = _BaselineJSON(source)
+
+            def summary(channel):
+                metadata = {}
+                for key in reader.members():
+                    if key == "findings" and channel == 1 and findings is None and reader.peek() == "[":
+                        for _ in reader.elements():
+                            add(0, reader.value())
+                    elif key == "extras" and reader.peek() == "{":
+                        for extra in reader.members():
+                            if extra == "ast_findings":
+                                groups.setdefault(channel, {})
+                                for _ in reader.elements():
+                                    add(channel, reader.value())
+                            else:
+                                reader.skip()
+                    elif key == "scanners" and channel == 1 and reader.peek() == "[":
+                        scanners = []
+                        for _ in reader.elements():
+                            if reader.peek() == "{":
+                                scanners.append(summary(len(scanners) + 2))
+                            else:
+                                reader.skip()
+                        metadata["scanners"] = scanners
+                    elif key in {"version", "language", "status", "message", "module_error",
+                                 "exit_code", "failed_modules", "analysis_errors"}:
+                        metadata[key] = reader.value()
+                    elif key == "findings" and channel == 1 and findings is None:
+                        if reader.value() is not None:
+                            raise ValueError("SARIF findings must be an array")
+                    else:
+                        reader.skip()
+                return metadata
+
+            doc = summary(1)
+            if reader.peek():
+                raise ValueError("trailing content after SARIF input")
+        if findings is not None:
+            for record in load_sink(findings):
+                add(0, record)
+        ast_sources = [(channel, str(item.get("language") or doc.get("language") or "unknown"))
+                       for channel, item in enumerate([doc, *doc.get("scanners", [])], start=1)
+                       if channel in groups]
+        db.commit()
+        layout = list(_sarif_runs(doc, groups, ast_sources, git_remote, git_commit, sarif_automation_id))
+        output.write(json.dumps(_SARIF_HEADER)[:-1] + ', "runs": [')
+        for index, (run, channel, names) in enumerate(layout):
+            if index:
+                output.write(",")
+            output.write(json.dumps(run)[:-1] + ', "results": [')
+            streams = [db.execute("SELECT seq,payload FROM results WHERE channel=? AND language=? ORDER BY seq",
+                                  (channel, name.encode("utf-8", "surrogatepass"))) for name in names]
+            for number, (_, payload) in enumerate(heapq.merge(*streams)):
+                if number:
+                    output.write(",")
+                output.write(payload)
+            output.write("]}")
+        output.write("]}\n")
+    finally:
+        _close_spill_database(db, retained)

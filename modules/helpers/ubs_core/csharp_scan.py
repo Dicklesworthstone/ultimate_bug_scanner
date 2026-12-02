@@ -173,6 +173,8 @@ def scan_patterns(
     phase: int,
     ast_ran: bool = False,
     prefilter: Any = None,
+    *,
+    defer_project_gates: bool = False,
 ) -> None:
     """Run one phase of patterns over the file list, writing sink records.
 
@@ -195,7 +197,7 @@ def scan_patterns(
             continue  # legacy cat 20: exact ast-grep detection replaces the heuristic
         if pattern.category in skip:
             continue
-        if pattern.gate_regex is not None and not any(
+        if not defer_project_gates and pattern.gate_regex is not None and not any(
             pattern.gate_regex.search(text) for text in texts.values()
         ):
             continue
@@ -220,7 +222,7 @@ def scan_patterns(
         if not hits:
             continue
         for path, line_no, line_text in hits:
-            sink.write(json.dumps({
+            record = {
                 "rule": pattern.rule_id,
                 "category_id": f"csharp.{slug_for_category(pattern.category)}",
                 "path": str(path),
@@ -229,7 +231,10 @@ def scan_patterns(
                 "severity": pattern.severity,
                 "message": f"{pattern.label} — {line_text}",
                 "suppressed": False,
-            }, ensure_ascii=False) + "\n")
+            }
+            if defer_project_gates and pattern.gate_regex is not None:
+                record["_ubs_csharp_gate"] = pattern.rule_id
+            sink.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
 def load_patterns() -> list:
@@ -655,12 +660,13 @@ def main(argv: list | None = None) -> int:
     project_path = Path(args.project_dir).resolve() if args.project_dir else Path.cwd().resolve()
     base_dir = project_path if project_path.is_dir() else project_path.parent
 
+    scan_errors: list[str] = []
     texts: dict = {}
     for path in files:
         try:
             texts[path] = path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
+        except OSError as exc:
+            scan_errors.append(f"Could not read selected C# source {path}: {exc}")
 
     patterns = load_patterns()
 
@@ -684,7 +690,6 @@ def main(argv: list | None = None) -> int:
     ast_ran = False
     # Every analysis layer that could not complete appends here, so a scan that
     # did not finish is never reported as a finished one (#111).
-    scan_errors: list[str] = []
     semantic_errors: list[str] = []
     if files_to_scan:
         from ubs_core.csharp_rules import _RULES
@@ -716,7 +721,9 @@ def main(argv: list | None = None) -> int:
         prefilter_res = run_prefilter(files_to_scan, prefilter_index)
 
         capturing_sink = CapturingSink()
-        scan_patterns(patterns, texts, capturing_sink, skip, phase=0, prefilter=prefilter_res)
+        fresh_texts = {path: texts[path] for path in files_to_scan if path in texts}
+        scan_patterns(patterns, fresh_texts, capturing_sink, skip, phase=0,
+                      prefilter=prefilter_res, defer_project_gates=True)
         run_detectors(files_to_scan, capturing_sink, skip, base_dir,
                       errors=scan_errors, semantic_errors=semantic_errors)
         run_analyzers(files_to_scan, capturing_sink, skip, base_dir, enable_new=args.enable_new_analyzers,
@@ -739,7 +746,8 @@ def main(argv: list | None = None) -> int:
                 qualify=ast_result_qualifier(texts),
             )
             ast_ran = True
-        scan_patterns(patterns, texts, capturing_sink, skip, phase=1, ast_ran=ast_ran, prefilter=prefilter_res)
+        scan_patterns(patterns, fresh_texts, capturing_sink, skip, phase=1, ast_ran=ast_ran,
+                      prefilter=prefilter_res, defer_project_gates=True)
         # An incomplete analysis must never become the cached answer: the next
         # run would hit the cache and report the findings this one could not
         # produce as a clean, finished scan (#111).
@@ -774,6 +782,10 @@ def main(argv: list | None = None) -> int:
 
     inventory_check({}, _InvSink(), skip, project_path, len(files))
 
+    # Cache source-local candidates. An unchanged lock site can gain or lose
+    # its warning when an await in a different selected file changes.
+    disabled_gates = {p.rule_id for p in patterns if p.gate_regex is not None
+                      and not any(p.gate_regex.search(text) for text in texts.values())}
     with open(args.sink, "w", encoding="utf-8") as sink_file:
         for f in files:
             recs = cached_findings.get(f)
@@ -781,6 +793,11 @@ def main(argv: list | None = None) -> int:
                 recs = capturing_sink.get_for_file(f)
             if recs:
                 for r in suppressions.filter(recs):
+                    if "_ubs_csharp_gate" in r:
+                        if r["_ubs_csharp_gate"] in disabled_gates:
+                            continue
+                        r = dict(r)
+                        del r["_ubs_csharp_gate"]
                     sink_file.write(json.dumps(r, ensure_ascii=False) + "\n")
         for r in inventory_records:
             sink_file.write(json.dumps(r, ensure_ascii=False) + "\n")

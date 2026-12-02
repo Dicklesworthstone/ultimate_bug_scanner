@@ -55,6 +55,59 @@ def record_artifact(case_id: str, data: dict[str, Any]) -> None:
 
 
 class IncrementalCacheTests(unittest.TestCase):
+    def _csharp_lock_selection(self, paths, *, uncached=False):
+        sink = self.test_root / "csharp.ndjson"
+        status = self.test_root / "csharp.json"
+        stats = self.test_root / "csharp-cache.json"
+        env = {**os.environ, "PYTHONPATH": str(HELPERS_DIR), "PYTHONDONTWRITEBYTECODE": "1",
+               "UBS_NO_CACHE": str(int(uncached)), "UBS_CACHE_FILE": str(stats)}
+        skip = ",".join(str(i) for i in range(1, 24) if i != 20)
+        proc = subprocess.run(
+            [sys.executable, "-B", "-m", "ubs_core.csharp_scan", "--project-dir", str(self.project_dir),
+             "--fail-on-warning", "--sink", str(sink), "--status-out", str(status), "--skip", skip],
+            input=b"".join(os.fsencode(path) + b"\0" for path in paths), env=env,
+            cwd=self.project_dir, capture_output=True, timeout=30,
+        )
+        with sink.open(encoding="utf-8") as stream:
+            rows = [json.loads(line) for line in stream]
+        return proc.returncode, json.loads(status.read_text()), rows, json.loads(stats.read_text())
+
+    def test_csharp_lock_warning_rechecks_await_in_current_selection(self):
+        locked, asynchronous = (self.project_dir / name for name in ("Lock.cs", "Async.cs"))
+        locked.write_text("class A { void F(object guard) { lock (guard) { } } }\n")
+        asynchronous.write_text("class B { async Task Pause() { await Task.Yield(); } }\n")
+        for paths, expected_hits, expected_warning in (
+            ([locked], 0, False), ([locked, asynchronous], 1, True),
+            ([asynchronous, locked], 2, True), ([locked], 1, False),
+        ):
+            with self.subTest(paths=paths):
+                code, status, rows, stats = self._csharp_lock_selection(paths)
+                fresh_code, fresh_status, fresh_rows, _ = self._csharp_lock_selection(paths, uncached=True)
+                self.assertEqual((code, status["counters"], rows),
+                                 (fresh_code, fresh_status["counters"], fresh_rows))
+                self.assertEqual(code, int(expected_warning), status)
+                self.assertEqual(status["status"], "ok")
+                self.assertEqual(stats["hits"], expected_hits)
+                self.assertTrue(all("_ubs_csharp_gate" not in row for row in rows))
+                self.assertEqual([row["path"] for row in rows if row["rule"] == "cs.pattern.lock-in-async"],
+                                 [str(locked)] if expected_warning else [])
+        asynchronous.write_text("class B { }\n")
+        code, status, rows, stats = self._csharp_lock_selection([locked, asynchronous])
+        self.assertEqual((code, status["counters"]["warning"], stats["hits"]), (0, 0, 1))
+        self.assertFalse(any(row["rule"] == "cs.pattern.lock-in-async" for row in rows))
+
+    def test_csharp_unreadable_selection_is_partial_and_preserves_sibling_findings(self):
+        source = self.project_dir / "Both.cs"
+        missing = self.project_dir / "Missing.cs"
+        source.write_text("class A { async Task F(object guard) { lock (guard) { } await Task.Yield(); } }\n")
+        for _ in range(2):
+            code, status, rows, stats = self._csharp_lock_selection([source, missing])
+            self.assertEqual(code, 2, status)
+            self.assertEqual(status["status"], "partial")
+            self.assertIn(str(missing), str(status["errors"]))
+            self.assertTrue(any(row["rule"] == "cs.pattern.lock-in-async" for row in rows))
+            self.assertEqual(stats["hits"], 0)
+
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         self.test_root = Path(self.temp_dir.name)

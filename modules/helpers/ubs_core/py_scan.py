@@ -39,7 +39,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
-from ubs_core.io import iter_ndjson_lines, read_ndjson
+from ubs_core.io import iter_match_lines, iter_ndjson_lines, read_ndjson
 from ubs_core.lexer import strip_comments_and_strings
 from ubs_core.registry import RunContext
 from ubs_core.suppression import SourceSuppressions
@@ -266,23 +266,18 @@ def iter_matches(
     source = raw_text if raw_text is not None else text
     eligible = None
     filtered = pattern.line_filter is None or not validate_source
-    for match in pattern.regex.finditer(text):
+    for line_no, _, _, line_text, preview in iter_match_lines(
+            pattern.regex.finditer(text), source, numbered_text=text):
         if not filtered:
             # Structural refinement is unnecessary when the cheap candidate
             # pattern found nothing in this source.
             eligible = pattern.line_filter(source)
             filtered = True
-        line_no = text.count("\n", 0, match.start()) + 1
         if eligible is not None and line_no not in eligible:
             continue
-        line_start = source.rfind("\n", 0, match.start()) + 1
-        line_end = source.find("\n", match.start())
-        if line_end == -1:
-            line_end = len(source)
-        line_text = source[line_start:line_end]
         if pattern.exclude_regex is not None and pattern.exclude_regex.search(line_text):
             continue
-        yield line_no, line_text.strip()[:240]
+        yield line_no, preview
 
 
 def resolve_severity(pattern: Pattern, count: int) -> str | None:

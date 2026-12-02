@@ -8,6 +8,7 @@ import importlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -28,6 +29,7 @@ from ubs_core.io import (
     extract_statement_region,
     find_block_end,
     format_location,
+    iter_match_lines,
     line_col,
     python_source_segment,
     skip_ws,
@@ -238,6 +240,38 @@ print(json.dumps({"source_hash": cache._derive_helper_source_hash(), "cache_key"
 
 
 class UbsCoreIoTests(unittest.TestCase):
+    def test_regex_match_lines_match_independent_coordinate_lookup(self) -> None:
+        sources = ("", "one\r\n\n二\u2028three\n", "   " + "x" * 300 + "  ")
+        for source in sources:
+            for numbered in (source, "\n\n" + source, source[:1]):
+                with self.subTest(source=source, numbered=numbered):
+                    matches = list(re.finditer(r"(?=)", numbered))
+                    expected = []
+                    for match in matches:
+                        pos = match.start()
+                        start = source.rfind("\n", 0, pos) + 1
+                        end = source.find("\n", pos)
+                        if end < 0:
+                            end = len(source)
+                        raw = source[start:end]
+                        expected.append((1 + numbered.count("\n", 0, pos), start,
+                                         end, raw, raw.strip()[:240]))
+                    self.assertEqual(list(iter_match_lines(matches, source, numbered_text=numbered)),
+                                     expected)
+
+    def test_pattern_drivers_preserve_match_multiplicity_and_exclusions(self) -> None:
+        from ubs_core import go_scan, js_scan, py_scan, ruby_scan
+
+        text = "hit = hit\r\n\r\nhit = 0  # skip\r\nhit = 1\n"
+        regex, exclude = re.compile("hit"), re.compile("skip")
+        expected = [(1, "hit = hit"), (1, "hit = hit"), (4, "hit = 1")]
+        for module in (go_scan, js_scan, py_scan):
+            with self.subTest(module=module.__name__):
+                pattern = module.Pattern(1, "test.hit", "hit", regex, ((0, "info"),),
+                                         exclude_regex=exclude)
+                self.assertEqual(list(module.iter_matches(pattern, text)), expected)
+        self.assertEqual(list(ruby_scan.iter_matches(regex, text, exclude)), expected[1:])
+
     def test_python_source_segments_match_ast_byte_coordinates(self) -> None:
         sources = (
             "é = '💡'; answer = (\n    café[0]\n    + 1\n)\n",

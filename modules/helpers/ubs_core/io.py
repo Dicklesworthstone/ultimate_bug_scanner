@@ -115,6 +115,34 @@ def python_source_segment(source: str, node: ast.AST) -> str | None:
                      lines[end][:last])).decode("utf-8")
 
 
+def iter_match_lines(matches: Iterable[re.Match[str]], source: str, *,
+                     numbered_text: str | None = None) -> Iterator[tuple[int, int, int, str, str]]:
+    """Yield line number, bounds, raw text and preview for ordered regex matches.
+
+    finditer yields nondecreasing offsets, including zero-width matches.
+    Count newlines only between consecutive offsets and extract each matched
+    physical line once. A match at a newline belongs to the preceding line.
+    """
+    if numbered_text is None:
+        numbered_text = source
+    previous_pos = 0
+    line_number = 1
+    line_start, line_end = 0, -1
+    line_text = preview = ""
+    for match in matches:
+        pos = match.start()
+        line_number += numbered_text.count("\n", previous_pos, pos)
+        previous_pos = pos
+        if pos > line_end and line_end != len(source):
+            line_start = source.rfind("\n", max(0, line_end), pos) + 1
+            line_end = source.find("\n", pos)
+            if line_end == -1:
+                line_end = len(source)
+            line_text = source[line_start:line_end]
+            preview = line_text.strip()[:240]
+        yield line_number, line_start, line_end, line_text, preview
+
+
 def line_col(text: str, pos: int) -> tuple[int, int]:
     """Return 1-indexed (line, column) for character offset `pos` in `text`."""
     if pos < 0:

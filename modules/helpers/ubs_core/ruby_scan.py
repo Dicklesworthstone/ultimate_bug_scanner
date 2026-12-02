@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 from ubs_core.registry import RunContext
-from ubs_core.io import iter_ndjson_lines, read_ndjson
+from ubs_core.io import iter_match_lines, iter_ndjson_lines, read_ndjson
 from ubs_core.suppression import SourceSuppressions
 
 MARKER = "ubs:ignore"
@@ -203,15 +203,13 @@ def iter_matches(regex: re.Pattern[str], text: str, exclude_regex: re.Pattern[st
     with the owning pattern's exact rule before resolving threshold counts.
     """
     seen: set[int] = set()
-    for match in regex.finditer(text):
-        line_no = text.count("\n", 0, match.start()) + 1
+    for line_no, _, _, line_text, preview in iter_match_lines(regex.finditer(text), text):
         if line_no in seen:
             continue
         seen.add(line_no)
-        line_text = line_text_of(text, match.start())
         if exclude_regex is not None and exclude_regex.search(line_text):
             continue
-        yield line_no, line_text.strip()[:240]
+        yield line_no, preview
 
 
 def resolve_severity(pattern: Pattern, count: int) -> str | None:

@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 from ubs_core.registry import RunContext
-from ubs_core.io import iter_ndjson_lines, keep_temp_enabled, read_ndjson, temporary_file
+from ubs_core.io import iter_match_lines, iter_ndjson_lines, keep_temp_enabled, read_ndjson, temporary_file
 from ubs_core.suppression import SourceSuppressions, build_index, may_have_markers
 
 _CATEGORY_SLUGS = {
@@ -134,20 +134,14 @@ class Pattern:
 def iter_matches(pattern: Pattern, text: str) -> Iterable[tuple[int, str]]:
     """Yield (line_number, line_text) for matches, skipping filtered lines."""
     suppression = build_index(text, lang="golang") if may_have_markers(text) else None
-    for match in pattern.regex.finditer(text):
-        line_no = text.count("\n", 0, match.start()) + 1
-        line_start = text.rfind("\n", 0, match.start()) + 1
-        line_end = text.find("\n", match.start())
-        if line_end == -1:
-            line_end = len(text)
-        line_text = text[line_start:line_end]
+    for line_no, _, _, line_text, preview in iter_match_lines(pattern.regex.finditer(text), text):
         if suppression is not None and suppression.is_suppressed(line_no, pattern.rule_id):
             continue
         if pattern.exclude_regex is not None and pattern.exclude_regex.search(line_text):
             continue
         if pattern.require_regex is not None and not pattern.require_regex.search(line_text):
             continue
-        yield line_no, line_text.strip()[:240]
+        yield line_no, preview
 
 
 def resolve_severity(pattern: Pattern, count: int) -> str | None:

@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
 from ubs_core.registry import RunContext
-from ubs_core.io import iter_ndjson
+from ubs_core.io import iter_match_lines, iter_ndjson
 from ubs_core.suppression import SourceSuppressions, SuppressionIndex
 
 MARKER = "ubs:ignore"
@@ -181,18 +181,13 @@ def iter_matches(
     if source_index is None:
         source_index = SourceSuppressions("javascript").index("<inline>", source)
     haystack = text if pattern.mask_regex is None else _mask_spans(text, pattern.mask_regex)
-    for match in pattern.regex.finditer(haystack):
-        line_no = source.count("\n", 0, match.start()) + 1
-        line_start = source.rfind("\n", 0, match.start()) + 1
-        line_end = source.find("\n", match.start())
-        if line_end == -1:
-            line_end = len(source)
-        line_text = source[line_start:line_end]
+    for line_no, line_start, line_end, _, preview in iter_match_lines(
+            pattern.regex.finditer(haystack), source):
         if source_index.is_suppressed(line_no, pattern.rule_id):
             continue
         if pattern.exclude_regex is not None and pattern.exclude_regex.search(text[line_start:line_end]):
             continue
-        yield line_no, line_text.strip()[:240]
+        yield line_no, preview
 
 
 def resolve_severity(pattern: Pattern, count: int) -> str | None:

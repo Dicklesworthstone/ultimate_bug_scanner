@@ -32,18 +32,30 @@ _MARKER_RES = tuple(
 )
 
 
-def find(files: Sequence[Path]) -> Iterable[tuple[str, Path, int, int, str]]:
-    suppressions = SourceSuppressions('java')
-    hits: list[tuple[Path, int, str]] = []
+def marker_groups(
+    files: Sequence[Path], suppressions: SourceSuppressions | None = None
+) -> Iterable[tuple[Path, list[tuple[int, str]]]]:
+    """Collect source facts before choosing the selected project's public rule."""
     for path in iter_java_files(files):
         lines = read_lines(path)
-        suppressions.index(path, '\n'.join(lines))
-        for idx, line in enumerate(lines, start=1):
-            if any(regex.search(line) for regex in _MARKER_RES):
-                hits.append((path, idx, line.strip()[:240]))
-    if not hits:
-        return
-    rule_id = RULE_WARN if len(hits) > THRESHOLD else RULE_INFO
-    for path, line_no, detail in hits:
-        if not suppressions.index(path).is_suppressed(line_no, rule_id):
-            yield rule_id, path, line_no, 1, detail
+        if suppressions is not None:
+            suppressions.index(path, '\n'.join(lines))
+        markers = [(idx, line.strip()[:240]) for idx, line in enumerate(lines, start=1)
+                   if any(regex.search(line) for regex in _MARKER_RES)]
+        if markers:
+            yield path, markers
+
+
+def rule_for_count(count: int) -> tuple[str, int, str, str, str]:
+    return RULES[1] if count > THRESHOLD else RULES[0]
+
+
+def find(files: Sequence[Path]) -> Iterable[tuple[str, Path, int, int, str]]:
+    suppressions = SourceSuppressions('java')
+    groups = list(marker_groups(files, suppressions))
+    rule_id = rule_for_count(sum(len(markers) for _, markers in groups))[0]
+    for path, markers in groups:
+        index = suppressions.index(path)
+        for line_no, detail in markers:
+            if not index.is_suppressed(line_no, rule_id):
+                yield rule_id, path, line_no, 1, detail

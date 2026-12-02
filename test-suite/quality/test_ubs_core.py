@@ -7679,6 +7679,49 @@ class ExecutorProbe {
             f'        int item{index:02d} = 0; // TODO {index:02d}\n'
             for index in range(1, count + 1)) + '    }\n}\n')
 
+    def test_cached_debt_tier_uses_all_selected_files(self):
+        project = self.root / 'cached-debt'
+        project.mkdir()
+        low, high = 'java.logging.tech-debt', 'java.logging.tech-debt-significant'
+        a, b = project / 'A.java', project / 'B.java'
+        source = self.variant(self.debt_program(20), 3, 'exact', low)
+        a.write_text(self.variant(source, 4, 'exact', high), encoding='utf-8')
+        b.write_text('class B {}\n', encoding='utf-8')
+        env = dict(os.environ, UBS_CACHE_DIR=str(self.root / 'cache'), UBS_PROFILE='1',
+                   UBS_TEST_FORCE_NO_AST_GREP='1', UBS_NO_AUTO_UPDATE='1')
+
+        def scan(*, hits, misses, significant, no_cache=False, only_a=False):
+            command = [str(REPO_ROOT / 'modules/ubs-java.sh'), '--ci', '--no-build',
+                       '--fail-on-warning', '--format=json']
+            if only_a:
+                selection = self.root / 'selected.files'
+                selection.write_bytes(os.fsencode(a) + b'\0')
+                command += ['--files-from', str(selection)]
+            result = subprocess.run(command + [str(project)], cwd=self.root, capture_output=True,
+                                    env=dict(env, UBS_NO_CACHE=str(int(no_cache))), text=True, timeout=60)
+            self.assertEqual(result.returncode, int(significant), result.stderr)
+            doc = json.loads(result.stdout)
+            self.assertEqual(doc['status'], 'ok')
+            profile = doc['extras']['profile']
+            self.assertEqual((profile['cache_hits'], profile['cache_misses']), (hits, misses))
+            rule, severity = (high, 'warning') if significant else (low, 'info')
+            sites = [('A.java', line) for line in range(3, 23)
+                     if line != (4 if significant else 3)]
+            if significant:
+                sites.append(('B.java', 2))
+            rows = doc['findings']
+            self.assertEqual(sorted((Path(r['path']).name, r['line']) for r in rows), sites)
+            self.assertTrue(all((r['rule'], r['severity']) == (rule, severity) for r in rows))
+            self.assertEqual(doc[severity], len(sites))
+            return rows
+
+        small = scan(hits=0, misses=2, significant=False)
+        b.write_text('class B {}\n// FIXME maintain\n', encoding='utf-8')
+        expected = scan(hits=0, misses=2, significant=True, no_cache=True)
+        self.assertEqual(scan(hits=1, misses=1, significant=True), expected)
+        self.assertEqual(scan(hits=2, misses=0, significant=True), expected)
+        self.assertEqual(scan(hits=1, misses=0, significant=False, only_a=True), small)
+
     def variant(self, text, line, mode, rule, language='java'):
         lines = text.splitlines()
         index = line - 1

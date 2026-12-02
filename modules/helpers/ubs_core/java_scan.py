@@ -353,7 +353,7 @@ def run_analyzers(files: Sequence[Path], sink, skip: set[int] | None = None,
 
 
 def run_detectors(files: Sequence[Path], sink, skip: set[int] | None = None,
-                  errors: list[str] | None = None) -> None:
+                  errors: list[str] | None = None, *, cache_debt_facts: bool = False) -> None:
     """Run ubs_core.java_detectors.* modules (legacy heredoc detector ports).
 
     Protocol (single-rule modules): RULE_ID, CATEGORY, TITLE, SEVERITY,
@@ -406,6 +406,13 @@ def run_detectors(files: Sequence[Path], sink, skip: set[int] | None = None,
         batches = ([path] for path in files) if getattr(module, "FILE_SCOPED", False) else (files,)
         for batch in batches:
             try:
+                if cache_debt_facts and module_info.name == "tech_debt":
+                    # An individual file can't determine the tier. Keep its raw
+                    # markers together until cache hits and misses are reunited.
+                    for path, markers in module.marker_groups(batch):
+                        sink.write(json.dumps({"rule": module.RULE_INFO, "path": str(path),
+                                               "_debt_markers": markers}, ensure_ascii=False) + "\n")
+                    continue
                 for hit in find(batch):
                     if len(hit) == 5:
                         rule_id, path, line_no, col, detail = hit
@@ -432,6 +439,18 @@ def run_detectors(files: Sequence[Path], sink, skip: set[int] | None = None,
                     raise
                 source = str(batch[0]) if len(batch) == 1 else "selected files"
                 errors.append(f"{source}: detector {module_info.name}: {type(exc).__name__}: {exc}")
+
+
+def _resolve_debt_markers(records: list[dict], tier: tuple[str, int, str, str, str]) -> Iterable[dict]:
+    rule, category, title, severity, _ = tier
+    for record in records:
+        if "_debt_markers" not in record:
+            yield record
+            continue
+        for line, detail in record["_debt_markers"]:
+            yield {"rule": rule, "category_id": f"java.{slug_for_category(category)}",
+                   "path": record["path"], "line": line, "col": 1, "severity": severity,
+                   "message": f"{title} — {detail}"[:300], "suppressed": False}
 
 
 def _finding_title(rec: dict) -> str:
@@ -588,6 +607,7 @@ def main(argv: list[str] | None = None) -> int:
                 pass
 
     from ubs_core.cache import CapturingSink, ScanCache, hash_rules_dir
+    from ubs_core.java_detectors import tech_debt
     from ubs_core.java_detectors.tls_verification import LIMIT_DEFAULTS as TLS_LIMITS
     from ubs_core.analyzers.taint_java_sql import LIMIT_DEFAULTS as SQL_LIMITS
     from ubs_core.java_detectors.jwt_verification import LIMIT_DEFAULTS as JWT_LIMITS
@@ -598,7 +618,7 @@ def main(argv: list[str] | None = None) -> int:
         skip=args.skip,
         custom_rules=args.ast_rule_dir,
         execution_tools={"UBS_AST_GREP_BIN": "ast-grep"} if args.ast_rule_dir or args.custom_rules else None,
-        extra=(f"new_analyzers={args.enable_new_analyzers};"
+        extra=(f"debt_facts=1;new_analyzers={args.enable_new_analyzers};"
                f"custom_rules={hash_rules_dir(args.custom_rules) if args.custom_rules else ''};"
                "tls_policy=" + repr([(name, os.environ.get(name, str(value)))
                                       for name, value in sorted(TLS_LIMITS.items())]) + ";sql_policy=" +
@@ -606,7 +626,7 @@ def main(argv: list[str] | None = None) -> int:
                ";jwt_policy=" + repr([(name, os.environ.get(name, str(value)))
                                         for name, value in sorted(JWT_LIMITS.items())])),
     )
-    cached_findings, files_to_scan = cache.partition_files(files)
+    selected_records, files_to_scan = cache.partition_files(files)
     suppressions = SourceSuppressions("java")
 
     capturing_sink = None
@@ -629,7 +649,7 @@ def main(argv: list[str] | None = None) -> int:
                       project_dir=Path(args.project_dir) if args.project_dir else None,
                       enable_new=args.enable_new_analyzers,
                       prefilter=prefilter_res, errors=scan_errors)
-        run_detectors(files_to_scan, capturing_sink, skip, errors=scan_errors)
+        run_detectors(files_to_scan, capturing_sink, skip, errors=scan_errors, cache_debt_facts=True)
         if args.ast_rule_dir:
             from ubs_core.java_ast import scan_all
             from ubs_core.java_rules import SEVERITY_MAP
@@ -683,13 +703,20 @@ def main(argv: list[str] | None = None) -> int:
 
     ast_records: list[dict] = []
     tls_counted_sites: set[tuple[str, int, int]] = set()
+    if capturing_sink is not None:
+        selected_records.update((f, capturing_sink.get_for_file(f)) for f in files_to_scan)
+    marker_count = sum(len(record.get("_debt_markers", ()))
+                       for f in files for record in selected_records.get(f, ()))
+    debt_tier = tech_debt.rule_for_count(marker_count)
     with open(args.sink, "w", encoding="utf-8") as sink_file:
         for f in files:
-            recs = cached_findings.get(f)
-            if recs is None and capturing_sink is not None:
-                recs = capturing_sink.get_for_file(f)
+            recs = selected_records.get(f)
             if recs:
-                for cached_record in suppressions.filter(recs):
+                for cached_record in _resolve_debt_markers(recs, debt_tier):
+                    if suppressions.is_suppressed(cached_record.get("path", ""),
+                                                  int(cached_record.get("line", 0) or 0),
+                                                  cached_record.get("rule")):
+                        continue
                     record = dict(cached_record)
                     is_ast = record.pop("_ast_pack", False)
                     report_only = record.pop("_report_only", False)

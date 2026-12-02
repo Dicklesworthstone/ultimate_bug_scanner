@@ -17,6 +17,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -51,6 +52,98 @@ def is_cache_disabled() -> bool:
 
 
 CACHE_SCHEMA_VERSION = "3"
+MAX_EXECUTION_TOOL_BYTES = 128 * 1024 * 1024
+
+
+def _tool_stamp(info: os.stat_result) -> tuple[int, ...]:
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _tool_target(path: str) -> tuple[Path, tuple]:
+    """Resolve executable links while retaining their identities and spelling.
+
+    Canonicalizing argv[0] alone loses wrapper/alias behavior. Resolving each
+    link also observes a link replaced and restored during a scan, including
+    links in an executable's parent directories.
+    """
+    selected = Path(path) if os.path.isabs(path) else Path.cwd() / path
+    pending = list(reversed(selected.parts[1:]))
+    current = Path(selected.anchor)
+    links = []
+    while pending:
+        part = pending.pop()
+        if part == '.':
+            continue
+        if part == '..':
+            current = current.parent
+            continue
+        current = current / part
+        info = current.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            if len(links) >= 40:
+                raise OSError('analysis executable has too many symbolic links')
+            target = os.readlink(current)
+            links.append((str(current), target, _tool_stamp(info)))
+            replacement = Path(target)
+            if replacement.is_absolute():
+                current = Path(replacement.anchor)
+                pending.extend(reversed(replacement.parts[1:]))
+            else:
+                current = current.parent
+                pending.extend(reversed(replacement.parts))
+        elif pending and not stat.S_ISDIR(info.st_mode):
+            raise OSError(f'analysis executable parent is not a directory: {current}')
+    return current, tuple(links)
+
+
+def _execution_tool_snapshot(commands: dict[str, str], *, contents: bool = False) -> tuple:
+    """Observe exact selected commands without executing version probes.
+
+    Keys name optional environment overrides; values are the actual adapter's
+    fallback command. PATH resolution matches subprocess execution, while an
+    explicit unusable override never falls through to another tool. Binary
+    bytes are bounded and hashed once; subsequent barriers recheck selection,
+    links and inode/ctime metadata without rereading large executables.
+    """
+    identities, digests = [], []
+    remaining = MAX_EXECUTION_TOOL_BYTES
+    for variable, default in sorted(commands.items()):
+        command = os.environ.get(variable) or default
+        selected = shutil.which(command)
+        if selected is None:
+            raise OSError(f'analysis executable is unavailable: {command}')
+        target, links = _tool_target(selected)
+        before = target.lstat()
+        if not stat.S_ISREG(before.st_mode) or before.st_size > remaining:
+            raise OSError(f'analysis executable is nonregular or exceeds the cache byte limit: {target}')
+        remaining -= before.st_size
+        flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0)
+        descriptor = os.open(target, flags)
+        digest = hashlib.sha256() if contents else None
+        try:
+            if _tool_stamp(os.fstat(descriptor)) != _tool_stamp(before):
+                raise OSError(f'analysis executable changed while opening: {target}')
+            if digest is not None:
+                count = 0
+                while chunk := os.read(descriptor, min(65536, before.st_size - count + 1)):
+                    count += len(chunk)
+                    if count > before.st_size:
+                        raise OSError(f'analysis executable grew while reading: {target}')
+                    digest.update(chunk)
+                if count != before.st_size:
+                    raise OSError(f'analysis executable shrank while reading: {target}')
+                digests.append(digest.hexdigest())
+            else:
+                # Metadata is not permission to reuse an unreadable binary.
+                os.read(descriptor, 1)
+            if (_tool_stamp(os.fstat(descriptor)) != _tool_stamp(before)
+                    or _tool_stamp(target.lstat()) != _tool_stamp(before)):
+                raise OSError(f'analysis executable changed while reading: {target}')
+        finally:
+            os.close(descriptor)
+        identities.append((variable, command, selected, str(target), links, _tool_stamp(before)))
+    return tuple(identities), tuple(digests)
 
 
 def compute_cache_key(
@@ -301,12 +394,15 @@ class ScanCache:
         engine_version: str = "",
         module_checksum: str = "",
         extra: str = "",
+        execution_tools: dict[str, str] | None = None,
     ) -> None:
         self.lang = lang
         self.project_dir = Path(project_dir).resolve()
         self.skip = skip
         self.custom_rules = custom_rules
         self.enabled = not is_cache_disabled()
+        self.execution_tools = dict(execution_tools or {})
+        self._tool_identity: tuple = ()
 
         # Derive hashes if not provided
         if not rulepack_hash:
@@ -325,6 +421,17 @@ class ScanCache:
         ))
         if extra:
             extra_parts.append(extra)
+        if self.enabled and self.execution_tools:
+            try:
+                self._tool_identity, tool_digests = _execution_tool_snapshot(
+                    self.execution_tools, contents=True)
+                if not self._tools_unchanged():
+                    raise OSError('analysis executable changed during cache initialization')
+                extra_parts.append('execution_tools=' + json.dumps(
+                    (self._tool_identity, tool_digests), separators=(',', ':')))
+            except (OSError, ValueError) as exc:
+                self.enabled = False
+                sys.stderr.write(f'ubs: cache disabled: cannot fingerprint analysis executable: {exc}\n')
         if self.enabled:
             try:
                 extra_parts.append(f"helper_sources={self._derive_helper_source_hash()}")
@@ -362,6 +469,18 @@ class ScanCache:
             "merkle_dir_hits": 0,
             "file_hits": 0,
         }
+
+    def _tools_unchanged(self) -> bool:
+        if not self.execution_tools:
+            return True
+        try:
+            current, _ = _execution_tool_snapshot(self.execution_tools)
+        except (OSError, ValueError):
+            current = None
+        if current != self._tool_identity:
+            self.enabled = False
+            return False
+        return True
 
     def _derive_helper_source_hash(self) -> str:
         """Fingerprint the installed helper sources, including shared imports.
@@ -528,7 +647,7 @@ class ScanCache:
         self._partition_hashes = {}
         total = len(files)
         self.stats["total"] = total
-        if not self.enabled or total == 0:
+        if not self.enabled or total == 0 or not self._tools_unchanged():
             self.stats["misses"] = total
             return {}, list(files)
 
@@ -610,6 +729,11 @@ class ScanCache:
                             continue
                     files_to_scan.append(f)
 
+        # A PATH publication or executable replacement during lookup cannot
+        # certify cached clean records from the earlier engine generation.
+        if not self._tools_unchanged():
+            cached_findings, files_to_scan = {}, list(files)
+            self.stats["merkle_dir_hits"] = self.stats["file_hits"] = 0
         hits = len(cached_findings)
         misses = len(files_to_scan)
         self.stats["hits"] = hits
@@ -625,7 +749,7 @@ class ScanCache:
         inputs_by_file: dict[str, dict[str, str]] | None = None,
     ) -> None:
         """Store newly scanned files into per-file cache and update directory Merkle nodes."""
-        if not self.enabled or not files:
+        if not self.enabled or not files or not self._tools_unchanged():
             return
 
         # Each producer's path has one origin: the scan's working directory.
@@ -657,7 +781,7 @@ class ScanCache:
             fh = self._entry_hash(f, git_blobs)
             if fh and (self._partition_hashes is None or fh == expected):
                 file_hashes[f] = fh
-        if not file_hashes:
+        if not file_hashes or not self._tools_unchanged():
             return
 
         # 1. Write per-file entries

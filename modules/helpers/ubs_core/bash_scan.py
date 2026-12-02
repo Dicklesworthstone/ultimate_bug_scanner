@@ -1019,6 +1019,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         skip=args.skip,
         custom_rules=args.ast_rule_dir,
         extra=f"no_shellcheck={args.no_shellcheck}",
+        execution_tools={"UBS_AST_GREP_BIN": "ast-grep"} if args.ast_rule_dir else None,
     )
     cached_findings, files_to_scan = cache.partition_files(files)
     suppressions = SourceSuppressions("bash")

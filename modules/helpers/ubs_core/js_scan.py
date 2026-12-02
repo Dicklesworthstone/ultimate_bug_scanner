@@ -635,6 +635,7 @@ def main(argv: list[str] | None = None) -> int:
         project_dir=args.project_dir or args.project or ".",
         skip=args.skip,
         custom_rules=args.ast_rule_dir,
+        execution_tools={"UBS_AST_GREP_BIN": "ast-grep"} if args.ast_rule_dir else None,
         # Async AST findings are calibrated to info in non-strict mode.
         # Replaying those records in a strict scan would suppress its warning
         # exit; the reverse transition would retain inflated severities.

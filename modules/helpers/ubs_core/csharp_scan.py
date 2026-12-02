@@ -672,6 +672,7 @@ def main(argv: list | None = None) -> int:
         project_dir=base_dir,
         skip=args.skip,
         custom_rules=args.ast_rule_dir,
+        execution_tools={"UBS_AST_GREP_BIN": "ast-grep"} if args.ast_rule_dir else None,
         extra=(f"new_analyzers={args.enable_new_analyzers};sql_policy=" +
                repr([(name, os.environ.get(name, str(value)))
                      for name, value in sorted(SQL_LIMITS.items())])),

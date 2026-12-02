@@ -1061,6 +1061,7 @@ def main(argv: list[str] | None = None) -> int:
         project_dir=args.project_dir or args.project or ".",
         skip=args.skip,
         custom_rules=args.ast_rule_dir,
+        execution_tools={"UBS_AST_GREP_BIN": "ast-grep"} if args.ast_rule_dir or args.custom_rules else None,
         extra=(f"new_analyzers={args.enable_new_analyzers};package_inputs={_package_cache_context(files)};"
                f"skip_type_narrowing={os.environ.get('UBS_SKIP_TYPE_NARROWING', '')};"
                f"custom_rules={hash_rules_dir(args.custom_rules) if args.custom_rules else ''}"),

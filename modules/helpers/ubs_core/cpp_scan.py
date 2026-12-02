@@ -486,6 +486,7 @@ def main(argv: list[str] | None = None) -> int:
         skip=args.skip,
         custom_rules=args.custom_rules,
         extra=f"new_analyzers={args.enable_new_analyzers}",
+        execution_tools={"UBS_AST_GREP_BIN": "ast-grep"} if args.custom_rules else None,
     )
     cached_findings, files_to_scan = cache.partition_files(files)
     suppressions = SourceSuppressions("cpp")

@@ -2501,11 +2501,13 @@ def main(argv: list[str] | None = None) -> int:
     from ubs_core.cache import ScanCache, hash_rules_dir
 
     original_files = list(scan.files)
+    selected_ast = "ast-grep" if args.ast_rule_dir or args.custom_rules else _ast_grep_bin()
     cache = ScanCache(
         lang="rust",
         project_dir=project_dir,
         skip=args.skip,
         custom_rules=args.ast_rule_dir,
+        execution_tools={"UBS_AST_GREP_BIN": selected_ast} if selected_ast else None,
         # A manifest-only change can turn an integration root into production.
         # Never replay a cached warning after its qualifying context disappears.
         extra=(f"exclude_tests={args.exclude_tests};skip_narrowing={args.skip_type_narrowing};"

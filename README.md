@@ -9,7 +9,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT%2BOpenAI%2FAnthropic%20Rider-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
-[![Version](https://img.shields.io/badge/version-5.5.203-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
+[![Version](https://img.shields.io/badge/version-5.5.204-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
 
 <div align="center">
 
@@ -2898,6 +2898,13 @@ Each module maps its tool-specific severity strings, numeric levels, and legacy 
 - Scan only changed files today: ubs --staged / ubs --diff / ubs <files>
 - Content-hash cache of previous results: bead ultimate_bug_scanner-q150.4
 ```
+
+Cached native AST findings also depend on the selected analysis executable.
+Changing its bytes, selected PATH entry, symlink target or invocation alias
+invalidates reuse, even if its reported version and source files are unchanged.
+The cache checks selection again around lookups and before storing results.
+Unavailable, unreadable or oversized executables disable caching so the actual
+analysis can report its result or failure. Unchanged tools retain warm cache hits.
 
 #### Python call-chain analysis and work limits
 

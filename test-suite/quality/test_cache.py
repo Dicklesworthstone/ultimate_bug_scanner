@@ -2068,5 +2068,327 @@ class PythonPatternCountExportTests(unittest.TestCase):
         self.assertEqual(recovered["raw"], warm["raw"])
 
 
+class ExecutionToolCacheTests(unittest.TestCase):
+    """A warm source is not evidence that its selected analyzer is unchanged."""
+
+    def setUp(self):
+        artifacts = REPO_ROOT / 'test-suite/artifacts/cache-execution-tools'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        self.work = Path(tempfile.mkdtemp(prefix='case-', dir=artifacts))
+        self.project = self.work / 'project'
+        self.project.mkdir()
+        self.source = self.project / 'app.py'
+        self.source.write_text('value = 1\n', encoding='utf-8')
+        self.tool = self.work / 'engine'
+        self.original = b'#!/bin/sh\nprintf first\n'
+        self.replacement = b'#!/bin/sh\nprintf other\n'
+        self.tool.write_bytes(self.original)
+        self.tool.chmod(0o755)
+        self.environment = patch.dict(os.environ, {
+            ENV_CACHE_DIR: str(self.work / 'cache'), ENV_NO_CACHE: '0',
+            'UBS_CACHE_TEST_TOOL': str(self.tool), 'UBS_KEEP_TEMP': '1',
+        })
+        self.environment.start()
+        self.addCleanup(self.environment.stop)
+
+    def cache(self):
+        return ScanCache('python', self.project,
+                         execution_tools={'UBS_CACHE_TEST_TOOL': 'ast-grep'})
+
+    def prime(self):
+        cache = self.cache()
+        self.assertEqual(cache.partition_files([self.source]), ({}, [self.source]))
+        cache.store_scanned_files([self.source], {str(self.source): []})
+        self.assertEqual(self.cache().partition_files([self.source]), ({self.source: []}, []))
+        return cache
+
+    def change_tool(self):
+        before = self.tool.stat()
+        self.tool.write_bytes(self.replacement)
+        os.utime(self.tool, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertEqual(self.tool.stat().st_size, before.st_size)
+        self.assertEqual(self.tool.stat().st_mtime_ns, before.st_mtime_ns)
+
+    def test_same_size_restored_mtime_replacement_invalidates_warm_results(self):
+        self.prime()
+        self.change_tool()
+        changed = self.cache()
+        self.assertEqual(changed.partition_files([self.source]), ({}, [self.source]))
+        changed.store_scanned_files([self.source], {str(self.source): []})
+        self.assertEqual(self.cache().partition_files([self.source]), ({self.source: []}, []))
+
+    def test_alias_invocation_spelling_and_symlink_target_are_separate_inputs(self):
+        alias = self.work / 'first-alias'
+        other_alias = self.work / 'other-alias'
+        alias.symlink_to(self.tool.name)
+        other_alias.symlink_to(self.tool.name)
+        os.environ['UBS_CACHE_TEST_TOOL'] = str(alias)
+        self.prime()
+        os.environ['UBS_CACHE_TEST_TOOL'] = str(other_alias)
+        self.assertEqual(self.cache().partition_files([self.source]), ({}, [self.source]))
+        os.environ['UBS_CACHE_TEST_TOOL'] = str(alias)
+        replacement = self.work / 'replacement'
+        replacement.write_bytes(self.original)
+        replacement.chmod(0o755)
+        alias.rename(self.work / 'retained-first-alias')
+        alias.symlink_to(replacement.name)
+        self.assertEqual(self.cache().partition_files([self.source]), ({}, [self.source]))
+
+    def test_path_selection_uses_later_executable_and_observes_new_precedence(self):
+        early, late = self.work / 'early', self.work / 'late'
+        early.mkdir()
+        late.mkdir()
+        first, chosen = early / 'ast-grep', late / 'ast-grep'
+        first.write_bytes(self.original)
+        chosen.write_bytes(self.original)
+        chosen.chmod(0o755)
+        with patch.dict(os.environ, {'UBS_CACHE_TEST_TOOL': '',
+                                    'PATH': os.pathsep.join((str(early), str(late), os.environ['PATH']))}):
+            self.prime()
+            first.chmod(0o755)
+            self.assertEqual(self.cache().partition_files([self.source]), ({}, [self.source]))
+
+    def test_relative_and_non_utf8_executable_names_preserve_cache_identity(self):
+        previous = Path.cwd()
+        try:
+            os.chdir(self.work)
+            os.environ['UBS_CACHE_TEST_TOOL'] = './engine'
+            self.prime()
+            self.change_tool()
+            self.assertEqual(self.cache().partition_files([self.source]), ({}, [self.source]))
+            if os.name == 'posix':
+                alias = self.work / os.fsdecode(b'engine-\xff')
+                alias.symlink_to(self.tool.name)
+                os.environ['UBS_CACHE_TEST_TOOL'] = str(alias)
+                self.prime()
+        finally:
+            os.chdir(previous)
+
+    def test_unavailable_unreadable_and_oversized_executables_disable_reuse(self):
+        from ubs_core import cache as module
+        self.prime()
+        for selected in (self.work / 'absent', self.project):
+            with self.subTest(selected=selected), patch.dict(os.environ, {'UBS_CACHE_TEST_TOOL': str(selected)}):
+                cache = self.cache()
+                self.assertFalse(cache.enabled)
+                self.assertEqual(cache.partition_files([self.source]), ({}, [self.source]))
+                cache.store_scanned_files([self.source], {str(self.source): []})
+                self.assertFalse(cache.files_dir.exists())
+        original_open = os.open
+
+        def unreadable(path, *args, **kwargs):
+            if Path(path) == self.tool:
+                raise PermissionError('labeled unreadable executable')
+            return original_open(path, *args, **kwargs)
+
+        with patch.object(module.os, 'open', side_effect=unreadable):
+            self.assertFalse(self.cache().enabled)
+        with self.tool.open('wb') as output:
+            output.truncate(module.MAX_EXECUTION_TOOL_BYTES + 1)
+        self.assertFalse(self.cache().enabled)
+
+    def test_changed_tool_before_or_during_lookup_never_returns_a_hit(self):
+        from ubs_core import cache as module
+        old = self.prime()
+        self.change_tool()
+        self.assertEqual(old.partition_files([self.source]), ({}, [self.source]))
+        self.tool.write_bytes(self.original)
+        self.prime()
+        current = self.cache()
+        read = module.lock_free_read_json
+        changed = False
+
+        def read_then_replace(path):
+            nonlocal changed
+            result = read(path)
+            if result is not None and not changed:
+                self.change_tool()
+                changed = True
+            return result
+
+        with patch.object(module, 'lock_free_read_json', side_effect=read_then_replace):
+            self.assertEqual(current.partition_files([self.source]), ({}, [self.source]))
+        self.assertTrue(changed)
+        self.assertEqual(current.stats['hits'], 0)
+
+    def test_changes_during_analysis_or_store_cannot_publish_cache_entries(self):
+        current = self.cache()
+        current.partition_files([self.source])
+        self.change_tool()
+        current.store_scanned_files([self.source], {str(self.source): []})
+        self.assertFalse(current.files_dir.exists())
+        self.tool.write_bytes(self.original)
+        current = self.cache()
+        current.partition_files([self.source])
+        original_hash = current._get_file_hash
+
+        def hash_then_replace(path, git_blobs):
+            result = original_hash(path, git_blobs)
+            self.change_tool()
+            return result
+
+        with patch.object(current, '_get_file_hash', side_effect=hash_then_replace):
+            current.store_scanned_files([self.source], {str(self.source): []})
+        self.assertFalse(current.files_dir.exists())
+
+    def test_executable_rewrite_during_fingerprinting_refuses_cache(self):
+        from ubs_core import cache as module
+        original_read = os.read
+        identity = (self.tool.stat().st_dev, self.tool.stat().st_ino)
+        changed = False
+
+        def read_then_replace(descriptor, count):
+            nonlocal changed
+            result = original_read(descriptor, count)
+            info = os.fstat(descriptor)
+            if not changed and (info.st_dev, info.st_ino) == identity:
+                changed = True
+                self.change_tool()
+            return result
+
+        with patch.object(module.os, 'read', side_effect=read_then_replace):
+            self.assertFalse(self.cache().enabled)
+        self.assertTrue(changed)
+
+
+@unittest.skipUnless(shutil.which('ast-grep'), 'requires real ast-grep')
+class NativeExecutionToolCacheTests(unittest.TestCase):
+    """Real native AST scans plus a labeled broken-upgrade executable."""
+
+    def setUp(self):
+        artifacts = REPO_ROOT / 'test-suite/artifacts/cache-native-execution-tools'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        self.work = Path(tempfile.mkdtemp(prefix='case-', dir=artifacts))
+        self.project = self.work / 'project'
+        self.project.mkdir()
+        self.real_ast = shutil.which('ast-grep')
+        self.tool = self.work / 'selected-ast-grep'
+        self.healthy = (f'#!{sys.executable}\nimport os, sys\n'
+                        f'os.execv({self.real_ast!r}, [{self.real_ast!r}, *sys.argv[1:]])\n')
+        self.broken = (f'#!{sys.executable}\nimport os, sys\n'
+                       "if len(sys.argv) > 1 and sys.argv[1] == 'scan' and '-c' in sys.argv:\n"
+                       "    print('labeled broken-upgrade scan failure', file=sys.stderr); sys.exit(2)\n"
+                       f'os.execv({self.real_ast!r}, [{self.real_ast!r}, *sys.argv[1:]])\n')
+        self.tool.write_text(self.healthy, encoding='utf-8')
+        self.tool.chmod(0o755)
+        self.sequence = 0
+
+    def prepare(self, lang):
+        if lang == 'js':
+            from ubs_core.js_rules import generate
+            source = 'async function run(tasks) { await Promise.all(tasks); }\n'
+        else:
+            from ubs_core.py_rules import generate
+            source = 'assert True\n'
+        self.source = self.project / ('app.js' if lang == 'js' else 'app.py')
+        self.source.write_text(source, encoding='utf-8')
+        self.rules = self.work / 'rules'
+        generate(self.rules)
+
+    def scan(self, lang, *, uncached=False, selected=None):
+        self.sequence += 1
+        output = self.work / str(self.sequence)
+        output.mkdir()
+        env = dict(os.environ, PYTHONPATH=str(HELPERS_DIR), PYTHONDONTWRITEBYTECODE='1',
+                   UBS_KEEP_TEMP='1', UBS_NO_CACHE=str(int(uncached)), UBS_PROFILE='1',
+                   UBS_CACHE_DIR=str(self.work / 'cache'), UBS_AST_GREP_BIN=str(selected or self.tool),
+                   UBS_CACHE_FILE=str(output / 'cache.json'), UBS_PREFILTER_FILE=str(output / 'prefilter.json'))
+        result = subprocess.run(
+            [sys.executable, '-m', f'ubs_core.{lang}_scan', '--sink', str(output / 'findings.jsonl'),
+             '--json-out', str(output / 'summary.json'), '--project-dir', str(self.project),
+             '--ast-rule-dir', str(self.rules)],
+            input=os.fsencode(self.source) + b'\0', capture_output=True, env=env,
+            cwd=self.work, timeout=45)
+        (output / 'stdout.log').write_bytes(result.stdout)
+        (output / 'stderr.log').write_bytes(result.stderr)
+        self.assertTrue((output / 'summary.json').is_file(), (result.stdout, result.stderr))
+        report = json.loads((output / 'summary.json').read_text(encoding='utf-8'))
+        stats = json.loads((output / 'cache.json').read_text(encoding='utf-8'))
+        print(json.dumps({'lang': lang, 'case': self.sequence, 'exit': result.returncode,
+                          'status': report.get('status'), 'hits': stats['hits'],
+                          'uncached': uncached}), flush=True)
+        return result.returncode, report, stats
+
+    def assert_replacement(self, lang):
+        self.prepare(lang)
+        cold = self.scan(lang)
+        warm = self.scan(lang)
+        self.assertEqual((cold[0], cold[1]['status'], cold[2]['hits']), (0, 'ok', 0))
+        self.assertEqual((warm[0], warm[1]['status'], warm[2]['hits']), (0, 'ok', 1))
+        self.tool.write_text(self.broken, encoding='utf-8')
+        changed = self.scan(lang)
+        uncached = self.scan(lang, uncached=True)
+        self.assertEqual((changed[0], changed[1]['status']), (uncached[0], uncached[1]['status']))
+        self.assertEqual((changed[0], changed[1]['status'], changed[2]['hits']), (2, 'partial', 0))
+        self.tool.write_text(self.healthy, encoding='utf-8')
+        recovered = self.scan(lang)
+        self.assertEqual((recovered[0], recovered[1]['status'], recovered[2]['hits']), (0, 'ok', 0))
+        self.assertEqual(self.scan(lang)[2]['hits'], 1)
+
+    def test_javascript_engine_replacement_cannot_replay_clean_ast_results(self):
+        self.assert_replacement('js')
+
+    def test_python_engine_replacement_cannot_replay_clean_ast_results(self):
+        self.assert_replacement('py')
+
+    def test_distinct_argv0_aliases_of_one_wrapper_cannot_share_clean_results(self):
+        self.prepare('js')
+        wrapper = (f'#!{sys.executable}\nimport os, sys\n'
+                   "if os.path.basename(sys.argv[0]) == 'broken-alias':\n"
+                   "    print('labeled argv0-dependent scan failure', file=sys.stderr); sys.exit(2)\n"
+                   f'os.execv({self.real_ast!r}, [{self.real_ast!r}, *sys.argv[1:]])\n')
+        self.tool.write_text(wrapper, encoding='utf-8')
+        healthy, broken = self.work / 'healthy-alias', self.work / 'broken-alias'
+        healthy.symlink_to(self.tool.name)
+        broken.symlink_to(self.tool.name)
+        self.assertEqual(self.scan('js', selected=healthy)[0], 0)
+        self.assertEqual(self.scan('js', selected=healthy)[2]['hits'], 1)
+        changed = self.scan('js', selected=broken)
+        uncached = self.scan('js', selected=broken, uncached=True)
+        self.assertEqual((changed[0], changed[1]['status']), (uncached[0], uncached[1]['status']))
+        self.assertEqual((changed[0], changed[1]['status'], changed[2]['hits']), (2, 'partial', 0))
+
+    def public_replacement(self, lang):
+        self.prepare(lang)
+        module = 'ubs-js.sh' if lang == 'js' else 'ubs-python.sh'
+        module_entry = REPO_ROOT / 'modules' / module
+        for entry in (REPO_ROOT / 'ubs', module_entry):
+            self.tool.write_text(self.healthy, encoding='utf-8')
+            entry_id = 'module' if entry == module_entry else 'runner'
+            env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', UBS_KEEP_TEMP='1',
+                       UBS_NO_CACHE='0', UBS_PROFILE='1', ENABLE_UV_TOOLS='0',
+                       UBS_NO_AUTO_UPDATE='1', UBS_AST_GREP_BIN=str(self.tool),
+                       UBS_CACHE_DIR=str(self.work / ('public-cache-' + entry_id)))
+            for label, output in (('cold', 'json'), ('warm', 'json'),
+                                  ('changed', 'json'), ('changed-sarif', 'sarif')):
+                if label == 'changed':
+                    self.tool.write_text(self.broken, encoding='utf-8')
+                result = subprocess.run([str(entry), '--ci', '--no-color', '--format=' + output,
+                                         str(self.project)], cwd=self.work, env=env,
+                                        capture_output=True, text=True, timeout=45)
+                artifact = self.work / (entry_id + '-' + label)
+                artifact.with_suffix('.stdout').write_text(result.stdout, encoding='utf-8')
+                artifact.with_suffix('.stderr').write_text(result.stderr, encoding='utf-8')
+                context = (entry_id, label, result.returncode, result.stdout, result.stderr)
+                report = json.loads(result.stdout)
+                expected = 2 if label.startswith('changed') else 0
+                self.assertEqual(result.returncode, expected, context)
+                if output == 'json':
+                    self.assertEqual(report['status'], 'partial' if expected else 'ok', context)
+                    self.assertEqual(report['profile']['cache_hits'], int(label == 'warm'), context)
+                else:
+                    invocations = [item for run in report['runs'] for item in run.get('invocations', [])]
+                    self.assertTrue(invocations, context)
+                    self.assertTrue(any(item.get('executionSuccessful') is False for item in invocations), context)
+                print(json.dumps({'lang': lang, 'entry': entry_id, 'case': label,
+                                  'format': output, 'exit': result.returncode}), flush=True)
+
+    def test_public_javascript_module_and_runner_preserve_changed_tool_failure(self):
+        self.public_replacement('js')
+
+    def test_public_python_module_and_runner_preserve_changed_tool_failure(self):
+        self.public_replacement('py')
+
+
 if __name__ == "__main__":
     unittest.main()

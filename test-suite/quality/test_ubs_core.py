@@ -7070,6 +7070,54 @@ int main(int argc, char **) { handle(nullptr, argc > 1); }
                     print(f'[cpp-outbound-native-{label}] PASS ({time.monotonic() - started:.3f}s)', flush=True)
 
 
+class CppSelectedPatternCacheTests(unittest.TestCase):
+    def test_thresholds_and_zero_findings_follow_selected_sources(self):
+        from ubs_core import cpp_scan
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            a, b = root / 'a.cpp', root / 'b.cpp'
+            a.write_text('assert(true);\n' * 50, encoding='utf-8')
+            b.write_text('assert(true);\n// CMAKE_CXX_STANDARD\n', encoding='utf-8')
+            inputs, sink, summary = root / 'files', root / 'records', root / 'summary'
+            rule = 'cpp.debug.assert-abort'
+            cmake = 'cpp.cmake.cxx-standard'
+            skip = ','.join(str(i) for i in range(1, 17) if i not in (12, 15))
+
+            def scan(files, expected_hits, warnings, has_standard, *, cache=True):
+                inputs.write_bytes(b'\0'.join(os.fsencode(path) for path in files))
+                env = {'UBS_CACHE_DIR': str(root / 'cache'), 'UBS_NO_CACHE': '0' if cache else '1'}
+                with patch.dict(os.environ, env):
+                    code = cpp_scan.main(['--project-dir', str(root), '--files-from', str(inputs),
+                                          '--sink', str(sink), '--json-out', str(summary),
+                                          '--skip', skip, '--fail-on-warning'])
+                doc = json.loads(summary.read_text())
+                records = [json.loads(line) for line in sink.read_text().splitlines()]
+                self.assertEqual(code, int(bool(warnings)), doc)
+                self.assertEqual(doc['extras']['profile']['cache_hits'], expected_hits)
+                self.assertEqual(doc['warning'], len(warnings))
+                self.assertTrue(all('_cpp_pattern_match' not in row for row in records))
+                sites = [(Path(r['path']).name, r['line']) for r in records if r['rule'] == rule]
+                self.assertEqual(sites, warnings)
+                standard = [r for r in records if r['rule'] == cmake]
+                self.assertEqual(len(standard), 1)
+                self.assertEqual((Path(standard[0]['path']).name, standard[0]['line']),
+                                 ('b.cpp', 2) if has_standard else ('', 0))
+                if not has_standard:
+                    self.assertEqual((standard[0]['scope'], standard[0]['count']), ('project_aggregate', 1))
+                self.assertEqual(records, doc['findings'])
+                return records
+
+            both = [('a.cpp', line) for line in range(1, 51)] + [('b.cpp', 1)]
+            scan([a], 0, [], False)
+            mixed = scan([a, b], 1, both, True)
+            self.assertEqual(mixed, scan([a, b], 2, both, True))
+            self.assertEqual(mixed, scan([a, b], 0, both, True, cache=False))
+            scan([b], 1, [], True)
+            b.write_text('assert(true); // ubs:ignore[cpp.debug.assert-abort]\n', encoding='utf-8')
+            scan([a, b], 1, [], False)
+
+
 class CppHeaderFlowTests(unittest.TestCase):
     """Response header values follow bindings and actual CR/LF validation.
 

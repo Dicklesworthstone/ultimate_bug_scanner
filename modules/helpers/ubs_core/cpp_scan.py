@@ -33,6 +33,7 @@ import json
 import os
 import re
 import sys
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -142,69 +143,71 @@ def resolve_severity(pattern: Pattern, count: int) -> str | None:
     return None
 
 
-def scan_patterns(patterns: Sequence[Pattern], files: Sequence[Path], sink, skip: set[int], prefilter: Any = None) -> dict[str, int]:
-    """Run every pattern over the file list, writing sink records.
-
-    Legacy parity semantics: counts are DISTINCT MATCHING LINES across the
-    whole file list (rg prints each matching line once), and severity is
-    resolved ONCE per pattern from that project-wide count — every record of
-    a pattern carries the same severity, so summed counters equal the legacy
-    print_finding buckets.
-    """
-    counters = {"critical": 0, "warning": 0, "info": 0}
+def _pattern_matches(patterns: Sequence[Pattern], files: Sequence[Path], skip: set[int],
+                     prefilter: Any, errors: list[str] | None = None) -> Iterable[dict]:
+    """Collect source-local evidence before resolving selection-wide thresholds."""
     active = [p for p in patterns if p.category not in skip]
     if not active:
-        return counters
-    texts: dict[Path, str] = {}
+        return
     for path in files:
         try:
-            texts[path] = path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError as exc:
+            if errors is not None:
+                errors.append(f"{path}: pattern scan: {exc}")
             continue
-    for pattern in active:
-        scoped = {p: t for p, t in texts.items()
-                  if pattern.file_regex is None or pattern.file_regex.search(p.name)}
-        hits: list[tuple[Path, int, str]] = []
-        seen: set[tuple[Path, int]] = set()
-        for path, text in scoped.items():
-            if prefilter is not None and pattern.zero_finding is None and pattern.rule_id not in prefilter.candidate_rules_for(path):
+        candidates = prefilter.candidate_rules_for(path) if prefilter is not None else None
+        for pattern in active:
+            if pattern.file_regex is not None and not pattern.file_regex.search(path.name):
+                continue
+            if candidates is not None and pattern.zero_finding is None and pattern.rule_id not in candidates:
                 continue
             for line_no, line_text in iter_matches(pattern, text):
-                key = (path, line_no)
-                if key in seen:
-                    continue
-                seen.add(key)
-                hits.append((path, line_no, line_text))
-        if not hits:
-            if pattern.zero_finding is not None:
-                severity, _count, title = pattern.zero_finding
-                counters[severity] = counters.get(severity, 0) + 1
-                sink.write(json.dumps({
+                yield {
+                    "_cpp_pattern_match": True,
                     "rule": pattern.rule_id,
                     "category_id": f"cpp.{slug_for_category(pattern.category)}",
-                    "path": "",
-                    "line": 0,
+                    "path": str(path),
+                    "line": line_no,
                     "col": 1,
-                    "severity": severity,
-                    "message": title,
+                    "message": f"{pattern.title} — {line_text}",
                     "suppressed": False,
-                }, ensure_ascii=False) + "\n")
-            continue
-        severity = resolve_severity(pattern, len(hits))
-        if severity is None:
-            continue
-        counters[severity] = counters.get(severity, 0) + len(hits)
-        for path, line_no, line_text in hits:
-            sink.write(json.dumps({
-                "rule": pattern.rule_id,
-                "category_id": f"cpp.{slug_for_category(pattern.category)}",
-                "path": str(path),
-                "line": line_no,
-                "col": 1,
-                "severity": severity,
-                "message": f"{pattern.title} — {line_text}",
-                "suppressed": False,
-            }, ensure_ascii=False) + "\n")
+                }
+                if not pattern.thresholds:
+                    # For an absence-only rule, one witness in this file suffices.
+                    break
+
+
+def _resolve_patterns(patterns: Sequence[Pattern], records: Sequence[dict], skip: set[int],
+                      *, complete: bool = True) -> Iterable[dict]:
+    counts = Counter(row["rule"] for row in records if row.get("_cpp_pattern_match"))
+    active = [p for p in patterns if p.category not in skip]
+    severities = {p.rule_id: resolve_severity(p, counts[p.rule_id]) for p in active}
+    for row in records:
+        if not row.get("_cpp_pattern_match"):
+            yield row
+        elif severity := severities.get(row["rule"]):
+            finding = dict(row, severity=severity)
+            del finding["_cpp_pattern_match"]
+            yield finding
+    for pattern in active:
+        if complete and pattern.zero_finding is not None and not counts[pattern.rule_id]:
+            severity, count, title = pattern.zero_finding
+            yield {
+                "rule": pattern.rule_id, "category_id": f"cpp.{slug_for_category(pattern.category)}",
+                "scope": "project_aggregate", "count": count,
+                "path": "", "line": 0, "col": 1, "message": title,
+                "severity": severity, "suppressed": False,
+            }
+
+
+def scan_patterns(patterns: Sequence[Pattern], files: Sequence[Path], sink, skip: set[int], prefilter: Any = None) -> dict[str, int]:
+    """Write findings using distinct matching lines across the selected files."""
+    matches = list(_pattern_matches(patterns, list(dict.fromkeys(files)), skip, prefilter))
+    counters = {"critical": 0, "warning": 0, "info": 0}
+    for record in _resolve_patterns(patterns, matches, skip):
+        counters[record["severity"]] += 1
+        sink.write(json.dumps(record, ensure_ascii=False) + "\n")
     return counters
 
 
@@ -470,7 +473,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         data = Path(args.files_from).read_bytes()
     entries = data.split(b"\0") if b"\0" in data else data.splitlines()
-    files = [Path(raw.decode("utf-8", "surrogateescape")) for raw in entries if raw.strip()]
+    files = list(dict.fromkeys(Path(raw.decode("utf-8", "surrogateescape")) for raw in entries if raw.strip()))
     skip = _skip_set(args)
 
     patterns = load_patterns()
@@ -485,7 +488,7 @@ def main(argv: list[str] | None = None) -> int:
         project_dir=args.project_dir or args.project or ".",
         skip=args.skip,
         custom_rules=args.custom_rules,
-        extra=f"new_analyzers={args.enable_new_analyzers}",
+        extra=f"pattern_evidence=v1;new_analyzers={args.enable_new_analyzers}",
         execution_tools={"UBS_AST_GREP_BIN": "ast-grep"} if args.custom_rules else None,
     )
     cached_findings, files_to_scan = cache.partition_files(files)
@@ -505,7 +508,8 @@ def main(argv: list[str] | None = None) -> int:
         prefilter_res = run_prefilter(files_to_scan, prefilter_index)
 
         capturing_sink = CapturingSink()
-        counters = scan_patterns(patterns, files_to_scan, capturing_sink, skip, prefilter=prefilter_res)
+        for match in _pattern_matches(patterns, files_to_scan, skip, prefilter_res, scan_errors):
+            capturing_sink.write(json.dumps(match, ensure_ascii=False) + "\n")
         run_detectors(files_to_scan, capturing_sink, skip, errors=scan_errors)
         run_analyzers(files_to_scan, capturing_sink, skip, enable_new=args.enable_new_analyzers,
                       prefilter=prefilter_res, errors=scan_errors)
@@ -533,14 +537,16 @@ def main(argv: list[str] | None = None) -> int:
         except OSError:
             pass
 
+    selected_records = []
+    for f in files:
+        recs = cached_findings.get(f)
+        if recs is None and capturing_sink is not None:
+            recs = capturing_sink.get_for_file(f)
+        if recs:
+            selected_records.extend(suppressions.filter(recs))
     with open(args.sink, "w", encoding="utf-8") as sink_file:
-        for f in files:
-            recs = cached_findings.get(f)
-            if recs is None and capturing_sink is not None:
-                recs = capturing_sink.get_for_file(f)
-            if recs:
-                for r in suppressions.filter(recs):
-                    sink_file.write(json.dumps(r, ensure_ascii=False) + "\n")
+        for record in _resolve_patterns(patterns, selected_records, skip, complete=bool(files) and not scan_errors):
+            sink_file.write(json.dumps(record, ensure_ascii=False) + "\n")
 
     cache_file = os.environ.get("UBS_CACHE_FILE") or (os.path.splitext(args.sink)[0] + ".cache")
     cache.write_stats(cache_file)

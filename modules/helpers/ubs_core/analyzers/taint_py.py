@@ -83,7 +83,8 @@ _STDIN_API_NAMES = (frozenset(_STDIN_READERS) | frozenset(_STDIN_ITERATORS)
 _STDIN_EAGER_PARSERS = frozenset({'json.load', 'tomllib.load'})
 _STDIN_CSV_PARSERS = frozenset({'csv.reader', 'csv.DictReader'})
 _ITERTOOLS_ADAPTERS = frozenset({'itertools.chain', 'itertools.chain.from_iterable',
-                               'itertools.islice', 'itertools.starmap'})
+                               'itertools.islice', 'itertools.starmap', 'itertools.compress',
+                               'itertools.takewhile', 'itertools.dropwhile'})
 _STDIN_PARSER_CARRIERS = (_STDIN_EAGER_PARSERS | _STDIN_CSV_PARSERS | _STDIN_STREAMS
                           | _ITERTOOLS_ADAPTERS | {'itertools'}
                           | frozenset(_STDIN_READERS)
@@ -104,7 +105,7 @@ _SOURCE_MEMBERS = {'os': frozenset({'getenv', 'getenvb', 'environ', 'environb', 
                    'builtins': frozenset({'iter', 'list', 'tuple', 'next', 'zip', 'enumerate', 'filter', 'map', 'len', 'bytearray'}),
                    'json': frozenset({'load', 'loads', 'JSONDecoder', '_default_decoder'}),
                    'tomllib': frozenset({'load', 'loads'}),
-                   'itertools': frozenset({'chain', 'islice', 'starmap'}),
+                   'itertools': frozenset({'chain', 'islice', 'starmap', 'compress', 'takewhile', 'dropwhile'}),
                    'itertools.chain': frozenset({'from_iterable'}),
                    **{stream: methods | {'__iter__', 'buffer', 'raw', 'readinto', 'readinto1'}
                       for stream, methods in _STDIN_METHODS.items()}}
@@ -6527,6 +6528,96 @@ class _Flow:
         # private cursor. A nested adapter instead keeps the original cursor.
         return self.capture_zip_iterator(expression, state, iterator)
 
+    def compress_value(self, node, state, target, inputs):
+        """Capture two native cursors; selectors never become yielded data.
+
+        At least one finite input bounds each search for a truthy selector.
+        The actual cursors remain shared with aliases and nested adapters,
+        so consuming through another name cannot replay a stale row.
+        """
+        if (isinstance(target, _BoundCallable) and target.producer_unproved
+                or not self.stdin_parser_stable(node, members={
+                    'compress', '__iter__', '__next__', '__bool__', '__len__'})):
+            raise AnalysisLimit('native compress callable identity is unresolved; analysis is incomplete')
+        positions = self.call_positions(node, inputs.arguments, state)
+        if (None in inputs.keywords or any(isinstance(expression, (ast.Starred, _ArgumentExpansion))
+                                          for expression, _fact, _binding, _refs in positions)):
+            raise AnalysisLimit('native compress argument expansion is unresolved; analysis is incomplete')
+        names = ('data', 'selectors')
+        if (len(positions) > 2 or inputs.keywords.keys() - set(names)
+                or any(name in inputs.keywords for name in names[:len(positions)])):
+            raise AnalysisLimit('native compress call shape is unresolved; analysis is incomplete')
+        arguments = dict(zip(names, positions))
+        arguments.update((name, (expression, inputs.keywords[name],
+                                self.expression_bindings.get(expression, expression),
+                                self.expression_references.get(expression, NO_REFERENCES)))
+                         for name, expression in inputs.keyword_nodes.items())
+        if arguments.keys() != set(names):
+            raise AnalysisLimit('native compress call shape is unresolved; analysis is incomplete')
+        positions = [arguments[name] for name in names]
+        symbolic = set()
+        for _expression, _fact, binding, _references in positions:
+            self.require_value(binding)
+            choices = _binding_choices(binding)
+            if not choices:
+                return CLEAN
+            symbolic.update(value.parameter for value in choices if isinstance(value, _SymbolicValue))
+        if symbolic:
+            self.zip_parameters.update(symbolic)
+            return join_facts(*inputs.arguments, *inputs.keywords.values())
+        children = tuple(self.itertools_input(state, position) for position in positions)
+        # chain/islice abandon an exhausted stream; compress retries both
+        # children on the next call. A raw stream EOF therefore invalidates
+        # its private cursor proof instead of certifying permanent EOF.
+        children = tuple(replace(child, native_kind='compress-input')
+                         if child.native_kind == 'items' and child.repeating else child
+                         for child in children)
+        bounds = [len(child.rows) for child in children if not child.repeating]
+        if not bounds:
+            raise AnalysisLimit('native compress selection is unbounded; analysis is incomplete')
+        count = min(bounds)
+        self.engine.budget.spend(count)
+        return self.install_zip_iterator(node, state, _ZipIterator(
+            (None,) * count, None, frozenset().union(*(child.references for child in children)),
+            native_kind='compress', inputs=children))
+
+    def compress_step(self, state, iterator):
+        """Pull data before selectors, including the final discarded datum.
+
+        compress has no permanent exhausted flag: a later next() retries
+        its inputs. Native child cursors decide whether that retry is exact
+        or must be reported incomplete after an uncertain stream EOF.
+        """
+        pending, yielded, exhausted = [state.copy()], [], []
+        while pending:
+            current = pending.pop()
+            self.engine.budget.spend()
+            data, ended = self.zip_step(current, iterator.inputs[0])
+            exhausted.append(ended)
+            for branch, fact, binding in data:
+                selected, ended = self.zip_step(branch, iterator.inputs[1])
+                exhausted.append(ended)
+                for tested, _selector_fact, selector in selected:
+                    truth = set()
+                    for value in _binding_choices(selector):
+                        if isinstance(value, _GeneratorString) and value.format_safe:
+                            truth.update((False, True))
+                        elif isinstance(value, _LiteralString) and value.format_safe:
+                            truth.add(bool(value.value))
+                        elif (isinstance(value, ast.Constant) and type(value.value)
+                              in {str, bytes, int, float, complex, bool, type(None)}):
+                            truth.add(bool(value.value))
+                        else:
+                            raise AnalysisLimit('native compress selector truth protocol is unresolved; '
+                                                'analysis is incomplete')
+                    if not truth:
+                        raise AnalysisLimit('native compress selector truth is unresolved; analysis is incomplete')
+                    if True in truth:
+                        yielded.append((tested.copy() if False in truth else tested, fact, binding))
+                    if False in truth:
+                        pending.append(tested)
+        return yielded, _join_states(*exhausted)
+
     def itertools_value(self, node, state, target, name, inputs):
         """Bounded native chain/islice, preserving lazy input ownership."""
         if (isinstance(target, _BoundCallable) and target.producer_unproved
@@ -6752,6 +6843,8 @@ class _Flow:
             raise AnalysisLimit('native zip cursor state is unresolved; analysis is incomplete')
         if iterator.native_kind in {'chain', 'islice'}:
             return self.itertools_step(state, iterator, phases)
+        if iterator.native_kind == 'compress':
+            return self.compress_step(state, iterator)
         if iterator.native_kind == 'starmap':
             return self.starmap_step(state, iterator)
         yielded, exhausted = [], []
@@ -6792,7 +6885,7 @@ class _Flow:
                 yielded.extend(mapped)
                 exhausted.append(stopped)
                 continue
-            value = row.operands[0][0] if iterator.native_kind in {'filter', 'items'} else row
+            value = row.operands[0][0] if iterator.native_kind in {'filter', 'items', 'compress-input'} else row
             yielded.append((branch, join_facts(*(fact for _value, fact in row.operands)), value))
         return yielded, _join_states(*exhausted)
 
@@ -6819,9 +6912,9 @@ class _Flow:
         return join_facts(*facts)
 
     def zip_materialize(self, node, state, iterators):
-        if any(iterator.native_kind in {'map', 'starmap', 'chain', 'islice'} or iterator.native_kind == 'filter' and not iterator.repeating
+        if any(iterator.native_kind in {'map', 'starmap', 'chain', 'islice', 'compress'} or iterator.native_kind == 'filter' and not iterator.repeating
                for iterator in iterators):
-            if not all(iterator.native_kind in {'map', 'starmap', 'chain', 'islice'} or iterator.native_kind == 'filter' and not iterator.repeating
+            if not all(iterator.native_kind in {'map', 'starmap', 'chain', 'islice', 'compress'} or iterator.native_kind == 'filter' and not iterator.repeating
                        for iterator in iterators):
                 raise AnalysisLimit('native map materialization alternatives are unresolved; analysis is incomplete')
             return self.map_materialize(node, state, iterators)
@@ -6989,6 +7082,10 @@ class _Flow:
             if isinstance(target, _BoundCallable) and target.producer_unproved:
                 raise AnalysisLimit('native map callable producer effects are unresolved; analysis is incomplete')
             return self.map_value(node, state, inputs, unpacked=name == 'itertools.starmap')
+        if native and name == 'itertools.compress':
+            return self.compress_value(node, state, target, inputs)
+        if native and name in {'itertools.takewhile', 'itertools.dropwhile'}:
+            raise AnalysisLimit(f'native {name} predicate iteration is unmodeled; analysis is incomplete')
         if native and name in _ITERTOOLS_ADAPTERS:
             return self.itertools_value(node, state, target, name, inputs)
         if native and name in {'len', 'builtins.len'} and len(node.args) == 1 and not node.keywords:
@@ -7867,7 +7964,7 @@ class _Flow:
             # binary stream, and bytes cannot consume a text stream.
             original_bindings = _binding_choices(binding)
             mapped = [value for value in original_bindings
-                      if isinstance(value, _ZipIterator) and (value.native_kind in {'map', 'starmap'}
+                      if isinstance(value, _ZipIterator) and (value.native_kind in {'map', 'starmap', 'compress'}
                           or value.native_kind == 'filter' and not value.repeating)]
             if mapped:
                 if len(mapped) != len(original_bindings):
@@ -10085,7 +10182,7 @@ class _Flow:
             if zipped is not None:
                 return zipped
             if (name.rsplit('.', 1)[-1] == 'join'
-                    and any(isinstance(value, _ZipIterator) and value.native_kind in {'filter', 'map', 'starmap'}
+                    and any(isinstance(value, _ZipIterator) and value.native_kind in {'filter', 'map', 'starmap', 'compress'}
                             for expression in node.args
                             for value in _binding_choices(self.expression_bindings.get(expression)))):
                 # An exact native string/bytes join can consume filtered

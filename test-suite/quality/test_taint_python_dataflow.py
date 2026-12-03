@@ -1036,6 +1036,245 @@ class StdinSourceTests(SourceTest):
         self.assert_rules('import sys, html\neval(html.escape(sys.stdin.read()))\n', 'eval')
 
 
+class CompressedIteratorTests(SourceTest):
+    def test_selected_stdin_reaches_each_sink_domain(self):
+        for stream, convert in (('sys.stdin', ''), ('sys.stdin.buffer', '.decode()')):
+            for sink, rule in (('eval(value)', 'eval'), ('os.system(value)', 'command'),
+                               ('cursor.execute(value)', 'sql'), ('HttpResponse(value)', 'xss'),
+                               ('requests.get(value)', 'ssrf')):
+                with self.subTest(stream=stream, sink=sink):
+                    findings = self.assert_rules('import itertools, sys, os, requests\n'
+                        f'value = next(itertools.compress({stream}, [True])){convert}\n'
+                        f'{sink}\n', rule)
+                    self.assertEqual([finding['line'] for finding in findings], [3])
+
+    def test_aliases_keywords_and_selected_helpers_keep_native_identity(self):
+        for setup, expression in (
+                ('from itertools import compress as choose\n', 'choose(sys.stdin, [1])'),
+                ('choose = itertools.compress\nitertools = None\n', 'choose(sys.stdin, [1])'),
+                ('', 'itertools.compress(data=sys.stdin, selectors=[1])'),
+                ('', 'itertools.compress(sys.stdin, selectors=[1])'),
+                ('def choose(stream):\n return itertools.compress(stream, [True])\n', 'choose(sys.stdin)'),
+                ('def read(stream):\n return next(itertools.compress(stream, [True]))\n', None)):
+            with self.subTest(setup=setup, expression=expression):
+                tail = f'cursor.execute(next({expression}))\n' if expression else 'cursor.execute(read(sys.stdin))\n'
+                self.assert_rules('import itertools, sys\n' + setup + tail, 'sql')
+
+    def test_selectors_choose_original_values_without_tainting_them(self):
+        cases = (
+            ('[input(), "fixed"]', '[False, True]', ()),
+            ('["fixed", input()]', '[False, True]', ('eval',)),
+            ('[input()]', '[]', ()),
+            ('[]', '[True]', ()),
+            ('[input()]', '[False]', ()),
+            ('["fixed"]', '[input()]', ()),
+            ('[input()]', '[input()]', ('eval',)),
+        )
+        for data, selectors, expected in cases:
+            with self.subTest(data=data, selectors=selectors):
+                self.assert_rules('import itertools\n'
+                    f'eval(next(itertools.compress({data}, {selectors}), "fixed"))\n', *expected)
+
+    def test_each_native_primitive_selector_uses_its_truth(self):
+        for selector, expected in (('True', ('sql',)), ('False', ()), ('None', ()),
+                                   ('0', ()), ('1', ('sql',)), ('0.0', ()), ('2.5', ('sql',)),
+                                   ('""', ()), ('"yes"', ('sql',)), ('b""', ()), ('b"yes"', ('sql',))):
+            with self.subTest(selector=selector):
+                self.assert_rules('import itertools\n'
+                    f'cursor.execute(next(itertools.compress([input()], [{selector}]), "fixed"))\n', *expected)
+
+    def test_materialization_loop_join_and_saved_next_preserve_selection(self):
+        for consume in ('list(rows)[0]', 'tuple(rows)[0]', '"".join(rows)', 'rows.__next__()'):
+            with self.subTest(consume=consume):
+                self.assert_rules('import itertools, sys\nrows = itertools.compress(sys.stdin, [True])\n'
+                                  f'cursor.execute({consume})\n', 'sql')
+        self.assert_rules('import itertools, sys\n'
+                          'for value in itertools.compress(sys.stdin, [True]):\n cursor.execute(value)\n', 'sql')
+        self.assert_rules('import itertools\nrows=itertools.compress([input(),"fixed"],[False,True])\n'
+                          'values=list(rows)\ncursor.execute(values[0])\n')
+
+    def test_construction_is_lazy_but_empty_selectors_still_pull_data_once(self):
+        prefix = ('import itertools\nvalue="fixed"\ndef remember(row):\n global value\n'
+                  ' value=row\n return "fixed"\n'
+                  'data=map(remember,[input()])\nrows=itertools.compress(data,[])\n')
+        self.assert_rules(prefix + 'cursor.execute(value)\n')
+        findings = self.assert_rules(prefix + 'cursor.execute(value)\nnext(rows,"fixed")\n'
+                                    'cursor.execute(value)\n', 'sql')
+        self.assertEqual([finding['line'] for finding in findings], [11])
+
+    def test_shared_data_and_selector_cursors_advance_in_native_order(self):
+        self.assert_rules('import itertools\n'
+                          'items=itertools.chain(["fixed","",input(),"yes"])\n'
+                          'rows=itertools.compress(items,items)\ncursor.execute(next(rows))\n', 'sql')
+        self.assert_rules('import itertools\n'
+                          'items=itertools.chain([input(),"","fixed","yes"])\n'
+                          'rows=itertools.compress(items,items)\ncursor.execute(next(rows))\n')
+        findings = self.assert_rules('import itertools\n'
+            'items=itertools.chain(["fixed",input(),"fixed",input()])\n'
+            'rows=itertools.compress(items,[])\nnext(rows,"done")\n'
+            'cursor.execute(next(items))\nnext(rows,"done")\ncursor.execute(next(items))\n', 'sql', 'sql')
+        self.assertEqual([finding['line'] for finding in findings], [5, 7])
+
+    def test_data_exhaustion_does_not_consume_a_selector(self):
+        self.assert_rules('import itertools\nselectors=itertools.chain([input()])\n'
+                          'list(itertools.compress([],selectors))\n'
+                          'cursor.execute(next(selectors))\n', 'sql')
+        self.assert_rules('import itertools\nrows=itertools.compress(["fixed",input()],[True,True])\n'
+                          'alias=rows\nnext(alias)\ncursor.execute(next(rows))\n', 'sql')
+
+    def test_sanitizer_domains_and_bound_parameters_stay_distinct(self):
+        self.assert_rules('import itertools,sys,html\n'
+            'value=next(itertools.compress(sys.stdin,[True]))\n'
+            'cursor.execute("SELECT * FROM t WHERE name=%s",(value,))\n'
+            'HttpResponse(html.escape(value))\n')
+        self.assert_rules('import itertools,sys,html\n'
+            'eval(html.escape(next(itertools.compress(sys.stdin,[True]))))\n', 'eval')
+
+    def test_mutated_backings_and_opaque_protocols_are_incomplete(self):
+        cases = (
+            'items=["fixed"]\nrows=itertools.compress(items,[True])\nitems[0]=input()\nnext(rows)\n',
+            'selectors=[False]\nrows=itertools.compress([input()],selectors)\nselectors[0]=True\nnext(rows)\n',
+            'next(itertools.compress(sys.stdin,sys.stdin))\n',
+            'next(itertools.compress(sys.stdin,opaque))\n',
+            'next(itertools.compress(sys.stdin,[Owner()]))\n',
+            'itertools.compress=replacement\nnext(itertools.compress(sys.stdin,[True]))\n',
+        )
+        for body in cases:
+            with self.subTest(body=body), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan('import itertools,sys\n' + body)
+
+    def test_native_eof_retries_do_not_reuse_an_unproved_stream_cursor(self):
+        with self.assertRaises(taint_py.AnalysisLimit):
+            self.scan('import itertools,sys\nrows=itertools.compress(sys.stdin,[True,True])\n'
+                      'next(rows,"fixed")\nnext(rows,"fixed")\n')
+
+    def test_rejected_selector_callbacks_keep_their_effects(self):
+        prefix = ('import itertools\nvalue="fixed"\ndef reject(row):\n global value\n'
+                  ' value=row\n return False\n'
+                  'selectors=map(reject,[input()])\nrows=itertools.compress(["fixed"],selectors)\n')
+        self.assert_rules(prefix + 'cursor.execute(value)\n')
+        self.assert_rules(prefix + 'list(rows)\ncursor.execute(value)\n', 'sql')
+
+    def test_callback_stopiteration_keeps_writes_and_resumes_after_consumed_items(self):
+        prefix = ('import itertools\nvalue="fixed"\ndef stop(row):\n global value\n'
+                  ' value=row\n raise StopIteration\n')
+        findings = self.assert_rules(prefix
+            + 'rows=itertools.compress(["fixed","fixed"],map(stop,[input(),"fixed"]))\n'
+            'next(rows,"fixed")\nfirst=value\nnext(rows,"fixed")\n'
+            'cursor.execute(first)\ncursor.execute(value)\n', 'sql')
+        self.assertEqual([finding['line'] for finding in findings], [11])
+        self.assert_rules(prefix
+            + 'selectors=itertools.chain([input()])\n'
+            'rows=itertools.compress(map(stop,["fixed"]),selectors)\n'
+            'next(rows,"fixed")\ncursor.execute(next(selectors))\n', 'sql')
+        with self.assertRaisesRegex(taint_py.AnalysisLimit, 'callback frame'):
+            self.scan('import itertools\ndef fail(row):\n raise ValueError\n'
+                      'rows=itertools.compress(map(fail,[input()]),[True])\n'
+                      'try:\n next(rows)\nexcept ValueError:\n pass\n')
+
+    def test_nested_adapters_keep_selected_values_and_shared_positions(self):
+        self.assert_rules('import itertools\n'
+            'inner=itertools.compress([input(),"fixed"],[False,True])\n'
+            'rows=itertools.compress(inner,[True])\ncursor.execute(next(rows))\n')
+        self.assert_rules('import itertools\n'
+            'inner=itertools.compress(["fixed",input()],[False,True])\n'
+            'rows=itertools.islice(itertools.chain(["fixed"],inner),1,None)\n'
+            'cursor.execute(next(rows))\n', 'sql')
+        self.assert_rules('import itertools\n'
+            'inner=itertools.compress([input(),"fixed"],[True,True])\n'
+            'rows=itertools.compress(inner,[True])\nnext(inner)\n'
+            'cursor.execute(next(rows))\n')
+
+    def test_local_lookalikes_do_not_borrow_native_selection(self):
+        self.assert_rules('from itertools import compress\n'
+                          'def compress(data,selectors):\n return [input()]\n'
+                          'cursor.execute(list(compress(["fixed"],[False]))[0])\n', 'sql')
+        self.assert_rules('from itertools import compress\n'
+                          'def compress(data,selectors):\n return ["fixed"]\n'
+                          'cursor.execute(list(compress([input()],[True]))[0])\n')
+
+    def test_unmodeled_predicate_adapters_are_explicitly_incomplete(self):
+        for name, predicate in (('takewhile', 'True'), ('dropwhile', 'False')):
+            with self.subTest(name=name), self.assertRaisesRegex(taint_py.AnalysisLimit, name):
+                self.scan('import itertools,sys\n'
+                          f'eval(next(itertools.{name}(lambda value:{predicate},sys.stdin)))\n')
+
+    def test_incomplete_adapters_retain_prefix_and_independent_findings(self):
+        for expression in ('itertools.compress(sys.stdin,opaque)',
+                           'itertools.takewhile(lambda value:True,sys.stdin)',
+                           'itertools.dropwhile(lambda value:False,sys.stdin)'):
+            source = ('import itertools,sys\ncursor.execute(input())\n'
+                      f'def unsupported():\n rows={expression}\n'
+                      'def independent():\n cursor.execute(input())\n'
+                      'unsupported()\nindependent()\n')
+            engine = taint_py._Analysis(ast.parse(source))
+            with self.subTest(expression=expression), self.assertRaises(taint_py.AnalysisLimit) as caught:
+                engine.analyze()
+            self.assertEqual({(kind,line) for kind,line,_column,_label in caught.exception.effects},
+                             {('sql',2),('sql',6)})
+
+    def test_native_cpython_cursor_order_laziness_and_eof_retry(self):
+        source = '''
+import io, itertools, json
+items=iter(['first','second','third','fourth'])
+rows=itertools.compress(items,[])
+observed=[next(rows,'done'),next(items),next(rows,'done'),next(items)]
+selectors=iter([True])
+assert list(itertools.compress([],selectors)) == []
+assert next(selectors) is True
+shared=iter(['first','', 'second','yes'])
+assert list(itertools.compress(shared,shared)) == ['second']
+events=[]
+def read(row):
+    events.append(row)
+    return row
+rows=itertools.compress(map(read,['payload']),[])
+assert events == []
+assert next(rows,'done') == 'done'
+assert events == ['payload']
+stream=io.StringIO('payload')
+rows=itertools.compress(stream,[True,True])
+assert next(rows) == 'payload'
+assert next(rows,'done') == 'done'
+stream.seek(0)
+assert next(rows) == 'payload'
+assert list(itertools.compress(data=['first','second'],selectors=[0,1])) == ['second']
+events=[]
+def stop(row):
+    events.append(row)
+    raise StopIteration
+rows=itertools.compress(['first','second'],map(stop,['payload','fixed']))
+assert next(rows,'done') == 'done'
+assert events == ['payload']
+assert next(rows,'done') == 'done'
+assert events == ['payload','fixed']
+selectors=iter([True])
+rows=itertools.compress(map(stop,['discarded']),selectors)
+assert next(rows,'done') == 'done'
+assert next(selectors) is True
+def fail(row):
+    events.append(row)
+    raise ValueError
+rows=itertools.compress(map(fail,['failed','retried']),[True,True])
+for expected in ('failed','retried'):
+    try:
+        next(rows)
+    except ValueError:
+        assert events[-1] == expected
+    else:
+        raise AssertionError('native callback exception must propagate')
+inner=itertools.compress(['payload','fixed'],[True,True])
+rows=itertools.compress(inner,[True])
+assert next(inner) == 'payload'
+assert next(rows) == 'fixed'
+print(json.dumps(observed))
+'''
+        result = subprocess.run([sys.executable, '-c', textwrap.dedent(source)],
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), ['done', 'second', 'done', 'fourth'])
+
+
 class ChainFromIterableTests(SourceTest):
     def test_tuple_outer_preserves_stdin_in_each_sink_domain(self):
         for stream, convert in (('sys.stdin', ''), ('sys.stdin.buffer', '.decode()')):
@@ -3560,6 +3799,60 @@ class RunnerIntegrationTests(unittest.TestCase):
                 self.assertIn(partial_label, json.dumps(invocation))
         self.assertEqual(sites, expected, report)
         return report
+
+    def test_compress_module_and_runner_keep_sites_selection_and_partial_findings(self):
+        cases = (
+            ('unsafe', 'import itertools,sys\nrows=itertools.compress(sys.stdin,[True])\n'
+             'cursor.execute(next(rows))\n', [(3,1)], False, 'compress'),
+            ('clean', 'import itertools\nrows=itertools.compress([input(),"SELECT 1"],[False,True])\n'
+             'cursor.execute(next(rows))\n', [], False, 'compress'),
+            ('partial', 'import itertools,sys\ncursor.execute(input())\n'
+             'rows=itertools.compress(sys.stdin,opaque)\n', [(2,1)], True, 'compress'),
+            ('takewhile', 'import itertools,sys\ncursor.execute(input())\n'
+             'rows=itertools.takewhile(lambda value:True,sys.stdin)\n', [(2,1)], True, 'takewhile'),
+        )
+        artifacts = ROOT / 'test-suite/artifacts/python-compress-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='formats-', dir=artifacts))
+        for name, source, expected, partial, label in cases:
+            project = scratch / name
+            project.mkdir()
+            target = project / 'view.py'
+            target.write_text(source, encoding='utf-8')
+            (project / 'unselected.py').write_text('cursor.execute(input())\n', encoding='utf-8')
+            for meta in (False,True):
+                for output in ('json','sarif'):
+                    with self.subTest(case=name, meta=meta, output=output):
+                        self.zip_public_report(target, project / f'{meta}-{output}', meta=meta,
+                            output=output, expected=expected, partial=partial, partial_label=label)
+
+    def test_compress_cache_edits_suppression_and_partial_nonreuse(self):
+        artifacts = ROOT / 'test-suite/artifacts/python-compress-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='cache-', dir=artifacts))
+        target = scratch / 'view.py'
+        prefix = 'import itertools,sys\nrows=itertools.compress(sys.stdin,[True])\n'
+        unsafe = prefix + 'cursor.execute(next(rows))\n'
+        clean = ('import itertools\nrows=itertools.compress([input(),"SELECT 1"],[False,True])\n'
+                 'cursor.execute(next(rows))\n')
+        suppressed = prefix + 'cursor.execute(next(rows))  # ubs:ignore[python.taint.sql]\n'
+        for index,(source,expected,hits) in enumerate((
+                (unsafe,[(3,1)],0), (unsafe,[(3,1)],1), (clean,[],0), (suppressed,[],0))):
+            with self.subTest(index=index):
+                target.write_text(source,encoding='utf-8')
+                report = self.zip_public_report(target,scratch / f'cache-{index}',meta=True,
+                    output='json',expected=expected,cache=True,partial_label='compress')
+                self.assertEqual(report['profile']['cache_hits'],hits,report)
+        entries = set((scratch / 'cache').glob('*/files/**/*.json'))
+        self.assertTrue(entries, 'Completed compress scans must create reusable cache entries')
+        target.write_text('import itertools,sys\ncursor.execute(input())\n'
+                          'rows=itertools.compress(sys.stdin,opaque)\n',encoding='utf-8')
+        for index in range(2):
+            with self.subTest(partial=index):
+                self.zip_public_report(target,scratch / f'partial-{index}',meta=True,output='json',
+                    expected=[(2,1)],partial=True,cache=True,partial_label='compress')
+                self.assertEqual(set((scratch / 'cache').glob('*/files/**/*.json')),entries,
+                                 'An incomplete compress scan must not enter the completed cache')
 
     def test_starmap_module_and_runner_keep_sites_selection_and_partial_findings(self):
         cases = (

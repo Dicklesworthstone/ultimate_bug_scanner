@@ -5882,6 +5882,231 @@ class HeapTaintTests(unittest.TestCase):
                                                 cache=True, partial_reason='Object.values')
                 self.assertEqual(report['profile']['cache_hits'], cache_hits, report)
 
+    def test_object_group_by_executes_captured_and_element_writes(self):
+        for callback in ('()=>{box.html=req.query.html;return "item";}',
+                         'value=>{value.html=req.query.html;return "item";}'):
+            source = ('const box={html:"fixed"}; Object.groupBy([box],'
+                      + callback + '); res.send(box.html);')
+            with self.subTest(callback=callback):
+                self.scan_sort(source, 'xss')
+                self.assert_runtime_sends(source, ['review-input'])
+
+    def test_object_group_by_preserves_shallow_aliases_in_both_directions(self):
+        for writer, reader in (('out.item[0]', 'box'), ('box', 'out.item[0]')):
+            source = ('const box={html:"fixed"}; const out=Object.groupBy([box],()=>"item"); '
+                      f'{writer}.html=req.query.html; res.send({reader}.html);')
+            with self.subTest(writer=writer):
+                self.scan_sort(source, 'xss')
+                self.assert_runtime_sends(source, ['review-input'])
+        source = ('const box={html:req.query.html}; const out=Object.groupBy([box],()=>"item"); '
+                  'out.item[0]={html:"fixed"}; res.send(box.html); res.send(out.item[0].html);')
+        self.scan_sort(source, 'xss')
+        self.assert_runtime_sends(source, ['review-input', 'fixed'])
+
+    def test_object_group_by_separates_groups_order_and_metadata(self):
+        source = ('const rows=[{kind:"unsafe",value:req.query.html},{kind:"safe",value:"fixed"},'
+                  '{kind:"unsafe",value:"last"}]; const out=Object.groupBy(rows,value=>value.kind); '
+                  'res.send(out.safe[0].value); res.send(out.unsafe[0].value); '
+                  'res.send(out.unsafe[1].value); res.send(out.unsafe.length); '
+                  'res.send(Object.keys(out)[0]); res.send(Object.keys(out)[1]);')
+        self.scan_sort(source, 'xss')
+        self.assert_runtime_sends(source, ['fixed', 'review-input', 'last', 2, 'unsafe', 'safe'])
+
+    def test_object_group_by_supplies_only_element_and_index(self):
+        source = ('const seen={}; const out=Object.groupBy([{html:req.query.html},{html:"fixed"}],'
+                  'function(value,index,third="missing",...rest){seen.third=third; '
+                  'seen.extra=rest;return index;}); res.send(out[0][0].html); '
+                  'res.send(out[1][0].html); res.send(seen.third); res.send(seen.extra.length);')
+        self.scan_sort(source, 'xss')
+        self.assert_runtime_sends(source, ['review-input', 'fixed', 'missing', 0])
+
+    def test_object_group_by_reads_live_length_and_preserves_pre_callback_values(self):
+        cases = (
+            ('const rows=[{html:"fixed"}]; '
+             'const out=Object.groupBy(rows,value=>{rows[1]={html:req.query.html};return "item";}); '
+             'res.send(out.item[0].html); res.send(out.item[1].html);', ['fixed', 'review-input'], ('xss',), None),
+            ('const rows=[{html:"fixed"},{html:req.query.html}]; '
+             'const out=Object.groupBy(rows,value=>{rows.length=1;return "item";}); '
+             'res.send(out.item[0].html); res.send(out.item.length);', ['fixed', 1], (), None),
+            ('const rows=[{html:"fixed"}]; const additions=[{html:req.query.html}]; '
+             'const out=Object.groupBy(rows,value=>{rows.push(...additions);additions.length=0;return "item";}); '
+             'res.send(out.item[0].html); res.send(out.item[1].html);', ['fixed', 'review-input'], ('xss',),
+             'Object.groupBy.*iterator closing'),
+            ('const rows=[{html:"fixed"},{html:req.query.html}]; '
+             'const out=Object.groupBy(rows,value=>{rows.pop();return "item";}); '
+             'res.send(out.item[0].html); res.send(out.item.length);', ['fixed', 1], (),
+             'Object.groupBy.*iterator closing'),
+            ('const rows=[{html:"fixed"}]; '
+             'const out=Object.groupBy(rows,value=>{rows[0]={html:req.query.html};return "item";}); '
+             'res.send(out.item[0].html); res.send(rows[0].html);', ['fixed', 'review-input'], ('xss',), None),
+        )
+        for source, observed, rules, partial in cases:
+            with self.subTest(source=source):
+                self.scan_sort(source, *rules, partial=partial)
+                self.assert_runtime_sends(source, observed)
+
+    def test_object_group_by_visits_holes_and_skips_empty_callbacks(self):
+        source = ('const box={html:"fixed"}; const out=Object.groupBy([,req.query.html],'
+                  '()=>{box.html=req.query.html;return "item";}); res.send(out.item[0]); '
+                  'res.send(out.item[1]); res.send(out.item.length); res.send(box.html);')
+        self.scan_sort(source, 'xss', 'xss')
+        self.assert_runtime_sends(source, [None, 'review-input', 2, 'review-input'])
+        source = 'Object.groupBy([],()=>{res.send(req.query.html);return "item";}); res.send("fixed");'
+        self.scan_sort(source)
+        self.assert_runtime_sends(source, ['fixed'])
+
+    def test_object_group_by_invalid_callbacks_throw_even_for_empty_input(self):
+        for callback in ('undefined', 'null', '1', 'false', '"callback"'):
+            source = f'try{{Object.groupBy([],{callback});res.send(req.query.html);}}catch(error){{}}'
+            with self.subTest(callback=callback):
+                self.scan_sort(source)
+                self.assert_runtime_sends(source, [])
+        for call in ('Object.groupBy()', 'Object.groupBy([])', 'Object.groupBy(null,()=>"item")',
+                     'new Object.groupBy([],()=>"item")'):
+            source = f'try{{{call};res.send(req.query.html);}}catch(error){{}}'
+            with self.subTest(call=call):
+                self.scan_sort(source)
+                self.assert_runtime_sends(source, [])
+
+    def test_object_group_by_captured_native_and_shadowed_callables(self):
+        source = ('const group=Object.groupBy; Object.groupBy=function(){return {item:[{html:"fixed"}]};}; '
+                  'const box={html:"fixed"}; const out=group([box],()=>"item"); '
+                  'out.item[0].html=req.query.html; res.send(box.html); '
+                  'res.send(Object.groupBy([box],()=>"item").item[0].html);')
+        self.scan_sort(source, 'xss')
+        self.assert_runtime_sends(source, ['review-input', 'fixed'])
+        self.scan_sort('const Object={groupBy:function(){return {item:["fixed"]};}}; '
+                       'res.send(Object.groupBy([req.query.html],()=>"item").item[0]);')
+
+    def test_object_group_by_selected_helpers_and_call_adapter(self):
+        for setup, call in (('function group(rows,key){return Object.groupBy(rows,key);} ', 'group(rows,key)'),
+                            ('', 'Object.groupBy.call(null,rows,key)')):
+            source = (setup +
+                      'const key=value=>value.kind; const box={kind:"item",html:"fixed"}; '
+                      f'const rows=[box]; const out={call}; out.item[0].html=req.query.html; res.send(box.html);')
+            with self.subTest(call=call):
+                self.scan_sort(source, 'xss')
+                self.assert_runtime_sends(source, ['review-input'])
+        self.scan_sort('Object.groupBy.call(null,[],()=>{res.send(req.query.html);return "item";});')
+
+    def test_object_group_by_apply_and_reflect_read_live_argument_values(self):
+        for call in ('Object.groupBy.apply(null,[rows,key])',
+                     'Reflect.apply(Object.groupBy,null,[rows,key])'):
+            source = ('const box={html:"fixed"};const rows=[box];const key=()=>"item";'
+                      f'const out={call};out.item[0].html=req.query.html;res.send(box.html);')
+            with self.subTest(call=call):
+                self.scan_sort(source, 'xss')
+                self.assert_runtime_sends(source, ['review-input'])
+        source = ('const box={html:"fixed"};const args=[[box],()=>"before"];'
+                  'const out=Object.groupBy.apply(null,args,args[1]=()=>"after");'
+                  'out.after[0].html=req.query.html;res.send(box.html);res.send(out.before);')
+        self.scan_sort(source, 'xss')
+        self.assert_runtime_sends(source, ['review-input', None])
+        for call in ('Object.groupBy.apply(null,[[],()=>{res.send(req.query.html);return "item";}])',
+                     'Reflect.apply(Object.groupBy,null,[[],()=>{res.send(req.query.html);return "item";}])',
+                     'Object.groupBy(...[[],()=>{res.send(req.query.html);return "item";}])'):
+            with self.subTest(call=call):
+                self.scan_sort(call + ';')
+                self.assert_runtime_sends(call + ';', [])
+        for arguments in ('[]', '[[1]]', '[[1],,]', 'null'):
+            source = f'try{{Object.groupBy.apply(null,{arguments});res.send(req.query.html);}}catch(error){{}}'
+            with self.subTest(arguments=arguments):
+                self.scan_sort(source)
+                self.assert_runtime_sends(source, [])
+
+    def test_object_group_by_single_inline_callback_spread_retains_slots(self):
+        for callback in ('value=>{value.html=req.query.html;return "item";}',
+                         'function(value){value.html=req.query.html;return "item";}'):
+            source = ('const box={html:"fixed"};'
+                      f'Object.groupBy([box],...[{callback}]);res.send(box.html);')
+            with self.subTest(callback=callback):
+                self.scan_sort(source, 'xss')
+                self.assert_runtime_sends(source, ['review-input'])
+        source = ('const rows=[req.query.html];const grouped=Object.groupBy(rows,...[value=>"html"]);'
+                  'res.send(grouped.html[0]);')
+        self.scan_sort(source, 'xss')
+        self.assert_runtime_sends(source, ['review-input'])
+        source = 'Object.groupBy([],...[()=>{res.send(req.query.html);return "item";}]);res.send("fixed");'
+        self.scan_sort(source)
+        self.assert_runtime_sends(source, ['fixed'])
+
+    def test_object_group_by_null_prototype_reserved_names_are_own_groups(self):
+        source = ('const rows=[{kind:"__proto__",html:req.query.html},{kind:"constructor",html:"fixed"}]; '
+                  'const out=Object.groupBy(rows,value=>value.kind); res.send(out.__proto__[0].html); '
+                  'res.send(out.constructor[0].html); res.send(out.toString);')
+        self.scan_sort(source, 'xss')
+        self.assert_runtime_sends(source + 'res.send(Object.getPrototypeOf(out)===null);',
+                                  ['review-input', 'fixed', None, True])
+
+    def test_object_group_by_unknown_protocols_keep_prior_evidence(self):
+        for setup, call in (
+            ('', 'Object.groupBy(external,()=>"item")'),
+            ('const rows=[1];rows[Symbol.iterator]=external;', 'Object.groupBy(rows,()=>"item")'),
+            ('', 'Object.groupBy([1],external)'),
+            ('', 'Object.groupBy([1],async()=>"item")'),
+            ('', 'Object.groupBy([1],function*(){return "item";})'),
+            ('', 'Object.groupBy([1],()=>external)'),
+            ('', 'Object.groupBy([1],()=>({toString(){return "item";}}))'),
+            ('', 'Object.groupBy([1],()=>flag?"left":"right")'),
+            ('function unused(rows,key){return Object.groupBy(rows,key);}', 'Object.groupBy([],()=>"item")'),
+            ('', 'Object.groupBy.apply(null,external)'),
+            ('', 'Reflect.apply(Object.groupBy,null,external)'),
+            ('delete Object.groupBy;', 'Object.groupBy([1],()=>"item")'),
+        ):
+            with self.subTest(call=call):
+                self.scan_sort('res.send(req.query.html);' + setup + call + ';',
+                               'xss', partial='Object.groupBy')
+
+    def test_object_group_by_invalidates_mutated_key_proofs(self):
+        source = ('let key=1;(key)++;const out=Object.groupBy([{html:req.query.html}],()=>key);'
+                  'res.send(out[2][0].html);')
+        self.scan_sort(source, 'xss', partial='Object.groupBy.*key')
+        self.assert_runtime_sends(source, ['review-input'])
+        source = 'const out=Object.groupBy([1],()=>req.query.html);res.send(Object.keys(out)[0]);'
+        self.scan_sort(source, 'xss', partial='Object.groupBy.*key')
+        self.assert_runtime_sends(source, ['review-input'])
+
+    def test_object_group_by_caught_callback_failure_keeps_prior_writes(self):
+        source = ('const box={html:"fixed"};try{Object.groupBy([1],()=>{box.html=req.query.html;throw 0;});'
+                  'box.html="fixed";}catch(error){}res.send(box.html);')
+        self.scan_sort(source, 'xss', partial='Object.groupBy.*iterator closing')
+        self.assert_runtime_sends(source, ['review-input'])
+
+    def test_object_group_by_sanitizers_remain_sink_specific(self):
+        self.scan_sort('const rows=[{html:DOMPurify.sanitize(req.query.html)}];'
+                       'const out=Object.groupBy(rows,()=>"item");res.send(out.item[0].html);'
+                       'eval(out.item[0].html);', 'eval')
+
+    def test_object_group_by_huge_live_extent_keeps_work_limits_and_evidence(self):
+        self.scan_sort('const box={html:"fixed"}; const rows=[1]; rows.length=4294967295; '
+                       'Object.groupBy(rows,()=>{box.html=req.query.html;return "item";});res.send(box.html);',
+                       'xss', partial='Object.groupBy.*work limit')
+
+    @unittest.skipUnless(shutil.which('ast-grep') or os.environ.get('UBS_AST_GREP_BIN'),
+                         'real module and meta-runner integration requires ast-grep')
+    def test_object_group_by_public_formats_selection_and_partial(self):
+        cases = (
+            ('unsafe', 'const box={html:"fixed"};\nconst out=Object.groupBy([box],()=>"item");\n'
+             'out.item[0].html=req.query.html;\nres.send(box.html);\n',
+             [('javascript.taint.xss', 4, 1)], False),
+            ('clean', 'const rows=[{kind:"unsafe",value:req.query.html},{kind:"safe",value:"fixed"}];\n'
+             'const out=Object.groupBy(rows,value=>value.kind);\nres.send(out.safe[0].value);\n', [], False),
+            ('partial', 'Object.groupBy(external,()=>"item");\nres.send(req.query.html);\n',
+             [('javascript.taint.xss', 2, 1)], True),
+        )
+        artifacts = ROOT / 'test-suite/artifacts/javascript-group-by-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='formats-', dir=artifacts))
+        (scratch / 'unselected.js').write_text('res.send(req.query.html);\n', encoding='utf-8')
+        target = scratch / 'handler.js'
+        for name, source, expected, partial in cases:
+            target.write_text(source, encoding='utf-8')
+            for meta, fmt in itertools.product((False, True), ('json', 'sarif')):
+                with self.subTest(case=name, meta=meta, fmt=fmt):
+                    self.sort_public_report(target, scratch / f'{name}-{meta}-{fmt}', meta=meta,
+                                            fmt=fmt, expected=expected, partial=partial,
+                                            partial_reason='Object.groupBy')
+
     def test_object_from_entries_preserves_shallow_aliases_in_both_directions(self):
         for write, read in (('out.item', 'box'), ('box', 'out.item')):
             source = ('const box={html:"safe"};\n'

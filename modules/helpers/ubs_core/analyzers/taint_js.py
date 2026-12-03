@@ -48,7 +48,7 @@ _OPAQUE_CALLABLE = ('builtin', 'opaque-callable')
 _ARRAY_FROM = ('builtin', 'Array.from')
 _ARRAY_AT = ('builtin', 'Array.prototype.at')
 _ARRAY_FILL = ('builtin', 'Array.prototype.fill')
-_OBJECT_PROJECTION_NAMES = ('keys', 'values', 'entries', 'fromEntries')
+_OBJECT_PROJECTION_NAMES = ('keys', 'values', 'entries', 'fromEntries', 'groupBy')
 _OBJECT_PROJECTIONS = {('builtin', 'Object.' + name): name for name in _OBJECT_PROJECTION_NAMES}
 _INHERIT_KEY = object()
 _KEY_UPDATE = re.compile(r'(?:\+\+|--|(?:\*\*|<<|>>>|>>|\|\||&&|\?\?|[-+*/%&|^])=|(?<![=<>!])=(?!=|>)|\bdelete\b)')
@@ -3374,7 +3374,7 @@ class _Flow:
         return target
 
     def array_callback(self, callee, element, receiver, this_arg, state, location, method,
-                       accumulator=None, *, element_undefined=False):
+                       accumulator=None, *, element_undefined=False, element_index=None):
         """Use ordinary call summaries for a synchronous native callback."""
         self.engine.import_captures(callee, state, self.rule)
         self.engine.dependents[(callee, self.rule)][self.scope] = None
@@ -3391,16 +3391,18 @@ class _Flow:
             # Unlike the other visitors, find calls the predicate for absent
             # slots too: an optional object can therefore supply undefined.
             scalar = (undefined or not _refs(value) or bool(frozenset(value))
-                      or (method in {'from', 'find', 'findIndex', 'findLast', 'findLastIndex'}
+                      or (method in {'from', 'groupBy', 'find', 'findIndex', 'findLast', 'findLastIndex'}
                           and getattr(value, 'absent', False)))
             actual.append((value, scalar))
             if scalar and not undefined:
                 missing.add(index)
                 if index < len(callee.params) and callee.params[index][2] is not None:
                     self.incomplete.add(f'Array.{method} {label} default requires a known undefined or present value')
-        actual.append((frozenset(), False))
+        index_value = (_Fact(non_array=True, key_value=str(element_index))
+                       if method == 'groupBy' and element_index is not None else frozenset())
+        actual.append((index_value, False))
         kinds = {len(values): 'present'}
-        if method != 'from':
+        if method not in {'from', 'groupBy'}:
             actual.append((receiver, False))
             kinds[len(values) + 1] = 'present'
         prepared = (actual, None, missing, kinds)
@@ -4026,10 +4028,12 @@ class _Flow:
             cursor = closing + 1
         return fact, cursor
 
-    def object_projection(self, method, prepared, state, location):
+    def object_projection(self, method, prepared, state, location, *, arguments=()):
         """Copy finite own properties, retaining value aliases and clean keys."""
         if method == 'fromEntries':
             return self.object_from_entries(prepared, state, location)
+        if method == 'groupBy':
+            return self.object_group_by(arguments, prepared, state, location)
         actual, uncertain, _missing, kinds = prepared
         if uncertain is not None:
             self.incomplete.add(f'Object.{method} requires known argument positions')
@@ -4173,7 +4177,138 @@ class _Flow:
         self.replace_state(state, _join_states(*branches))
         return _Fact(refs=(result,))
 
-    def borrowed_projection(self, method, prepared, state, location, *, list_index):
+    def object_group_by(self, arguments, prepared, state, location):
+        """Group live native array iteration without losing element identity.
+
+        The callback receives the pre-call element and its numeric index.
+        Only proven primitive keys avoid user-defined coercion. Result slots
+        are own data properties on a fresh null-prototype object, including
+        names such as __proto__; grouped arrays retain the original values.
+        """
+        actual, uncertain, _missing, kinds = prepared
+        values = [value for value, _ in actual]
+        if uncertain is not None:
+            self.escape_callbacks(values, state)
+            self.incomplete.add('Object.groupBy requires known argument positions')
+            return self.materialize(_join(*values), state)
+        if (len(actual) < 2 or kinds.get(0) in {'null', 'undefined', 'noniterable'}
+                or kinds.get(1) in {'null', 'undefined', 'noniterable'}
+                or getattr(actual[1][0], 'non_array', False)
+                or re.match(r'new\s+', self.engine.text[location:])):
+            self.throws.append((frozenset(), state.copy()))
+            raise _NoNormalCompletion
+        source, mapper = values[:2]
+        refs, callee = _refs(source), _function_target(mapper)
+        if (not refs or frozenset(source) or getattr(source, 'absent', False)
+                or getattr(source, 'scalar_alternative', False)
+                or any(state.array_lengths.get(ref) is None for ref in refs)
+                or not self.ordinary_spread_iterator(refs, state)):
+            self.escape_callbacks((mapper,), state)
+            self.incomplete.add('Object.groupBy requires a finite ordinary native array iterator')
+            return self.materialize(source, state)
+        if (callee is None or callee.generator or callee.asynchronous or self.escaped_callable(callee)
+                or getattr(mapper, 'absent', False) or getattr(mapper, 'scalar_alternative', False)):
+            self.escape_callbacks((mapper,), state)
+            self.incomplete.add('Object.groupBy requires a selected synchronous callback')
+            return self.materialize(source, state)
+        if not callee.arrow and re.search(r'\bthis\b', callee.code[callee.body_start:callee.body_end]):
+            self.incomplete.add('Object.groupBy callback this requires unsupported receiver semantics')
+            return self.materialize(source, state)
+        if callee.name and not callee.declaration and not callee.arrow:
+            self_name = re.compile(r'(?<![\w$.])' + re.escape(callee.name) + r'\b')
+            if any(self.engine.lexical_binding(callee, callee.name, callee.body_start + match.start())[0]
+                   is not callee for match in self_name.finditer(callee.code[callee.body_start:callee.body_end])):
+                self.engine.escaped_callbacks.add(callee)
+                self.incomplete.add('Object.groupBy named callback self-reference requires unsupported lexical binding semantics')
+                return self.materialize(source, state)
+        self.engine.dependents[(callee, self.rule)][self.scope] = None
+        if (len(arguments) > 1 and arguments[1] is not None and callee.parent is self.scope
+                and arguments[1][0] <= callee.start < callee.end <= arguments[1][1]):
+            self.engine.modeled_callbacks.add(callee)
+            if self.callable(*arguments[1], state) is not callee:
+                self.engine.escaped_callbacks.add(callee)
+
+        def install(ref, slots, branch, *, length=None, order=()):
+            self.engine.budget.spend(1 + len(slots))
+            previous = branch.heap.get(ref)
+            if previous is not None:
+                slots = {key: _alternatives(previous.get(key, _ABSENT), slots.get(key, _ABSENT))
+                         for key in previous.keys() | slots.keys()}
+                branch.weak_refs.add(ref)
+                if branch.array_lengths.get(ref) != length:
+                    length = None
+                if branch.own_orders.get(ref) != order:
+                    order = None
+            branch.heap[ref] = slots
+            if ref[2] == 'object-group-by-array':
+                branch.array_lengths[ref] = length
+            branch.own_orders[ref] = order
+            return _Fact(refs=(ref,))
+
+        result = (self.scope, location, 'object-group-by')
+        branches, returned = [], []
+        for parent in refs:
+            branch, groups, seen, cursor, incomplete = state.copy(), {}, [], 0, False
+            selected = _Fact(refs=(parent,))
+            while True:
+                slots = branch.heap[parent]
+                self.engine.budget.spend(1 + len(slots))
+                length = branch.array_lengths.get(parent)
+                if length is None or not self.ordinary_spread_iterator((parent,), branch):
+                    self.incomplete.add('Object.groupBy callback changed the live iterator extent or property protocol')
+                    incomplete = True
+                    break
+                if cursor >= length:
+                    break
+                value = self.property(selected, str(cursor), branch)
+                seen.append(value)
+                throw_count = len(self.throws)
+                try:
+                    key_fact = self.array_callback(
+                        callee, value, selected, frozenset(), branch,
+                        (location, 'group-by-index', cursor), 'groupBy',
+                        element_undefined=str(cursor) not in slots, element_index=cursor)
+                except _NoNormalCompletion:
+                    # Reflected iterator-prototype return hooks are outside
+                    # the ordinary array model. Do not certify their absence
+                    # when an abrupt callback requires IteratorClose.
+                    self.incomplete.add('Object.groupBy abrupt callback requires unsupported iterator closing semantics')
+                    branch = None
+                    break
+                if len(self.throws) != throw_count:
+                    self.incomplete.add('Object.groupBy abrupt callback requires unsupported iterator closing semantics')
+                key = getattr(key_fact, 'key_value', None)
+                if key is None or frozenset(key_fact) or _refs(key_fact) or getattr(key_fact, 'absent', False):
+                    self.incomplete.add('Object.groupBy key requires a known primitive property value')
+                    seen.append(key_fact)  # Unknown property names still carry source provenance.
+                    self.throws.append((self.materialize(key_fact, branch), branch.copy()))
+                    incomplete = True
+                    break
+                groups.setdefault(key, []).append(value)
+                cursor += 1
+                remaining = branch.array_lengths.get(parent)
+                if remaining is not None and remaining - cursor > self.engine.budget.remaining:
+                    self.incomplete.add('Object.groupBy remaining index visits exceed the taint work limit')
+                    incomplete = True
+                    break
+            if branch is None:
+                continue
+            if incomplete:
+                returned.append(self.materialize(_join(source, *seen), branch))
+            else:
+                slots = {key: install((self.scope, location, 'object-group-by-array', key),
+                                      {str(index): _Fact(value, _refs(value), absent=False)
+                                       for index, value in enumerate(elements)}, branch, length=len(elements))
+                         for key, elements in groups.items()}
+                order = tuple(key for key in groups if self.array_index(key) is None)
+                returned.append(install(result, slots, branch, order=order))
+            branches.append(branch)
+        if not branches:
+            raise _NoNormalCompletion
+        self.replace_state(state, _join_states(*branches))
+        return _alternatives(*returned)
+
+    def borrowed_projection(self, method, prepared, state, location, *, list_index, arguments=()):
         """Ignore thisArg, but retain every argument's evaluated side effects."""
         actual, uncertain, missing, kinds = prepared
         values = [value for value, _absent in actual]
@@ -4183,7 +4318,7 @@ class _Flow:
         if list_index is None:
             shifted = (actual[1:], None, {i - 1 for i in missing if i > 0},
                        {i - 1: kind for i, kind in kinds.items() if i > 0})
-            return self.object_projection(method, shifted, state, location)
+            return self.object_projection(method, shifted, state, location, arguments=arguments[1:])
 
         # apply reads the array-like arguments after evaluating all outer
         # arguments. A getter at a later index could mutate the first object
@@ -4200,6 +4335,47 @@ class _Flow:
                 # sparse arguments array reaches the target without throwing.
                 and all(state.array_lengths.get(ref) is not None and state.array_lengths[ref] <= 1024
                         for ref in refs)):
+            if method == 'groupBy':
+                # Values come from the live argument array after all outer
+                # arguments ran. Source spans only classify an inline callback;
+                # never execute the array expression a second time.
+                ranges = ()
+                if len(arguments) > list_index and arguments[list_index] is not None:
+                    left, right = arguments[list_index]
+                    text, code = self.engine.text, self.scope.code
+                    while left < right and text[left].isspace():
+                        left += 1
+                    while right > left and text[right - 1].isspace():
+                        right -= 1
+                    while code[left:left + 1] == '(' and self.pairs.get(left) == right - 1:
+                        left, right = left + 1, right - 1
+                        while left < right and text[left].isspace():
+                            left += 1
+                        while right > left and text[right - 1].isspace():
+                            right -= 1
+                    if code[left:left + 1] == '[' and self.pairs.get(left) == right - 1:
+                        ranges = tuple(_chunks(code, left + 1, right - 1))
+                        if any(code[begin:finish].lstrip().startswith('...') for begin, finish in ranges):
+                            self.incomplete.add('Object.groupBy apply callback source spans require an ordinary argument list')
+                            ranges = ()
+                branches, returned = [], []
+                for ref in refs:
+                    branch, slots = state.copy(), state.heap[ref]
+                    if (state.array_lengths[ref] < 2
+                            or any(slots.get(key, _ABSENT) is _ABSENT for key in ('0', '1'))):
+                        self.throws.append((frozenset(), branch))
+                        continue
+                    supplied = ([(slots['0'], False), (slots['1'], False)], None, set(), {})
+                    try:
+                        value = self.object_group_by(ranges, supplied, branch, location)
+                    except _NoNormalCompletion:
+                        continue
+                    returned.append(value)
+                    branches.append(branch)
+                if not branches:
+                    raise _NoNormalCompletion
+                self.replace_state(state, _join_states(*branches))
+                return _alternatives(*returned)
             sources = []
             for ref in refs:
                 # Missing first arguments and sparse holes project undefined.
@@ -4367,10 +4543,11 @@ class _Flow:
             # branch's returned array must retain its own allocation identity.
             return _alternatives(returned, self.materialize(_join(*values), unchanged))
         if kind == 'object-projection':
-            return self.object_projection(method, prepared, state, location)
+            return self.object_projection(method, prepared, state, location, arguments=arguments)
         if kind in {'projection-call', 'projection-apply'}:
             return self.borrowed_projection(method, prepared, state, location,
-                                            list_index=None if kind == 'projection-call' else 1)
+                                            list_index=None if kind == 'projection-call' else 1,
+                                            arguments=arguments)
         if kind == 'object-projection-unknown':
             self.incomplete.add(f'Object.{method} requires a proven native callable and invocation')
             return self.materialize(_join(*values), state)
@@ -4414,7 +4591,8 @@ class _Flow:
             projection = self.object_projection_target(_alternatives(*targets)) if targets else None
             if projection is not None:
                 if kind == 'reflect' and projection[0] == 'object-projection' and uncertain != 0:
-                    return self.borrowed_projection(projection[2], prepared, state, location, list_index=2)
+                    return self.borrowed_projection(projection[2], prepared, state, location,
+                                                    list_index=2, arguments=arguments)
                 self.incomplete.add(f'Object.{projection[2]} requires a proven reflective invocation')
                 return self.materialize(_join(*values), state)
             fill = _alternatives(*targets)
@@ -4968,6 +5146,7 @@ class _Flow:
         # Integer-bound transfers read source literals at *actual* argument
         # positions. One spread at the call site can supply zero or many slots.
         bounds = native and (native[0] in {'array-fill-call', 'array-fill-apply', 'projection-call', 'projection-apply'} or (
+            native[0] == 'object-projection' and native[2] == 'groupBy') or (
             native[0] == 'reflect' and native[2] == 'apply') or (
             native[0] == 'array' and native[2] in {
                 'at', 'fill', 'splice', 'slice', 'copyWithin', 'toSpliced', 'with', 'flat'}))
@@ -5000,9 +5179,14 @@ class _Flow:
                 if self.scope.code[opening:opening + 1] == '[' and self.pairs.get(opening) == right - 1:
                     closing = self.pairs[opening]
                     elements = []
-                    if self.scope.code[opening + 1:closing].strip():
+                    if (self.scope.code[opening + 1:closing].strip()
+                            or self.callable(opening + 1, closing, state) is not None):
                         for begin, finish in _chunks(self.scope.code, opening + 1, closing):
-                            if self.scope.code[begin:finish].strip():
+                            if (self.scope.code[begin:finish].strip()
+                                    or self.callable(begin, finish, state) is not None):
+                                # Scope masks blank inline functions. Their
+                                # argument slots still contain callable values,
+                                # unlike an actual sparse-array hole.
                                 elements.append(expand(begin, finish))
                             elif finish != closing:  # a trailing comma creates no argument
                                 actual.append((frozenset(), True))  # an array hole is undefined
@@ -5850,7 +6034,7 @@ class _Flow:
             key_update_prefix = (self.engine.has_property_key_updates
                                  and code[start:match_start].rstrip().endswith(('++', '--')))
             if key_update_prefix:
-                self.incomplete.add('Object.fromEntries key mutation in a complex call expression is incomplete')
+                self.incomplete.add(f'{self.engine.key_construction_label} key mutation in a complex call expression is incomplete')
             call_fact, postfix_end = self.array_postfix(call_fact, postfix_end, end, state,
                                                        update_prefix=key_update_prefix)
             selectors, call_end = self.selectors(postfix_end, end, stop_at_call=True)
@@ -5867,7 +6051,7 @@ class _Flow:
             cursor = call_end
         remaining = ''.join(remainder)
         if self.engine.has_property_key_updates and saw_call and _KEY_UPDATE.search(remaining):
-            self.incomplete.add('Object.fromEntries key mutation in a complex call expression is incomplete')
+            self.incomplete.add(f'{self.engine.key_construction_label} key mutation in a complex call expression is incomplete')
         for source, _ in assignment_sources(''.join(source_remainder)):
             facts.append(frozenset({_Trace(('source', source), (source,))}))
         consumed = 0
@@ -6488,7 +6672,9 @@ class _Engine:
             text, code = ''.join(chunks), ''.join(masks)
         self.text, self.code = text, code
         self.has_object_projections = any(name in text for name in _OBJECT_PROJECTION_NAMES)
-        self.tracks_property_keys = 'fromEntries' in text
+        key_constructors = [name for name in ('fromEntries', 'groupBy') if name in text]
+        self.tracks_property_keys = bool(key_constructors)
+        self.key_construction_label = ' / '.join('Object.' + name for name in key_constructors)
         self.has_property_key_updates = self.tracks_property_keys and _KEY_UPDATE.search(code) is not None
         # Allocation-site contexts are finite but their heap shapes can grow
         # exponentially through a small chain of binary factories. Count the
@@ -6579,7 +6765,7 @@ class _Engine:
         self.flatmap_result_kinds = {}
         self.predicate_result_truths = {}
         self.has_array_callbacks = any(name in self.text for name in (
-            'from', 'flatMap', 'map', 'forEach', 'reduce', 'reduceRight', 'some', 'every', 'filter',
+            'from', 'groupBy', 'flatMap', 'map', 'forEach', 'reduce', 'reduceRight', 'some', 'every', 'filter',
             'find', 'findIndex', 'findLast', 'findLastIndex', 'sort', 'toSorted'))
         self.widened_calls, self.exact_calls, self.recursive = {}, defaultdict(list), set()
         self.current_task = None

@@ -10,6 +10,13 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Track native JavaScript `Object.groupBy()` callbacks, live array iteration,
+  and shallow element aliases through grouped results. Keep clean groups,
+  order, and lengths precise; preserve captured native calls and known
+  `.call()` / `.apply()` / `Reflect.apply()` arguments. Unknown iterators,
+  key coercions, and abrupt iterator closing remain explicitly incomplete,
+  retaining earlier findings and tainted grouping keys.
+
 - Preserve per-element Python taint through finite identity comprehensions over
   native `itertools.takewhile()` and `dropwhile()`, keeping clean siblings and
   collection lengths clean. Execute guaranteed finite input prefixes before

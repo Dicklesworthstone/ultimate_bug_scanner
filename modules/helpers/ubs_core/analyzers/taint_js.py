@@ -4434,6 +4434,30 @@ class _Flow:
             length = state.array_lengths[ref]
             precise = len(refs) == 1 and ref not in state.weak_refs and length is not None
             numeric = {key: value for key, value in slots.items() if self.array_index(key) is not None}
+            if (method != 'join' and not (method == 'reverse' and length in {0, 1})
+                    and not self.array_mutation_contract(ref, state)):
+                self.incomplete.add(f'Array.{method} requires ordinary writable indexed properties')
+                # Native mutators can fail before or between indexed writes
+                # (nonwritable length, frozen/sealed slots, inherited setters).
+                # Neither their successful result nor the pre-call array is
+                # an exact model of every exceptional path. Retain both old
+                # elements and possible moved/inserted elements on the shared
+                # allocation, including stores visible to a caught failure.
+                inherited = [value for name in ('Array.prototype', 'Object.prototype')
+                             for key, value in state.heap.get(('builtin', name), {}).items()
+                             if key is None or self.array_index(key) is not None]
+                possible = _join(*numeric.values(), slots.get(None, frozenset()), *inherited)
+                if method in {'push', 'unshift'}:
+                    possible = _join(possible, *values)
+                elif method in {'pop', 'shift'}:
+                    returned = _join(returned, possible)
+                self.engine.budget.spend(1 + len(numeric) + len(inherited))
+                for key, previous in numeric.items():
+                    slots[key] = _alternatives(previous, possible)
+                slots[None] = _alternatives(slots.get(None, _ABSENT), possible)
+                state.array_lengths[ref] = None
+                self.throws.append((frozenset(), state.copy()))
+                continue
             if method == 'join':
                 elements = (_join(*numeric.values(), slots.get(None, frozenset()))
                             if length != 0 else frozenset())

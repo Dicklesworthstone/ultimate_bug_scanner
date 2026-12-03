@@ -3388,9 +3388,19 @@ class _Flow:
                     return False  # Different callees do not share an exhaustion policy.
                 if self.generator_expression_immediate(node, state):
                     # Keep the existing proof for read-only predicates over
-                    # retained collections. Effectful predicates below need
-                    # ordered consumption and explicit short-circuit exits.
-                    return False
+                    # retained private collections. Their members need not
+                    # have an inert primitive contract.
+                    if self.scope is not self.engine.tree:
+                        return False
+                    iterable = node.generators[0].iter
+                    if (isinstance(iterable, ast.Name)
+                            and not self.materialized_generator_binding(
+                                state.bindings.get(iterable.id),
+                                state.references.get(iterable.id, NO_REFERENCES), state)):
+                        return False
+                    # Module bindings can change between outer iterations.
+                    # Native inert operands use ordered materialization;
+                    # they need no delayed-global snapshot proof here.
         if not self.generator_consumer_stable(consumer, names):
             # Captured native strings and literal identity generators have
             # no namespace lookup or user protocol that a later eval can
@@ -3824,12 +3834,28 @@ class _Flow:
         # argument finishes. A same-line source position does not make that
         # call an intervening namespace mutation during consumption.
         enclosing_calls = set()
+        repeating_scopes = set()
         child = self.engine.original_calls.get(consumer, consumer)
         while child in self.engine.parents:
             parent = self.engine.parents[child]
             if isinstance(parent, ast.Call) and parent.func is not child:
                 enclosing_calls.add(parent)
+            if names & {'any', 'all'} and scope is self.engine.tree and (
+                    isinstance(parent, (ast.For, ast.AsyncFor)) and child in parent.body
+                    or isinstance(parent, ast.While) and (child in parent.body or child is parent.test)):
+                repeating_scopes.add(parent)
             child = parent
+
+        def repeats_before_consumer(expression):
+            if not repeating_scopes:
+                return False
+            while expression in self.engine.parents:
+                self.engine.budget.spend()
+                if expression in repeating_scopes:
+                    return True
+                expression = self.engine.parents[expression]
+            return False
+
         for engine in self.engine.generator_peers:
             if (engine.generator_builtin_reflection or engine.generator_literal_authority_exposed
                     or names & engine.generator_attribute_writes
@@ -3847,9 +3873,14 @@ class _Flow:
                         continue  # This body cannot run in a discarded argument.
                 call = engine.parents.get(capability)
                 spelling = capability.id if isinstance(capability, ast.Name) else capability.attr
+                if engine is self.engine and repeats_before_consumer(capability):
+                    # Even a source-later eval in this module loop can change
+                    # the native consumer before the next loop iteration.
+                    return False
                 if engine is self.engine and spelling == 'eval' and not isinstance(call, ast.Call):
                     aliases = self.stdin_parser_alias_calls(capability)
-                    if aliases is not None and all(self.stdin_parser_after(alias, consumer) for alias in aliases):
+                    if aliases is not None and all(self.stdin_parser_after(alias, consumer)
+                                                   and not repeats_before_consumer(alias) for alias in aliases):
                         continue
                 if (engine is not self.engine or spelling == 'exec'
                         or not isinstance(call, ast.Call) or call.func is not capability
@@ -4592,6 +4623,20 @@ class _Flow:
                 result = self.split_sequence_binding(expression, expression.func.attr, receiver, operand_binding)
                 return result is not None and result.format_safe
             if (isinstance(expression, ast.Call) and isinstance(expression.func, ast.Attribute)
+                    and expression.func.attr in {'strip', 'lstrip', 'rstrip', 'removeprefix', 'removesuffix'}
+                    and primitive(expression.func) and len(expression.args) == 1 and not expression.keywords):
+                argument = expression.args[0]
+                binding = (lookup(argument.id) if isinstance(argument, ast.Name)
+                           else argument if isinstance(argument, ast.Constant) else None)
+                # Match the native scalar contract used by invoke: these
+                # exact string operands cannot own a discarded custom frame
+                # or invoke a coercion through the selected helper.
+                return (self.materialized_generator_binding(binding, NO_REFERENCES, state)
+                        and all(self.native_string_binding(value)
+                                or expression.func.attr in {'strip', 'lstrip', 'rstrip'}
+                                and isinstance(value, ast.Constant) and value.value is None
+                                for value in _binding_choices(binding)))
+            if (isinstance(expression, ast.Call) and isinstance(expression.func, ast.Attribute)
                     and expression.func.attr == 'join' and primitive(expression.func)
                     and len(expression.args) == 1 and not expression.keywords
                     and isinstance(expression.args[0], ast.GeneratorExp)):
@@ -4842,6 +4887,27 @@ class _Flow:
             return None
         return _join_bindings(*(value.element if value.format_safe else
                                 self.without_format_authority(value.element) for value in choices))
+
+    def native_loop_scalar(self, binding, references, state):
+        """Keep module-loop scalar identities from an intact captured vector.
+
+        The loop owns the captured iterable. Back-edge writes can change its
+        later elements, so neither its source initializer nor a prior binding
+        proves the next value. Mutable element aliases need their own model.
+        """
+        choices = _binding_choices(binding)
+        if (references & state.mutated or not choices
+                or not all(isinstance(value, _ArgumentVector) for value in choices)):
+            return None
+        elements = []
+        for vector in choices:
+            for index, (element, _fact) in enumerate(vector.operands):
+                if (not self.materialized_generator_binding(element, vector.references_at(index), state)
+                        or not all(isinstance(value, (_LiteralString, _GeneratorString, ast.Constant))
+                                   for value in _binding_choices(element))):
+                    return None
+                elements.append(element)
+        return _join_bindings(*elements)
 
     @staticmethod
     def split_sequence_binding(node, method, receiver, argument_binding, *, producer_unproved=False):
@@ -10246,6 +10312,29 @@ class _Flow:
             self.expression_references[node] = frozenset({node})
             self.possible_exception(state)
             return join_facts(target.receiver, *arguments, *keywords.values())
+        if (isinstance(target, _BoundCallable)
+                and target.name in {'<str>.startswith', '<str>.endswith'}
+                and len(node.args) == 1 and not node.keywords
+                and not target.producer_unproved):
+            prefix = self.expression_bindings.get(node.args[0])
+            self.require_value(target.receiver_binding)
+            self.require_value(prefix)
+            if (self.native_string_binding(target.receiver_binding) and self.native_string_binding(prefix)
+                    and self.materialized_generator_binding(target.receiver_binding, target.references, state)
+                    and self.materialized_generator_binding(prefix,
+                        self.expression_references.get(node.args[0], NO_REFERENCES), state)):
+                # A captured exact str method has no custom receiver, index,
+                # tuple-member or conversion protocol. Keep unproved producer
+                # effects outside this contract even though its result is bool.
+                result = _join_bindings(*_PREDICATE_RESULTS)
+                if isinstance(target.receiver_binding, _LiteralString) and isinstance(prefix, _LiteralString):
+                    self.engine.budget.spend(1 + len(prefix.value))
+                    method = str.startswith if target.name.endswith('.startswith') else str.endswith
+                    result = _PREDICATE_RESULTS[method(target.receiver_binding.value, prefix.value)]
+                self.expression_bindings[node] = result
+                self.expression_references[node] = NO_REFERENCES
+                self.possible_exception(state)
+                return join_facts(target.receiver, *arguments)
         native_string_result = False
         if (isinstance(node, ast.Call) and isinstance(target, _BoundCallable)
                 and self.native_string_binding(target.receiver_binding) and not node.keywords):
@@ -11397,7 +11486,8 @@ class _Flow:
             bases = _binding_choices(self.expression_bindings.get(node.value))
             if node.attr in {'join', 'strip', 'lstrip', 'rstrip', 'lower', 'upper',
                              'capitalize', 'casefold', 'swapcase', 'title', 'replace',
-                             'removeprefix', 'removesuffix', 'full_url', 'get_full_url', 'read_text'}:
+                             'removeprefix', 'removesuffix', 'startswith', 'endswith',
+                             'full_url', 'get_full_url', 'read_text'}:
                 # A helper's symbolic receiver otherwise erases the scalar
                 # producer contract before its bound method is captured.
                 self.require_value(self.expression_bindings.get(node.value))
@@ -12797,6 +12887,9 @@ class _Flow:
                 current_value = join_facts(value, *(body.heap.get(ref, CLEAN) for ref in references))
                 self.assign(node.target, current_value, body)
                 element_binding = self.native_sequence_element(binding, references, body)
+                if (element_binding is None and isinstance(node, ast.For)
+                        and self.scope is self.engine.tree):
+                    element_binding = self.native_loop_scalar(binding, references, body)
                 if isinstance(node.target, ast.Name) and element_binding is not None:
                     self.write_name(body, node.target.id, current_value, element_binding, NO_REFERENCES)
                 # A local generator summary identifies its yielded callable;

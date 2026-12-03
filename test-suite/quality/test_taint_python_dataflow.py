@@ -129,15 +129,14 @@ class PathlibReadTests(SourceTest):
             eval('fixed')
         ''')
 
-    def test_global_loop_captures_keep_their_resume_state_boundary(self):
-        with self.assertRaisesRegex(taint_py.AnalysisLimit, 'live delayed reads'):
-            self.scan('''
-                from pathlib import Path
-                lines = Path('config.txt').read_text(encoding='utf-8').splitlines()
-                for line in lines:
-                    matched = any(marker in line for marker in ('allow', 'deny'))
-                eval('fixed')
-            ''')
+    def test_native_text_loop_predicates_finish_before_the_next_global_store(self):
+        self.assert_rules('''
+            from pathlib import Path
+            lines = Path('config.txt').read_text(encoding='utf-8').splitlines()
+            for line in lines:
+                matched = any(marker in line for marker in ('allow', 'deny'))
+            eval('fixed')
+        ''')
 
     def test_native_text_reads_preserve_incoming_source_provenance(self):
         for sink, rule in (("cursor.execute('select ' + text)", 'sql'),
@@ -4428,6 +4427,36 @@ class RunnerIntegrationTests(unittest.TestCase):
                         self.zip_public_report(target, project / f'{meta}-{output}', meta=meta,
                             output=output, expected=expected, partial=partial,
                             partial_label='pathlib', rule='python.taint.xss')
+
+    def test_module_predicates_module_and_runner_keep_sites_and_partial_findings(self):
+        suffix = ("for text in lines:\n"
+                  "    matched = any(text.startswith(marker) for marker in ('allow', 'deny'))\n"
+                  "    HttpResponse(text)\n")
+        cases = (
+            ('unsafe', 'from pathlib import Path\n'
+             'lines = Path(input()).read_text().splitlines()\n' + suffix, [(5, 5)], False),
+            ('clean', "from pathlib import Path\n"
+             "lines = Path('config.txt').read_text().splitlines()\n" + suffix, [], False),
+            ('partial', "from pathlib import Path\nHttpResponse(input())\n"
+             "for text in Path('config.txt').read_text().splitlines():\n"
+             "    saved = (text for unused in [0])\ntext = input()\nHttpResponse(next(saved))\n",
+             [(2, 1)], True),
+        )
+        artifacts = ROOT / 'test-suite/artifacts/python-module-predicates-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='formats-', dir=artifacts))
+        for name, source, expected, partial in cases:
+            project = scratch / name
+            project.mkdir()
+            target = project / 'view.py'
+            target.write_text(source, encoding='utf-8')
+            (project / 'unselected.py').write_text('HttpResponse(input())\n', encoding='utf-8')
+            for meta in (False, True):
+                for output in ('json', 'sarif'):
+                    with self.subTest(case=name, meta=meta, output=output):
+                        self.zip_public_report(target, project / f'{meta}-{output}', meta=meta,
+                            output=output, expected=expected, partial=partial,
+                            partial_label='generator', rule='python.taint.xss')
 
     def test_pathlib_cache_edits_suppression_and_partial_nonreuse(self):
         artifacts = ROOT / 'test-suite/artifacts/python-pathlib-public'

@@ -3388,6 +3388,108 @@ class FormattedStringCompletionTests(SourceTest):
 
 
 class ImmediateGeneratorExpressionTests(SourceTest):
+    def test_module_predicates_use_current_primitive_loop_and_rebound_values(self):
+        for consumer in ('any', 'all'):
+            for source, expected, native_value in (
+                    ('input()', ('xss',), 'allow MARKER'), ("'fixed'", (), 'fixed')):
+                for loop in (False, True):
+                    with self.subTest(consumer=consumer, source=source, loop=loop):
+                        prefix = f'for text in [{source}]:\n' if loop else f'text = {source}\n'
+                        indent = '    ' if loop else ''
+                        body = (f"matched = {consumer}(text.startswith(marker) for marker in ('allow', 'deny'))\n"
+                                'saved = text\n'
+                                "text = 'later replacement'\n"
+                                'HttpResponse(saved)\n')
+                        program = prefix + textwrap.indent(body, indent)
+                        observed = []
+                        exec(program, {'input': lambda: 'allow MARKER', 'HttpResponse': observed.append})
+                        self.assertEqual(observed, [native_value])
+                        self.assert_rules(program, *expected)
+
+    def test_module_predicate_short_circuit_keeps_native_operand_order(self):
+        for consumer, first, expected_reads in (
+                ('any', True, 0), ('any', False, 1),
+                ('all', False, 0), ('all', True, 1)):
+            with self.subTest(consumer=consumer, first=first):
+                program = (f'for selected in [{first!r}]:\n'
+                           f'    matched = {consumer}(selected if initial else input() for initial in [True, False])\n'
+                           "HttpResponse('fixed')\n")
+                observed = []
+                exec(program, {'input': lambda: observed.append('read') or 'MARKER',
+                               'HttpResponse': lambda value: None})
+                self.assertEqual(len(observed), expected_reads)
+                self.assert_rules(program)
+
+    def test_module_predicates_keep_deferred_and_unproved_protocol_boundaries(self):
+        sources = (
+            "for text in ['fixed']:\n    saved = (text for unused in [0])\n"
+            "text = input()\nHttpResponse(next(saved))\n",
+            "namespace = globals()\nfor text in ['fixed']:\n"
+            "    any(text for unused in [0])\n",
+            "import builtins\nbuiltins.any = unknown\nfor text in ['fixed']:\n"
+            "    any(text for unused in [0])\n",
+            "any = unknown\nfor text in ['fixed']:\n    any(text for unused in [0])\n",
+            "for text in [unknown]:\n    any(text for unused in [0])\n",
+            "for text in ['fixed']:\n    any(text for unused in external_iterator())\n",
+            "code = 'fixed'\nclass Truth:\n    def __bool__(self):\n"
+            "        global code\n        code = input()\n        return True\n"
+            "for text in [Truth()]:\n    any(text for unused in [0])\nHttpResponse(code)\n",
+        )
+        for source in sources:
+            with self.subTest(source=source), self.assertRaisesRegex(taint_py.AnalysisLimit, 'incomplete'):
+                self.scan(source)
+
+    def test_module_predicate_setter_effect_is_never_certified_clean(self):
+        source = ("code = 'fixed'\ndef replace():\n    global code\n"
+                  "    code = input()\n    return True\nfor text in ['fixed']:\n"
+                  "    any(text for unused in [0] if replace())\nHttpResponse(code)\n")
+        observed = []
+        exec(source, {'input': lambda: 'MARKER', 'HttpResponse': observed.append})
+        self.assertEqual(observed, ['MARKER'])
+        try:
+            findings = self.scan(source)
+        except taint_py.AnalysisLimit:
+            return
+        self.assertIn('python.taint.xss', {item['rule'] for item in findings}, findings)
+
+    def test_native_string_predicates_keep_captured_method_identity(self):
+        for method in ('startswith', 'endswith'):
+            for source, expected in (('input()', ('xss',)), ("'fixed'", ())):
+                with self.subTest(method=method, source=source):
+                    self.assert_rules(f'text = {source}\nsaved = text\npredicate = text.{method}\n'
+                                      "text = unknown\n"
+                                      "matched = any(predicate(marker) for marker in ('allow', 'deny'))\n"
+                                      'HttpResponse(saved)\n', *expected)
+
+    def test_native_string_predicates_keep_opaque_receiver_and_operand_boundaries(self):
+        sources = (
+            "text = unknown\nany(text.startswith(marker) for marker in ('allow',))\n",
+            "text = 'fixed'\nany(text.startswith(marker) for marker in (unknown,))\n",
+            "text = 'fixed'\nany(text.startswith(('allow', unknown)) for unused in [0])\n",
+            "text = 'fixed'\nany(text.startswith('allow', unknown) for unused in [0])\n",
+            "text = 'fixed'\nany(text.startswith('allow', 0) for unused in [0])\n",
+            "text = 'fixed'\nany(text.startswith(prefix='allow') for unused in [0])\n",
+            "class Text(str):\n    def startswith(self, prefix):\n        return unknown\n"
+            "text = Text('fixed')\nany(text.startswith(marker) for marker in ('allow',))\n",
+            "class Text:\n    def __format__(self, spec):\n        return 'fixed'\n"
+            "text = f'{Text()}'\nany(text.startswith(marker) for marker in ('allow',))\n",
+            "class Text:\n    def __format__(self, spec):\n        return 'allow'\n"
+            "prefix = f'{Text()}'\nany('fixed'.startswith(prefix) for unused in [0])\n",
+        )
+        for source in sources:
+            with self.subTest(source=source), self.assertRaisesRegex(taint_py.AnalysisLimit, 'incomplete'):
+                self.scan(source)
+
+    def test_module_predicates_preserve_retained_opaque_tuple_ownership(self):
+        for consumer in ('any', 'all'):
+            with self.subTest(consumer=consumer):
+                source = ("value = object()\nvalues = (value,)\n"
+                          f"matched = {consumer}(True for unused in values)\n")
+                namespace = {}
+                exec(source, namespace)
+                self.assertIs(namespace['matched'], True)
+                self.assert_rules(source)
+
     def test_nested_forwarding_generators_keep_values_and_lexical_names(self):
         for collector in ('list', 'tuple'):
             for value, expected in (('input()', ('eval',)), ("'fixed'", ())):

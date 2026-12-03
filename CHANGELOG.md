@@ -10,6 +10,13 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Complete synchronous module-level Python `any()` / `all()` predicates over
+  proven native text and current primitive loop values, including Path readers
+  and captured string methods. Preserve short-circuit effects, retained opaque
+  collections, and alias invalidation; native prefix/suffix predicates require
+  proven receiver and argument producers. Keep saved generators and consumer
+  replacement across loop iterations explicitly incomplete.
+
 - Track native JavaScript `Object.groupBy()` callbacks, live array iteration,
   and shallow element aliases through grouped results. Keep clean groups,
   order, and lengths precise; preserve captured native calls and known

@@ -1,0 +1,146 @@
+{
+  "schema_version": 1,
+  "base_commit": "ae295107c0e85b0785b2b81923e309d0eaa5b975",
+  "helper_blob": "fbede10aa560a055ef0ba7f87710e4e1ec75b343",
+  "observation": "The direct Python helper and Node triage completed before the executor disconnected. This is a faithful transcription of observed output, not DSR or public CLI qualification.",
+  "command": "UBS_KEEP_TEMP=1 python3 -B - (inline harness)",
+  "helper_api": "list(taint_js.run(RunContext(lang='javascript', files=[path])))",
+  "native_prefix": "const req={query:{html:\"<TAINT>\"}};const observations=[];const res={send(x){observations.push(x);}};",
+  "native_suffix": ";setTimeout(()=>process.stdout.write(JSON.stringify(observations)),0);",
+  "native_command": [
+    "node",
+    "-e",
+    "<native_prefix> + source + <native_suffix>"
+  ],
+  "native_timeout_seconds": 10,
+  "helper_exit_code": 0,
+  "native_version": "not recorded",
+  "python_version": "not recorded",
+  "runtime_logs": "Original stdout is in the tool transcript; the executor became unavailable before a log file or source-freeze checksum could be saved.",
+  "summary": {
+    "cases": 12,
+    "unsafe_node_outputs": 12,
+    "complete_clean_misses": 10,
+    "complete_detected": 1,
+    "explicitly_partial": 1,
+    "clean_control_cases": 0
+  },
+  "cases": [
+    {
+      "case": "map-set",
+      "source": "const data=new Map(); data.set(\"html\",req.query.html); res.send(data.get(\"html\"));",
+      "scanner": "complete",
+      "findings": [],
+      "node_code": 0,
+      "node_output": "[\"<TAINT>\"]",
+      "node_err": ""
+    },
+    {
+      "case": "map-alias",
+      "source": "const box={html:\"safe\"}; const data=new Map([[\"x\",box]]); data.get(\"x\").html=req.query.html; res.send(box.html);",
+      "scanner": "complete",
+      "findings": [],
+      "node_code": 0,
+      "node_output": "[\"<TAINT>\"]",
+      "node_err": ""
+    },
+    {
+      "case": "map-constructor",
+      "source": "const data=new Map([[\"html\",req.query.html]]); res.send(data.get(\"html\"));",
+      "scanner": "complete",
+      "findings": [
+        "javascript.taint.xss"
+      ],
+      "node_code": 0,
+      "node_output": "[\"<TAINT>\"]",
+      "node_err": ""
+    },
+    {
+      "case": "set-add",
+      "source": "const data=new Set(); data.add(req.query.html); res.send(Array.from(data)[0]);",
+      "scanner": "partial",
+      "findings": "JavaScript taint analysis is incomplete in 1 component(s): /workspace/scratch/f39b97f20d5f/ultimate_bug_scanner/test-suite/artifacts/triage-js-native/set-add.js: Unfinished taint rules: js.taint.xss: Array.from requires a proven native array iterator; array-like and custom iterable inputs are unsupported",
+      "node_code": 0,
+      "node_output": "[\"<TAINT>\"]",
+      "node_err": ""
+    },
+    {
+      "case": "entries-loop",
+      "source": "const box={html:\"safe\"}; const list=[box]; for (const [index,value] of list.entries()){value.html=req.query.html;} res.send(box.html);",
+      "scanner": "complete",
+      "findings": [],
+      "node_code": 0,
+      "node_output": "[\"<TAINT>\"]",
+      "node_err": ""
+    },
+    {
+      "case": "values-loop",
+      "source": "const box={html:\"safe\"}; const list=[box]; for (const value of list.values()){value.html=req.query.html;} res.send(box.html);",
+      "scanner": "complete",
+      "findings": [],
+      "node_code": 0,
+      "node_output": "[\"<TAINT>\"]",
+      "node_err": ""
+    },
+    {
+      "case": "entries-next",
+      "source": "const box={html:\"safe\"}; const iter=[box].entries(); iter.next().value[1].html=req.query.html; res.send(box.html);",
+      "scanner": "complete",
+      "findings": [],
+      "node_code": 0,
+      "node_output": "[\"<TAINT>\"]",
+      "node_err": ""
+    },
+    {
+      "case": "promise",
+      "source": "const box={html:\"safe\"}; Promise.resolve(req.query.html).then(value=>{box.html=value;res.send(box.html)});",
+      "scanner": "complete",
+      "findings": [],
+      "node_code": 0,
+      "node_output": "[\"<TAINT>\"]",
+      "node_err": ""
+    },
+    {
+      "case": "promise-executor",
+      "source": "const box={html:\"safe\"}; new Promise(resolve=>{box.html=req.query.html;resolve();}); res.send(box.html);",
+      "scanner": "complete",
+      "findings": [],
+      "node_code": 0,
+      "node_output": "[\"<TAINT>\"]",
+      "node_err": ""
+    },
+    {
+      "case": "reflect-set",
+      "source": "const box={html:\"safe\"}; Reflect.set(box,\"html\",req.query.html); res.send(box.html);",
+      "scanner": "complete",
+      "findings": [],
+      "node_code": 0,
+      "node_output": "[\"<TAINT>\"]",
+      "node_err": ""
+    },
+    {
+      "case": "assign-borrowed",
+      "source": "const box={html:\"safe\"}; const copy=Object.assign; copy(box,{html:req.query.html}); res.send(box.html);",
+      "scanner": "complete",
+      "findings": [],
+      "node_code": 0,
+      "node_output": "[\"<TAINT>\"]",
+      "node_err": ""
+    },
+    {
+      "case": "assign-call",
+      "source": "const box={html:\"safe\"}; Object.assign.call(null,box,{html:req.query.html}); res.send(box.html);",
+      "scanner": "complete",
+      "findings": [],
+      "node_code": 0,
+      "node_output": "[\"<TAINT>\"]",
+      "node_err": ""
+    }
+  ],
+  "limitations": [
+    "All cases are unsafe source-flow witnesses; this triage contains no clean controls.",
+    "No candidate implementation was executed.",
+    "The expanded maintained regression patch was not applied: apply_patch failed to read the file when the executor transport closed.",
+    "No public module/runner, cache, DSR, lint, full-suite or release qualification follows from this triage."
+  ]
+}

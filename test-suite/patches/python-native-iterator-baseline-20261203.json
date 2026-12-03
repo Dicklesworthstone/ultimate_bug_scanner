@@ -1,0 +1,169 @@
+{
+  "schema_version": 1,
+  "status": "observed_helper_baseline_only",
+  "source_revision": "ae295107",
+  "source_path": "modules/helpers/ubs_core/analyzers/taint_py.py",
+  "relevant_beads": [
+    "ultimate_bug_scanner-stdin-provenance",
+    "ultimate_bug_scanner-1b9j.6"
+  ],
+  "observed_on": "2026-12-03",
+  "invocation": {
+    "cwd": "ultimate_bug_scanner",
+    "argv": "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=modules/helpers python3 - <<'PY'",
+    "imports": [
+      "ast",
+      "from ubs_core.analyzers.taint_py import _Analysis",
+      "from ubs_core.taint_flow import AnalysisLimit"
+    ],
+    "analysis": "effects = _Analysis(ast.parse(source)).analyze()",
+    "returned_output": "print(label, 'complete', [(k[:3]) for k in effects])",
+    "incomplete_output": "except AnalysisLimit as exc: print(label, 'INCOMPLETE', str(exc)[:220])",
+    "error_output": "except Exception as exc: print(label, 'ERROR', type(exc).__name__, str(exc)[:180])"
+  },
+  "interpretation": "The word complete in the raw output means the internal _Analysis.analyze() call returned without AnalysisLimit. It is not an observed public report completeness field, does not include all _Project post-analysis diagnostics, and does not establish ordinary CLI behavior. Source fixtures were parsed and statically analyzed, never executed.",
+  "cases": [
+    {
+      "name": "pairwise",
+      "source": "import sys,itertools\neval(next(itertools.pairwise(sys.stdin))[1])\n",
+      "analysis_returned": true,
+      "analysis_limit": false,
+      "error": null,
+      "effect_sites": [],
+      "classification": "confirmed_helper_miss"
+    },
+    {
+      "name": "batched",
+      "source": "import sys,itertools\neval(next(itertools.batched(sys.stdin,2))[0])\n",
+      "analysis_returned": true,
+      "analysis_limit": false,
+      "error": null,
+      "effect_sites": [],
+      "classification": "confirmed_helper_miss"
+    },
+    {
+      "name": "repeat",
+      "source": "import itertools\neval(next(itertools.repeat(input(),2)))\n",
+      "analysis_returned": true,
+      "analysis_limit": false,
+      "error": null,
+      "effect_sites": [
+        [
+          "eval",
+          2,
+          1
+        ]
+      ],
+      "classification": "observed_positive_control"
+    },
+    {
+      "name": "cycle",
+      "source": "import sys,itertools\neval(next(itertools.cycle(sys.stdin)))\n",
+      "analysis_returned": true,
+      "analysis_limit": false,
+      "error": null,
+      "effect_sites": [],
+      "classification": "confirmed_helper_miss"
+    },
+    {
+      "name": "accumulate",
+      "source": "import sys,itertools\neval(next(itertools.accumulate(sys.stdin)))\n",
+      "analysis_returned": true,
+      "analysis_limit": false,
+      "error": null,
+      "effect_sites": [],
+      "classification": "confirmed_helper_miss"
+    },
+    {
+      "name": "zip_longest",
+      "source": "import sys,itertools\neval(next(itertools.zip_longest(sys.stdin, [1]))[0])\n",
+      "analysis_returned": true,
+      "analysis_limit": false,
+      "error": null,
+      "effect_sites": [],
+      "classification": "confirmed_helper_miss"
+    },
+    {
+      "name": "tee",
+      "source": "import sys,itertools\na,b=itertools.tee(sys.stdin)\neval(next(a))\n",
+      "analysis_returned": true,
+      "analysis_limit": false,
+      "error": null,
+      "effect_sites": [],
+      "classification": "confirmed_helper_miss"
+    },
+    {
+      "name": "dict_pop",
+      "source": "x={\"q\":input()}\neval(x.pop(\"q\"))\n",
+      "analysis_returned": true,
+      "analysis_limit": false,
+      "error": null,
+      "effect_sites": [
+        [
+          "eval",
+          2,
+          1
+        ]
+      ],
+      "classification": "observed_positive_control"
+    },
+    {
+      "name": "getenv_default",
+      "source": "import os\neval(os.getenv(\"CMD\", input()))\n",
+      "analysis_returned": true,
+      "analysis_limit": false,
+      "error": null,
+      "effect_sites": [
+        [
+          "eval",
+          2,
+          1
+        ]
+      ],
+      "classification": "observed_positive_control"
+    },
+    {
+      "name": "getenv_keyword",
+      "source": "import os\neval(os.getenv(key=\"CMD\"))\n",
+      "analysis_returned": true,
+      "analysis_limit": false,
+      "error": null,
+      "effect_sites": [
+        [
+          "eval",
+          2,
+          1
+        ]
+      ],
+      "classification": "observed_positive_control"
+    },
+    {
+      "name": "csv_dictreader",
+      "source": "import sys,csv\neval(next(csv.DictReader(sys.stdin))[\"q\"])\n",
+      "analysis_returned": true,
+      "analysis_limit": false,
+      "error": null,
+      "effect_sites": [
+        [
+          "eval",
+          2,
+          1
+        ]
+      ],
+      "classification": "observed_positive_control"
+    }
+  ],
+  "raw_stdout": "pairwise complete []\nbatched complete []\nrepeat complete [('eval', 2, 1)]\ncycle complete []\naccumulate complete []\nzip_longest complete []\ntee complete []\ndict_pop complete [('eval', 2, 1)]\ngetenv_default complete [('eval', 2, 1)]\ngetenv_keyword complete [('eval', 2, 1)]\ncsv_dictreader complete [('eval', 2, 1)]\n",
+  "command_exit_code": 0,
+  "command_wall_time_seconds": 5.875784975,
+  "safe_control_execution": "No safe controls were executed in the completed baseline command.",
+  "native_runtime_witnesses": "Not executed. Executor became unavailable before the proposed pairwise/batched runtime witnesses could run.",
+  "proposed_oracle_status": "Unexecuted, inactive oracle under test-suite/patches. It does not activate or validate any production implementation.",
+  "production_edits": "None completed by the Python workstream before the executor became unavailable.",
+  "references": [
+    "https://docs.python.org/3/library/itertools.html#itertools.pairwise",
+    "https://docs.python.org/3/library/itertools.html#itertools.batched",
+    "https://github.com/python/cpython/blob/main/Modules/itertoolsmodule.c"
+  ],
+  "source_review_note": "CPython source review distinguishes permanent pairwise exhaustion after child EOF/error from batched's nonstrict partial-batch return, which leaves its child iterator available for a later pull. This is source review, not local native execution evidence."
+}

@@ -846,6 +846,202 @@ class ResponsiveServiceTests(unittest.TestCase):
         self.assertFalse(Path(self.env['SCAN_COUNT']).exists())
 
 
+@unittest.skipUnless(os.name == 'posix', 'repository snapshots require POSIX')
+class SwiftOptionalCacheTests(unittest.TestCase):
+    """Retained, external fixtures for optional Swift tool cache admission."""
+
+    request = ServiceTests.request
+
+    def setUp(self):
+        # The daemon intentionally refuses inherited parent Git policy. Keep
+        # fixtures outside the checkout even when TMPDIR is inside one.
+        self.work = Path(tempfile.mkdtemp(prefix='ubs-swift-cache-', dir='/tmp')).resolve()
+        self.root = self.work / 'project'
+        self.root.mkdir()
+        self.assertFalse(any((parent / '.git').exists() for parent in self.root.parents))
+        self.home = self.work / 'home'
+        self.home.mkdir()
+        self.bin = self.work / 'bin'
+        self.bin.mkdir()
+        (self.bin / 'python3').symlink_to(sys.executable)
+        (self.work / 'modules').mkdir()
+        self.source = self.root / 'a.swift'
+        self.source.write_text('let value = 1\n')
+        self.policy = self.work / 'external-policy'
+        self.policy.write_text('clean')
+        self.scanner = self.work / 'scanner'
+        # Protocol double, with real scanner/tool subprocesses. Its external
+        # policy is deliberately outside the source/runtime snapshot.
+        self.scanner.write_text(
+            '#!/usr/bin/env python3\n'
+            'import os, pathlib, shutil, subprocess, sys\n'
+            'with open(os.environ["SCAN_COUNT"], "a") as out: out.write("scan\\n")\n'
+            'tool = os.environ.get("OPTIONAL_ANALYZER", "swiftlint")\n'
+            'if "--format=text" in sys.argv and shutil.which(tool):\n'
+            '    result = subprocess.run([tool], capture_output=True, text=True)\n'
+            '    print(result.stdout, end="")\n'
+            '    print(result.stderr, end="", file=sys.stderr)\n'
+            '    sys.exit(result.returncode)\n'
+            'print("clean")\n')
+        self.scanner.chmod(0o755)
+        self.host_path = os.environ['PATH']
+        self.env = {key: value for key, value in os.environ.items()
+                    if not key.startswith(('UBS_', 'GIT_', 'XDG_', 'SCAN_'))}
+        self.env.update(HOME=str(self.home), PATH=str(self.bin), ENABLE_UV_TOOLS='0',
+                        XDG_DATA_HOME=str(self.home / 'data'), XDG_CONFIG_HOME=str(self.home / 'config'),
+                        XDG_CACHE_HOME=str(self.home / 'cache'), UBS_KEEP_TEMP='1',
+                        PYTHONDONTWRITEBYTECODE='1', SCAN_COUNT=str(self.work / 'scans'),
+                        OPTIONAL_POLICY=str(self.policy))
+        environment = patch.dict(os.environ, self.env, clear=True)
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def tool(self, name, *, fixed=None, executable=True):
+        path = self.bin / name
+        path.write_text(
+            '#!/usr/bin/env python3\n'
+            'import os, pathlib, sys\n'
+            + (f'result = {fixed!r}\n' if fixed is not None else
+               'result = pathlib.Path(os.environ["OPTIONAL_POLICY"]).read_text()\n')
+            + 'print(result)\nprint("optional tool diagnostic", file=sys.stderr)\n'
+            'sys.exit(1 if result == "issue" else 0)\n')
+        path.chmod(0o755 if executable else 0o644)
+        return path
+
+    def service(self):
+        return daemon.ScanService(self.root, self.scanner, 10, 1024 * 1024)
+
+    def test_external_optional_policy_is_rechecked_for_every_swift_text_scan(self):
+        for name in ('swiftlint', 'swiftformat', 'periphery', 'xcodebuild'):
+            with self.subTest(tool=name), patch.dict(os.environ, {'OPTIONAL_ANALYZER': name}):
+                self.tool(name)
+                service = self.service()
+                request = self.request(['a.swift'], format='text')
+                self.policy.write_text('clean')
+                first = service.handle(request)
+                self.assertEqual(first['exit_code'], 0, first)
+                repeated = service.handle(request)
+                before = self.policy.stat()
+                self.policy.write_text('issue')
+                os.utime(self.policy, ns=(before.st_atime_ns, before.st_mtime_ns))
+                changed = service.handle(request)
+                self.assertEqual(changed['exit_code'], 1, changed)
+                self.assertEqual(changed['stdout'], 'issue\n')
+                self.assertEqual(changed['stderr'], 'optional tool diagnostic\n')
+                self.assertFalse(repeated['cached'], repeated)
+                self.assertFalse(changed['cached'], changed)
+                self.assertEqual(service.cache_size, 0)
+        self.assertEqual((self.work / 'scans').read_text().count('scan\n'), 12)
+
+    def test_new_optional_tool_cannot_reuse_an_earlier_clean_report(self):
+        service = self.service()
+        request = self.request(['a.swift'], format='text')
+        self.assertFalse(service.handle(request)['cached'])
+        self.assertTrue(service.handle(request)['cached'])
+        self.tool('swiftlint', fixed='issue')
+        changed = service.handle(request)
+        self.assertEqual(changed['exit_code'], 1, changed)
+        self.assertFalse(changed['cached'], changed)
+        self.assertEqual(changed['stdout'], 'issue\n')
+        self.assertEqual((self.work / 'scans').read_text(), 'scan\nscan\n')
+
+    def test_same_path_optional_tool_replacement_cannot_replay_clean(self):
+        selected = self.tool('swiftlint', fixed='clean')
+        service = self.service()
+        request = self.request(['a.swift'], format='text')
+        self.assertEqual(service.handle(request)['exit_code'], 0)
+        before = selected.stat()
+        self.tool('swiftlint', fixed='issue')
+        os.utime(selected, ns=(before.st_atime_ns, before.st_mtime_ns))
+        changed = service.handle(request)
+        self.assertEqual(changed['exit_code'], 1, changed)
+        self.assertFalse(changed['cached'], changed)
+
+    def test_unavailable_tools_other_languages_and_structured_formats_still_reuse(self):
+        self.tool('swiftlint', executable=False)
+        service = self.service()
+        request = self.request(['a.swift'], format='text')
+        self.assertFalse(service.handle(request)['cached'])
+        self.assertTrue(service.handle(request)['cached'])
+        self.tool('swiftlint')
+        (self.root / 'a.py').write_text('value = 1\n')
+        (self.root / 'a.js').write_text('const value = 1;\n')
+        cases = [(['a.swift'], format_) for format_ in ('json', 'jsonl', 'sarif')]
+        cases += [(['a.py'], 'text'), (['a.js'], 'text'), (['a.py', 'a.js'], 'text')]
+        for paths, format_ in cases:
+            with self.subTest(paths=paths, format=format_):
+                service = self.service()
+                request = self.request(paths, format=format_)
+                self.assertFalse(service.handle(request)['cached'])
+                self.assertTrue(service.handle(request)['cached'])
+
+    def test_relative_tool_path_is_resolved_in_served_repository(self):
+        self.tool('swiftformat')
+        with patch.dict(os.environ, {'PATH': '../bin', 'OPTIONAL_ANALYZER': 'swiftformat'}):
+            service = self.service()
+            request = self.request(['a.swift'], format='text')
+            self.assertEqual(service.handle(request)['exit_code'], 0)
+            self.policy.write_text('issue')
+            changed = service.handle(request)
+        self.assertEqual(changed['exit_code'], 1, changed)
+        self.assertFalse(changed['cached'], changed)
+
+    def test_swift_project_assets_and_mixed_selections_do_not_cache_optionals(self):
+        self.tool('swiftlint')
+        names = ('shader.metal', 'bridge.mm', 'bridge.m', 'Info.plist', 'Screen.xib',
+                 'Main.storyboard', 'Build.xcconfig', 'Podfile', '.swiftlint.yml',
+                 'App.xcodeproj/project.pbxproj', 'App.xcworkspace/contents.xcworkspacedata')
+        for name in names:
+            path = self.root / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text('unchanged\n')
+        for paths in [[name] for name in names] + [['a.swift', 'bridge.m']]:
+            with self.subTest(paths=paths):
+                service = self.service()
+                request = self.request(paths, format='text')
+                self.assertFalse(service.handle(request)['cached'])
+                self.assertFalse(service.handle(request)['cached'])
+
+    def test_optional_tool_published_during_scan_does_not_enter_report_cache(self):
+        service = self.service()
+        request = self.request(['a.swift'], format='text')
+        scan = daemon.run_scanner
+        def publish_then_scan(*args, **kwargs):
+            self.tool('swiftlint', fixed='issue')
+            return scan(*args, **kwargs)
+        with patch.object(daemon, 'run_scanner', publish_then_scan):
+            result = service.handle(request)
+        self.assertEqual(result['exit_code'], 1, result)
+        self.assertEqual(result['stdout'], 'issue\n')
+        self.assertFalse(result['cached'], result)
+        self.assertEqual(service.cache_size, 0)
+
+    @unittest.skipUnless(os.environ.get('UBS_DAEMON_E2E') == '1', 'set UBS_DAEMON_E2E=1 for actual scanner integration')
+    def test_real_scanner_rechecks_new_swift_optional_retention_boundary(self):
+        # The real module refuses unretained optional scratch. Publishing a
+        # tool must surface that boundary instead of an earlier clean report.
+        # No optional analyzer is executed by this retained-scratch check.
+        with patch.dict(os.environ, {'PATH': str(self.bin) + os.pathsep + self.host_path}):
+            scanner = ROOT / 'ubs'
+            service = daemon.ScanService(self.root, scanner, 120, 4 * 1024 * 1024)
+            request = self.request(['a.swift'], format='text', scanner=str(scanner))
+            cold = service.handle(request)
+            self.assertEqual(cold['exit_code'], 0, cold)
+            warm = service.handle(request)
+            warm = service.handle(request) if not warm['cached'] else warm
+            self.assertTrue(warm['cached'], warm)
+            self.tool('swiftlint')
+            changed = service.handle(request)
+            direct = subprocess.run([str(scanner), '--ci', '--no-auto-update', '--no-color',
+                                     '--format=text', '--', str(self.source)], cwd=self.root,
+                                    capture_output=True, text=True, timeout=120)
+            self.assertEqual(direct.returncode, 2, direct.stdout + direct.stderr)
+            self.assertIn('cannot retain external Swift analyzer scratch', direct.stdout + direct.stderr)
+            self.assertEqual(changed['exit_code'], direct.returncode, changed)
+            self.assertFalse(changed['cached'], changed)
+            self.assertIn('cannot retain external Swift analyzer scratch', changed['stdout'] + changed['stderr'])
+
+
 @unittest.skipUnless(os.environ.get('UBS_DAEMON_E2E') == '1', 'set UBS_DAEMON_E2E=1 for actual scanner integration')
 class RealScannerTests(unittest.TestCase):
     setUp = ServiceTests.setUp

@@ -1,6 +1,12 @@
 # Native dataflow recovery checkpoint — 2026-12-02
 
-## State
+## Activation update
+
+The JavaScript correction is active on `main` in `fb3e9df`, and the Python correction in `7dd5b7b`. The checkpoint state and required continuation below are historical records from the earlier environment loss, not the current activation status.
+
+Development version 5.5.227 also implements the Swift daemon cache correction described below. A retained external-fixture baseline reproduced stale clean reports; all eight regression methods then passed through genuine DSR with an unchanged source snapshot and no skips. The passing log SHA-256 is `90a41697dc38a995a8891e84279add5be270a361321101cdd143765705757ace`. Optional analyzer policy checks use subprocess protocol doubles; the real UBS regression confirms that a newly discoverable tool surfaces the ordinary scanner's scratch-retention failure instead of a cached clean report. These are scoped checks, not full-suite release qualification.
+
+## Historical recovery state
 
 This checkpoint preserves two implemented local corrections and their regression tests after the execution environment became unavailable. The patch files are **not applied to the runtime source**. They do not establish release readiness.
 

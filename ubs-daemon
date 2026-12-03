@@ -47,6 +47,7 @@ IO_TIMEOUT = 3.0
 QUEUE_TIMEOUT = 3.0
 FORMATS = {'text', 'json', 'jsonl', 'sarif'}
 TRANSIENT_ENV = {'_', 'SHLVL', 'PWD', 'OLDPWD', 'TERM', 'COLUMNS', 'LINES'}
+SWIFT_OPTIONAL_TOOLS = ('swiftlint', 'swiftformat', 'periphery', 'xcodebuild')
 
 
 class ServiceError(Exception):
@@ -269,6 +270,32 @@ def default_module_cache(root: Path) -> Path:
     return data / 'ubs' / 'modules'
 
 
+def live_swift_optionals(root: Path, paths: list[Path], format_: str) -> bool:
+    """Swift text tools can consume external configuration and build state.
+
+    Explicit files do not make those tools source-only: the module can use
+    project context even with a selected file list. Keep native scanner caches,
+    but never certify their whole report from repository bytes alone.
+    """
+    if format_ != 'text':
+        return False
+    extensions = {'.swift', '.mm', '.m', '.metal', '.plist', '.xib', '.storyboard', '.xcconfig'}
+    manifests = {'Podfile', '.swiftlint.yml'}
+    if not any(path.suffix.lower() in extensions or path.name in manifests
+               or path.name == 'project.pbxproj' and path.parent.suffix == '.xcodeproj'
+               or path.name == 'contents.xcworkspacedata' and path.parent.suffix == '.xcworkspace'
+               for path in paths):
+        return False
+    try:
+        # Match the scanner's cwd, including empty or relative PATH entries.
+        directories = [str(root / directory) if not os.path.isabs(directory) else directory
+                       for directory in os.get_exec_path()]
+        search_path = os.pathsep.join(directories)
+        return any(shutil.which(name, path=search_path) for name in SWIFT_OPTIONAL_TOOLS)
+    except (OSError, ValueError):
+        return True  # Discovery uncertainty belongs to the ordinary scanner.
+
+
 def snapshot(root: Path, scanner: Path, *, cancel: threading.Event | None = None) -> str | None:
     """Conservative bounded content snapshot, not an mtime-only clean shortcut.
 
@@ -327,7 +354,7 @@ def snapshot(root: Path, scanner: Path, *, cancel: threading.Event | None = None
         search_path = os.pathsep.join(directories)
         candidates = {name: shutil.which(name, path=search_path) for name in
                       ('bash', 'python3', 'python', 'py', 'git', 'jq', 'rg', 'ast-grep', 'sg',
-                       'node', 'go', 'ruff', 'semgrep', 'shellcheck', 'typos')}
+                       'node', 'go', 'ruff', 'semgrep', 'shellcheck', 'typos', *SWIFT_OPTIONAL_TOOLS)}
         # ast-grep discovery can reject the first executable and select a later
         # compatible engine, including sg. Observe candidates and their absence
         # without executing untrusted tools during cache lookup.
@@ -669,7 +696,8 @@ class ScanService:
         # are not source-only. Keep the scanner's own incremental cache, but
         # do not reuse whole reports or silently disable the caller's tools.
         source_only = request.get('selection', 'files') == 'files'
-        reuse = self.cache_bytes and not live_audit and source_only
+        live_swift = live_swift_optionals(self.root, paths, request.get('format', 'json'))
+        reuse = self.cache_bytes and not live_audit and not live_swift and source_only
         if reuse:
             try:
                 # Ordinary scans create this directory even with checkout

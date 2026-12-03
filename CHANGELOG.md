@@ -10,6 +10,12 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Recheck Swift text reports when SwiftLint, SwiftFormat, Periphery, or
+  xcodebuild is available, so external policy and build changes cannot replay
+  a stale clean report. Snapshot optional-tool identities to reject reports
+  spanning tool installation or replacement. Structured formats and scans
+  without live Swift optional tools retain eligible daemon cache reuse.
+
 - Model verified native `pathlib.Path.read_text()` results as strings in Python
   dataflow, including captured readers, `splitlines()`, and generator predicates.
   Preserve operand taint across sink domains and reject primitive-result proofs

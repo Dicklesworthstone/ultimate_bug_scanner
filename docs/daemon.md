@@ -100,6 +100,13 @@ incremental cache. Python text reports can include live dependency audits;
 they are not reused unless the caller explicitly selects native-only analysis
 with `ENABLE_UV_TOOLS=0`. The frontend never silently disables those tools.
 
+Swift text reports also bypass whole-report reuse whenever `swiftlint`,
+`swiftformat`, `periphery`, or `xcodebuild` is discoverable, because those tools
+can consume external configuration or build state. This conservative rule
+also applies when a particular invocation later skips a tool. Eligible Swift
+JSON/JSONL/SARIF requests, other languages, and Swift text without these
+executables retain caching; native scanner incremental caches remain available.
+
 Cache snapshots verify the entire input inventory again after hashing, not only
 each file immediately after its read. Concurrent changes to earlier sources,
 directory inventories, runtime generations, optional global policy files or tool executables

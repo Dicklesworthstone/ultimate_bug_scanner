@@ -10,6 +10,12 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Preserve JavaScript taint when native `Object.assign()` writes can fail on
+  frozen, sealed, nonextensible, or readonly targets. Retain aliases, argument
+  effects, and partial copies observed by catch blocks, and mark unsupported
+  property contracts incomplete. Ordinary writable copies, readonly donors,
+  and no-write calls retain precise behavior.
+
 - Track JavaScript `Object.fromEntries()` through finite native entry arrays,
   preserving shallow object aliases, clean sibling properties, duplicate-key
   replacement, and `Object.entries()` round trips. Use current heap keys and

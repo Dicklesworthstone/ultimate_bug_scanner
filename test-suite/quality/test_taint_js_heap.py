@@ -1621,6 +1621,169 @@ class HeapTaintTests(unittest.TestCase):
     def test_object_assign_shadowed_constructor_is_not_trusted(self):
         self.scan('const Object = external; const box = {html: req.query.html}; Object.assign(box, {html: "safe"}); res.send(box.html);', 'xss')
 
+    def test_object_assign_failed_writes_keep_aliases_and_helpers(self):
+        for setup in ('Object.freeze(box);',
+                      'Object.defineProperty(box,"html",{writable:false});'):
+            for helper in (False, True):
+                call = ('function clear(target){Object.assign(target,{html:"safe"});} clear(alias);'
+                        if helper else 'Object.assign(alias,{html:"safe"});')
+                source = ('const box={html:req.query.html}; const alias=box; ' + setup
+                          + ' try{' + call + '}catch(error){void error;} res.send(box.html);')
+                with self.subTest(setup=setup, helper=helper):
+                    self.assert_runtime_sends(source, ['review-input'])
+                    self.scan_sort(source, 'xss', partial='Object.assign.*writable')
+
+    def test_object_assign_caught_failures_keep_partial_writes(self):
+        for setup in ('Object.seal(box);', 'Object.preventExtensions(box);',
+                      'Object.defineProperty(box,"blocked",{value:"fixed",writable:false});'):
+            source = ('const box={html:"safe"}; ' + setup
+                      + ' try{Object.assign(box,{html:req.query.html,blocked:"stop"});'
+                      'box.html="fixed";}catch(error){res.send(box.html);}')
+            with self.subTest(setup=setup):
+                self.assert_runtime_sends(source, ['review-input'])
+                self.scan_sort(source, 'xss', partial='Object.assign.*writable')
+
+    def test_object_assign_failed_writes_keep_argument_effects(self):
+        cases = (
+            'const box={html:"safe"}; const target={}; Object.freeze(target); '
+            'try{Object.assign(target,{value:(box.html=req.query.html)});box.html="fixed";}'
+            'catch(error){void error;} res.send(box.html);',
+            'const box={html:req.query.html}; function protect(){Object.freeze(box);return {};}'
+            'try{Object.assign(box,{html:"safe"},protect());}'
+            'catch(error){void error;} res.send(box.html);',
+            'const box={html:req.query.html}; let target=box; Object.freeze(box); '
+            'try{Object.assign(target,(target={}, {html:"safe"}));}'
+            'catch(error){void error;} res.send(box.html);',
+        )
+        for source in cases:
+            with self.subTest(source=source):
+                self.assert_runtime_sends(source, ['review-input'])
+                self.scan_sort(source, 'xss', partial='Object.assign.*writable')
+
+    def test_object_assign_clean_unknown_properties_can_still_throw(self):
+        cases = (
+            'const target={}; Object.freeze(target); let html="safe"; const key="added"; '
+            'try{Object.assign(target,(html=req.query.html,{[key]:"value"}));html="fixed";}'
+            'catch(error){void error;} res.send(html);',
+            'const box={html:"safe"}, target={}; Object.freeze(target); '
+            'const donor=req.query.pick?{}:"x"; '
+            'try{Object.assign(target,(box.html=req.query.html,donor));box.html="fixed";}'
+            'catch(error){void error;} res.send(box.html);',
+        )
+        for source in cases:
+            with self.subTest(source=source):
+                self.assert_runtime_sends(source, ['review-input'])
+                self.scan_sort(source, 'xss', partial='Object.assign.*writable')
+
+    def test_object_assign_ordinary_objects_keep_precise_writes(self):
+        for source, expected, rules in (
+            ('const box={html:req.query.html}; Object.assign(box,{html:"safe"}); res.send(box.html);',
+             ['safe'], ()),
+            ('const box={html:"safe"}; const alias=Object.assign(box,{html:req.query.html}); '
+             'res.send(alias.html); res.send(box.html);', ['review-input', 'review-input'], ('xss', 'xss')),
+            ('const box={html:req.query.html}; Object.freeze({box}); '
+             'Object.assign(box,{html:"safe"}); res.send(box.html);', ['safe'], ()),
+        ):
+            with self.subTest(source=source):
+                self.assert_runtime_sends(source, expected)
+                self.scan_sort(source, *rules)
+
+    def test_object_assign_inherited_readonly_properties_keep_partial_writes(self):
+        for prototype, initial in (('Object.prototype', '{html:"safe"}'),
+                                   ('Array.prototype', '[]')):
+            source = (f'const box={initial}; box.html="safe"; '
+                      f'Object.defineProperty({prototype},"blocked",{{value:"fixed",writable:false}}); '
+                      'try{Object.assign(box,{html:req.query.html,blocked:"stop"});box.html="fixed";}'
+                      'catch(error){res.send(box.html);}')
+            with self.subTest(prototype=prototype):
+                self.assert_runtime_sends(source, ['review-input'])
+                self.scan_sort(source, 'xss', partial='Object.assign.*writable')
+
+    def test_object_assign_empty_sources_and_readonly_donors_stay_precise(self):
+        for arguments in ('', ',{}', ',{},null,undefined,0,true'):
+            source = ('const box={html:req.query.html}; Object.freeze(box); '
+                      f'const alias=Object.assign(box{arguments}); res.send(alias.html);')
+            with self.subTest(arguments=arguments):
+                self.assert_runtime_sends(source, ['review-input'])
+                self.scan_sort(source, 'xss')
+        for setup in ('Object.freeze(donor);',
+                      'Object.defineProperty(donor,"html",{value:req.query.html,writable:false});'):
+            source = ('const donor={html:req.query.html}; ' + setup
+                      + 'const copied=Object.assign({},donor); '
+                      'Object.assign(copied,{html:"safe"}); res.send(copied.html);')
+            with self.subTest(setup=setup):
+                self.assert_runtime_sends(source, ['safe'])
+                self.scan_sort(source)
+        source = ('const frozen={}; Object.freeze(frozen); Object.assign(frozen,{}); '
+                  'const values=[req.query.html]; Object.assign(values,{0:"safe"}); res.send(values[0]);')
+        self.assert_runtime_sends(source, ['safe'])
+        self.scan_sort(source)
+
+    def test_object_assign_from_entries_results_keep_target_contracts(self):
+        for frozen in (False, True):
+            source = ('const key="html"; const box=Object.fromEntries([[key,req.query.html]]); '
+                      + ('Object.freeze(box); ' if frozen else '')
+                      + 'try{Object.assign(box,{html:"safe"});}catch(error){void error;} res.send(box.html);')
+            with self.subTest(frozen=frozen):
+                self.assert_runtime_sends(source, ['review-input' if frozen else 'safe'])
+                self.scan_sort(source, *(('xss',) if frozen else ()),
+                               partial='Object.assign.*writable' if frozen else None)
+
+    @unittest.skipUnless(shutil.which('ast-grep') or os.environ.get('UBS_AST_GREP_BIN'),
+                         'real module and meta-runner integration requires ast-grep')
+    def test_object_assign_contracts_public_formats_and_partial_findings(self):
+        cases = (
+            ('frozen', 'const box={html:req.query.html};\nObject.freeze(box);\n'
+             'try{Object.assign(box,{html:"safe"});}catch(error){void error;}\nres.send(box.html);\n',
+             [('javascript.taint.xss', 4, 1)], True),
+            # Partial taint coverage must retain other enabled analyzers' findings.
+            ('partial-write', 'const box={html:"safe"};\nObject.seal(box);\ntry {\n'
+             '  Object.assign(box,{html:req.query.html,blocked:"stop"});\n  box.html="fixed";\n'
+             '} catch(error) {\n  res.send(box.html);\n}\n',
+             [('js.security.prototype-pollution', 4, 1), ('javascript.taint.xss', 7, 3)], True),
+            ('ordinary', 'const box={html:req.query.html};\nObject.assign(box,{html:"safe"});\n'
+             'res.send(box.html);\n', [], False),
+        )
+        artifacts = ROOT / 'test-suite/artifacts/javascript-object-assign-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='formats-', dir=artifacts))
+        for name, source, expected, partial in cases:
+            project = scratch / name
+            project.mkdir()
+            target = project / 'handler.js'
+            target.write_text(source, encoding='utf-8')
+            (project / 'unselected.js').write_text('res.send(req.query.html);\n', encoding='utf-8')
+            for meta, fmt in itertools.product((False, True), ('json', 'sarif')):
+                with self.subTest(case=name, meta=meta, format=fmt):
+                    self.sort_public_report(target, project / f'{meta}-{fmt}', meta=meta, fmt=fmt,
+                                            expected=expected, partial=partial,
+                                            partial_reason='Object.assign')
+
+    @unittest.skipUnless(shutil.which('ast-grep') or os.environ.get('UBS_AST_GREP_BIN'),
+                         'real meta-runner cache integration requires ast-grep')
+    def test_object_assign_contracts_public_cache_edits_and_suppression(self):
+        artifacts = ROOT / 'test-suite/artifacts/javascript-object-assign-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='cache-', dir=artifacts))
+        target = scratch / 'handler.js'
+        unsafe = ('const box={html:req.query.html};\nObject.freeze(box);\n'
+                  'try{Object.assign(box,{html:"safe"});}catch(error){void error;}\nres.send(box.html);\n')
+        clean = unsafe.replace('Object.freeze(box);', '')
+        suppressed = unsafe.replace('res.send(box.html);',
+                                    'res.send(box.html); // ubs:ignore[javascript.taint.xss]')
+        expected = [('javascript.taint.xss', 4, 1)]
+        for index, (source, findings, partial, hits) in enumerate((
+            (clean, [], False, 0), (clean, [], False, 1),
+            (unsafe, expected, True, 0), (unsafe, expected, True, 0),
+            (suppressed, [], True, 0), (clean, [], False, 1),
+        )):
+            with self.subTest(index=index):
+                target.write_text(source, encoding='utf-8')
+                report = self.sort_public_report(target, scratch / f'cache-{index}', meta=True,
+                                                fmt='json', expected=findings, partial=partial,
+                                                cache=True, partial_reason='Object.assign')
+                self.assertEqual(report['profile']['cache_hits'], hits, report)
+
     def test_push_through_alias_updates_array(self):
         self.scan('const items = []; const alias = items; alias.push(req.query.html); res.send(items[0]);', 'xss')
 

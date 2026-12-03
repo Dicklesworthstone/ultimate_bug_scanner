@@ -2548,6 +2548,22 @@ class _Flow:
             return False
         return primitive_key and literal(*arguments[2])
 
+    def object_assign_target_contract(self, target, state):
+        """Prove target writes independently of readonly source objects."""
+        refs = _refs(target)
+        for ref in refs:
+            slots = state.heap.get(ref, {})
+            self.engine.budget.spend(1 + len(slots))
+            if (any(key in slots for key in (_ARRAY_WRITE_CONTRACT, '__proto__'))
+                    or any(_OPAQUE_CALLABLE in _refs(value) for value in slots.values())):
+                return False
+        prototypes = [('builtin', 'Object.prototype')]
+        if any(ref in state.array_lengths for ref in refs):
+            prototypes.append(('builtin', 'Array.prototype'))
+        return not any(any(key in state.heap.get(ref, {})
+                           for key in (_ARRAY_WRITE_CONTRACT, '__proto__', None))
+                       for ref in prototypes)
+
     def plain_object_assign(self, arguments, prepared, state):
         """Require ordinary targets and known own data slots for native copies."""
         actual, uncertain, _missing, kinds = prepared
@@ -4513,15 +4529,19 @@ class _Flow:
             self.mutation_call(('array', target, 'push'), [], [], state, expanded)
             return receiver
         if kind == 'object' and method == 'assign' and values:
-            if not self.plain_object_assign(arguments, prepared, state):
-                self.mark_array_write_contracts(
-                    _Fact(refs=(('builtin', 'Array.prototype'),)), state)
+            # Capture the target's write contract after argument evaluation,
+            # before opaque source protocols invalidate unrelated arrays.
+            target = values[0] if uncertain != 0 else _join(*values)
+            writable = self.object_assign_target_contract(target, state)
+            plain = self.plain_object_assign(arguments, prepared, state)
             # Spread evaluation yields individual arguments, not one object
             # containing the union of every value in the spread expression.
-            target = values[0] if uncertain != 0 else _join(*values)
             if not _refs(target):
+                self.mark_array_write_contracts(
+                    _Fact(refs=(('builtin', 'Array.prototype'),)), state)
                 return None
             first_source = 1 if uncertain != 0 else 0
+            may_write = False
             for index, source in enumerate(values[first_source:], first_source):
                 refs = _refs(source)
                 objects = [state.heap.get(ref, {}) for ref in refs]
@@ -4529,6 +4549,12 @@ class _Flow:
                 if wildcard:
                     self.write_property(target, None, wildcard, state)
                 keys = set().union(*(obj.keys() for obj in objects)) - {None} - _HEAP_METADATA
+                # Clean wildcard slots and scalar alternatives can still copy
+                # properties (for example boxed string indices) and throw.
+                may_write = may_write or bool(keys) or bool(wildcard) or any(
+                    None in obj for obj in objects) or getattr(source, 'scalar_alternative', False) or (
+                    kinds.get(index) not in {'null', 'undefined', 'noniterable'}
+                    and not self.ordinary_heap_object(source, state))
                 if self.engine.has_object_projections:
                     orders = [self.own_property_keys(ref, state) for ref in refs]
                     if (orders and orders[0] is not None and not frozenset(source)
@@ -4544,7 +4570,16 @@ class _Flow:
                     # target's old value; Object.assign does not delete them.
                     definite = (uncertain is None or index < uncertain) and refs and not frozenset(source) and all(
                         key in obj and not getattr(obj[key], 'absent', False) for obj in objects)
-                    self.write_property(target, key, incoming, state, optional=not definite)
+                    self.write_property(target, key, incoming, state, optional=not definite or not writable)
+            if may_write and not plain:
+                self.mark_array_write_contracts(
+                    _Fact(refs=(('builtin', 'Array.prototype'),)), state)
+            if may_write and not writable:
+                self.incomplete.add('Object.assign requires ordinary writable target properties')
+                # Set can fail before any write or after an arbitrary prefix.
+                # Keep old and copied slots on the shared target, and publish
+                # that widened state before later normal-path cleanup runs.
+                self.throws.append((frozenset(), state.copy()))
             return target
         if kind == 'object' and method == 'defineProperty' and len(values) >= 3 and uncertain is None:
             # An expanded key has no single source range here. Keep it unknown

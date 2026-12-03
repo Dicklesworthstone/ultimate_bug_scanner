@@ -10,6 +10,11 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Preserve native Python iterator callback context in LDAP and response-header
+  analysis. Consuming `map`, `filter`, or `itertools.starmap` no longer raises an
+  internal argument error; sink-specific escaping and unsupported callback
+  lifetime checks remain enforced, with earlier findings retained on failure.
+
 - Preserve JavaScript array element identities through native `for...of` loops,
   including live element and length changes, destructuring, selected helpers,
   and abrupt exits. Retain tainted alternatives at unsupported iterator,

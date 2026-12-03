@@ -2221,6 +2221,63 @@ class LDAPFlowTests(unittest.TestCase):
                 self.assertTrue(all(p == target and col > 0 for p, _, col, _ in actual), actual)
                 print(f'[ldap-{name}] PASS ({time.monotonic() - started:.3f}s)', flush=True)
 
+    def test_native_iterator_callbacks_preserve_ldap_domains(self):
+        callbacks = {
+            'map': ('def selected(value): return value', 'map(selected, (input(),))'),
+            'filter': ('def selected(value): return True', 'filter(selected, (input(),))'),
+            'starmap': ('def selected(prefix, value): return value',
+                        "itertools.starmap(selected, (('uid=', input()),))"),
+        }
+        cases = {}
+        for name, (definition, iterator) in callbacks.items():
+            for domain, operand, unsafe in (
+                    ('raw', 'value', True),
+                    ('filter-escaped', 'escape_filter_chars(value)', False),
+                    ('dn-escaped', 'escape_dn_chars(value)', True)):
+                marker = '  # ldap-finding' if unsafe else ''
+                cases[f'native-{name}-{domain}'] = (
+                    'import itertools\n'
+                    'import ldap\n'
+                    'from ldap.filter import escape_filter_chars\n'
+                    'from ldap.dn import escape_dn_chars\n'
+                    "directory = ldap.initialize('ldap://directory.invalid')\n"
+                    f'{definition}\n'
+                    f'for value in {iterator}:\n'
+                    f"    directory.search('dc=example', ldap.SCOPE_SUBTREE, {operand}){marker}\n"
+                )
+        self.check_cases(cases)
+
+    def test_native_callback_lifetime_boundaries_retain_ldap_findings(self):
+        for name, definition, iterator in (
+                ('map', 'def selected(value):\n    owned = opaque_factory()\n    return value\n',
+                 'map(selected, (input(),))'),
+                ('filter', 'def selected(value):\n    owned = opaque_factory()\n    return value\n',
+                 'filter(selected, (input(),))'),
+                ('starmap', 'def selected(value):\n    owned = opaque_factory()\n    return value\n',
+                 'itertools.starmap(selected, ((input(),),))'),
+                ('starmap-concatenation', 'def selected(prefix, value):\n    return prefix + value\n',
+                 "itertools.starmap(selected, (('uid=', input()),))")):
+            with self.subTest(iterator=name):
+                source = (
+                    'import itertools\n'
+                    'from ldap3 import Connection\n'
+                    "directory = Connection('directory.invalid')\n"
+                    f'{definition}'
+                    "directory.search('dc=example', input())\n"
+                    f'for value in {iterator}:\n'
+                    "    directory.search('dc=example', value)\n"
+                )
+                target = self.work / f'native-{name}-lifetime.py'
+                target.write_text(source, encoding='utf-8')
+                findings = []
+                with self.assertRaisesRegex(ldap_injection.LDAPAnalysisLimit,
+                                             'native map callback frame lifetime'):
+                    findings.extend(ldap_injection.find([target]))
+                before = next(line for line, text in enumerate(source.splitlines(), 1)
+                              if "directory.search('dc=example', input())" in text)
+                self.assertEqual([row[1] for row in findings], [before], (source, findings))
+                self.assertTrue(all(row[0] == target for row in findings), findings)
+
     def test_qualified_and_captured_django_ldap_search_constructor(self):
         self.check_cases({
             'qualified-django-search': '''
@@ -3749,6 +3806,58 @@ class HeaderInjectionFlowTests(unittest.TestCase):
                 self.assertEqual([hit[1] for hit in actual], expected)
                 self.assertTrue(all(hit[0] == path and hit[2] > 0 for hit in actual))
 
+    def test_native_iterator_callbacks_preserve_header_proofs(self):
+        callbacks = {
+            'map': ('def selected(value): return value', 'map(selected, (input(),))'),
+            'filter': ('def selected(value): return True', 'filter(selected, (input(),))'),
+            'starmap': ('def selected(prefix, value): return value',
+                        "itertools.starmap(selected, (('name=', input()),))"),
+        }
+        cases = {}
+        for name, (definition, iterator) in callbacks.items():
+            for encoding, operand, unsafe in (
+                    ('raw', 'value', True),
+                    ('escaped', "quote(value, safe='')", False),
+                    ('decoded', "unquote(quote(value, safe=''))", True)):
+                marker = '  # header-finding' if unsafe else ''
+                cases[f'native-{name}-{encoding}'] = (
+                    'import itertools\n'
+                    'from urllib.parse import quote, unquote\n'
+                    f'{definition}\n'
+                    f'for value in {iterator}:\n'
+                    f"    response.headers['X-Selected'] = {operand}{marker}\n"
+                )
+        self.check_cases(cases)
+
+    def test_native_callback_lifetime_boundaries_retain_header_findings(self):
+        for name, definition, iterator in (
+                ('map', 'def selected(value):\n    owned = opaque_factory()\n    return value\n',
+                 'map(selected, (input(),))'),
+                ('filter', 'def selected(value):\n    owned = opaque_factory()\n    return value\n',
+                 'filter(selected, (input(),))'),
+                ('starmap', 'def selected(value):\n    owned = opaque_factory()\n    return value\n',
+                 'itertools.starmap(selected, ((input(),),))'),
+                ('starmap-concatenation', 'def selected(prefix, value):\n    return prefix + value\n',
+                 "itertools.starmap(selected, (('name=', input()),))")):
+            with self.subTest(iterator=name):
+                source = (
+                    'import itertools\n'
+                    f'{definition}'
+                    "response.headers['X-Before'] = input()\n"
+                    f'for value in {iterator}:\n'
+                    "    response.headers['X-Selected'] = value\n"
+                )
+                path = self.work / f'native-{name}-lifetime.py'
+                path.write_text(source, encoding='utf-8')
+                findings = []
+                with self.assertRaisesRegex(header_injection.HeaderAnalysisLimit,
+                                             'native map callback frame lifetime'):
+                    findings.extend(header_injection.find([path]))
+                before = next(line for line, text in enumerate(source.splitlines(), 1)
+                              if "response.headers['X-Before'] = input()" in text)
+                self.assertEqual([row[1] for row in findings], [before], (source, findings))
+                self.assertTrue(all(row[0] == path for row in findings), findings)
+
     def test_helper_bodies_scope_and_overwrites(self):
         self.check_cases({
             'fake-sanitizer': '''
@@ -4368,6 +4477,102 @@ class HeaderInjectionFlowTests(unittest.TestCase):
 @unittest.skipUnless(os.environ.get('UBS_PY_LDAP_E2E') == '1',
                      'set UBS_PY_LDAP_E2E=1 for actual LDAP CLI scans')
 class LDAPInjectionPublicTests(unittest.TestCase):
+    def test_native_callbacks_keep_ldap_and_header_reports(self):
+        artifacts = REPO_ROOT / 'test-suite/artifacts'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        work = Path(tempfile.mkdtemp(prefix='python-callback-public-', dir=artifacts))
+        imports = ('import itertools\n'
+                   'from ldap3 import Connection\n'
+                   'from ldap3.utils.conv import escape_filter_chars\n'
+                   'from urllib.parse import quote\n'
+                   'directory = Connection("directory.invalid")\n')
+        unsafe = (imports +
+                  'def copy(value): return value\n'
+                  'def keep(value): return True\n'
+                  'def second(prefix, value): return value\n'
+                  'for value in map(copy, (input(),)):\n'
+                  '    directory.search("dc=example", value)\n'
+                  '    response.headers["X-Map"] = value\n'
+                  'for value in filter(keep, (input(),)):\n'
+                  '    directory.search("dc=example", value)\n'
+                  '    response.headers["X-Filter"] = value\n'
+                  'for value in itertools.starmap(second, (("fixed", input()),)):\n'
+                  '    directory.search("dc=example", value)\n'
+                  '    response.headers["X-Starmap"] = value\n')
+        clean = unsafe.replace('"dc=example", value)', '"dc=example", escape_filter_chars(value))')
+        clean = clean.replace(' = value\n', ' = quote(value, safe="")\n')
+        partial = (imports +
+                   'def owned(value):\n'
+                   '    local = opaque_factory()\n'
+                   '    return value\n'
+                   'directory.search("dc=example", input())\n'
+                   'response.headers["X-Before"] = input()\n'
+                   'for value in map(owned, (input(),)):\n'
+                   '    directory.search("dc=example", value)\n'
+                   '    response.headers["X-After"] = value\n')
+        env = {**os.environ, 'UBS_NO_AUTO_UPDATE': '1', 'UBS_ENABLE_AUTO_UPDATE': '0',
+               'UBS_NO_CACHE': '1', 'CI': '1', 'NO_COLOR': '1', 'UBS_KEEP_TEMP': '1',
+               'XDG_DATA_HOME': str(work / 'data'), 'XDG_CONFIG_HOME': str(work / 'config'),
+               'XDG_CACHE_HOME': str(work / 'cache'), 'PYTHONDONTWRITEBYTECODE': '1'}
+        skip = '--skip=' + ','.join(str(i) for i in range(1, 24) if i != 7)
+        rules = (ldap_injection.RULE_ID, header_injection.RULE_ID)
+        for label, source, lines, incomplete in (
+                ('unsafe', unsafe, ([10, 13, 16], [11, 14, 17]), False),
+                ('escaped', clean, ([], []), False),
+                ('partial', partial, ([9], [10]), True)):
+            selected = work / label
+            selected.mkdir()
+            target = selected / 'view.py'
+            target.write_text(source, encoding='utf-8')
+            for module in (True, False):
+                for fmt in ('json', 'sarif'):
+                    with self.subTest(case=label, module=module, format=fmt):
+                        prefix = (('bash', str(REPO_ROOT / 'modules/ubs-python.sh'), '--no-uv')
+                                  if module else ('bash', str(REPO_ROOT / 'ubs'), '--only=python'))
+                        command = (*prefix, '--ci', '--format=' + fmt, skip, str(target))
+                        started = time.monotonic()
+                        result = subprocess.run(command, cwd=work, env=env, capture_output=True,
+                                                text=True, timeout=180)
+                        output = work / f'{label}-{module}-{fmt}'
+                        output.with_suffix('.stdout').write_text(result.stdout, encoding='utf-8')
+                        output.with_suffix('.stderr').write_text(result.stderr, encoding='utf-8')
+                        output.with_suffix('.receipt.json').write_text(json.dumps({
+                            'command': command, 'elapsed': time.monotonic() - started,
+                            'exit_code': result.returncode,
+                        }, indent=2) + '\n', encoding='utf-8')
+                        count = sum(len(expected) for expected in lines)
+                        self.assertEqual(result.returncode, 2 if incomplete else int(bool(count)),
+                                         (command, result.stdout, result.stderr))
+                        payload = json.loads(result.stdout)
+                        if fmt == 'json':
+                            self.assertEqual(payload['status'], 'partial' if incomplete else 'ok', payload)
+                            self.assertEqual(payload['critical'] if module else payload['totals']['critical'],
+                                             count, payload)
+                            for rule, expected in zip(rules, lines):
+                                rows = [row for row in payload.get('findings', [])
+                                        if row['rule' if module else 'rule_id'] == rule]
+                                samples = [sample for row in rows for sample in row['samples']] if module else rows
+                                self.assertEqual(sorted(sample['line'] for sample in samples), expected, payload)
+                                self.assertTrue(all(Path(sample['file']).name == target.name for sample in samples),
+                                                payload)
+                        else:
+                            results = [row for run in payload['runs'] for row in run.get('results', [])]
+                            self.assertEqual(len(results), count, payload)
+                            for rule, expected in zip(rules, lines):
+                                rows = [row for row in results if row['ruleId'] == rule]
+                                self.assertEqual(sorted(row['locations'][0]['physicalLocation']['region']['startLine']
+                                                        for row in rows), expected, payload)
+                            invocations = [item for run in payload['runs'] for item in run.get('invocations', [])]
+                            if incomplete:
+                                self.assertTrue(invocations, payload)
+                                self.assertTrue(all(item['executionSuccessful'] is False for item in invocations), payload)
+                            else:
+                                self.assertTrue(all(item.get('executionSuccessful') is not False
+                                                    for item in invocations), payload)
+                        if incomplete:
+                            self.assertIn('native map callback frame lifetime', result.stdout + result.stderr)
+                        print('PYTHON_CALLBACK_PUBLIC', label, module, fmt, 'PASS', flush=True)
+
     def test_module_and_runner_json_sarif_preserve_findings_and_partial_status(self):
         artifacts = REPO_ROOT / 'test-suite/artifacts'
         artifacts.mkdir(parents=True, exist_ok=True)

@@ -1023,6 +1023,91 @@ class SQLValueCaptureTests(unittest.TestCase):
             with self.subTest(case=name):
                 self.inspect(name, program(body), expected)
 
+    def test_encoded_sql_templates_preserve_value_capture_and_risk(self):
+        cases = (
+            ('concat', '    query = (b"SELECT " + user.encode()).decode()\n', CRITICAL),
+            ('percent', '    template = b"SELECT %s"\n'
+             '    query = (template % user.encode()).decode()\n', CRITICAL),
+            ('mapping', '    template = b"SELECT %(value)s"\n'
+             '    query = (template % {b"value": user.encode()}).decode()\n', CRITICAL),
+            ('augmented', '    query = b"SELECT "\n    query += user.encode()\n'
+             '    query = query.decode()\n', CRITICAL),
+            ('captured', '    query = b"SELECT " + user.encode()\n    saved = query\n'
+             '    query = b"SELECT 1"\n    query = saved.decode()\n', CRITICAL),
+            ('replaced', '    query = b"SELECT " + user.encode()\n'
+             '    query = b"SELECT 1"\n    query = query.decode()\n', None),
+            ('constant-concat', '    query = (b"SELECT " + b"1").decode()\n', None),
+            ('constant-percent', '    query = (b"SELECT %d" % 1).decode()\n', None),
+            ('non-sql', '    query = (b"message: " + user.encode()).decode()\n', None),
+        )
+        for name, body, rule in cases:
+            source = 'def run(cursor, user):\n' + body + '    cursor.execute(query)\n'
+            with self.subTest(case=name):
+                self.inspect('encoded-template-' + name, source,
+                             ((rule, len(source.splitlines())),) if rule else ())
+        self.inspect('encoded-template-unproven',
+                     'from settings import expression\ndef run(cursor):\n'
+                     '    query = (b"SELECT " + expression).decode()\n'
+                     '    cursor.execute(query)\n', ((WARNING, 4),))
+        self.inspect('encoded-template-bound-data',
+                     'def run(cursor, user):\n'
+                     '    query = (b"SELECT " + user.encode()).decode()\n'
+                     '    cursor.execute("SELECT ?", (query,))\n', ())
+
+    def test_real_sqlite_encoded_sql_templates(self):
+        for name, expression, value, expected, rule in (
+                ('concat', '(b"SELECT " + user.encode()).decode()', '40+2', 42, CRITICAL),
+                ('percent', '(b"SELECT %s" % user.encode()).decode()', '40+2', 42, CRITICAL),
+                ('mapping', '(b"SELECT %(value)s" % {b"value": user.encode()}).decode()',
+                 '40+2', 42, CRITICAL),
+                ('literal', '(b"SELECT " + b"1").decode()', '40+2', 1, None),
+                ('numeric', '(b"SELECT %d" % 1).decode()', '40+2', 1, None)):
+            source = ('def run(cursor, user):\n    query = ' + expression
+                      + '\n    return cursor.execute(query).fetchone()[0]\n')
+            with self.subTest(case=name):
+                actual = sqlite_witness(self.artifacts, 'encoded-native-' + name, source,
+                                        mode='cursor-user', value=value)
+                self.assertEqual(actual['rows'], expected)
+                self.inspect('encoded-native-' + name, source, ((rule, 3),) if rule else ())
+
+    def test_encoded_generator_callbacks_remain_incomplete(self):
+        for name, registration in (
+                ('direct', 'codecs.register_error("strict", handler)'),
+                ('reflected', 'getattr(codecs, "register_error")("strict", handler)'),
+                ('call-method', 'codecs.register_error.__call__("strict", handler)'),
+                ('captured', 'install = codecs.register_error\n    install.__call__("strict", handler)'),
+                ('computed', 'member = "register_error"\n'
+                 '    getattr(codecs, member)("strict", handler)')):
+            source = ('import codecs\ndef run(cursor, user):\n'
+                      '    state = {"query": "SELECT 1"}\n'
+                      '    def handler(error):\n        state["query"] = f"SELECT {user}"\n'
+                      '        return ("", error.end)\n    ' + registration + '\n'
+                      '    b"".join(b"SELECT " + b"\\xff".decode().encode() for _ in [1])\n'
+                      '    return cursor.execute(state["query"]).fetchone()[0]\n')
+            with self.subTest(case=name):
+                actual = sqlite_witness(self.artifacts, 'encoded-callback-' + name, source,
+                                        mode='cursor-user', value='40+2')
+                self.assertEqual(actual['rows'], 42)
+                path = self.artifacts / ('encoded-callback-' + name + '.py')
+                path.write_text(source, encoding='utf-8')
+                with self.assertRaisesRegex(detector.SQLFlowLimit, 'generator.*incomplete'):
+                    list(detector.find([path]))
+
+    def test_real_cli_encoded_sql_templates(self):
+        for name, source, expected in (
+                ('encoded-concat', 'def run(cursor, user):\n'
+                 '    query = (b"SELECT " + user.encode()).decode()\n'
+                 '    cursor.execute(query)\n', ((CRITICAL, 3),)),
+                ('encoded-percent', 'def run(cursor, user):\n'
+                 '    template = b"SELECT %s"\n'
+                 '    cursor.execute((template % user.encode()).decode())\n', ((CRITICAL, 3),)),
+                ('encoded-static', 'def run(cursor):\n'
+                 '    cursor.execute((b"SELECT " + b"1").decode())\n', ()),
+                ('encoded-bound', 'def run(cursor, user):\n'
+                 '    query = (b"SELECT " + user.encode()).decode()\n'
+                 '    cursor.execute("SELECT ?", (query,))\n', ())):
+            self._assert_boolean_generator_cli(name, source, expected)
+
     def test_string_join_does_not_trust_custom_or_rebound_receivers(self):
         for name, prefix, receiver in (
                 ('custom', 'class Separator:\n    def join(self, values):\n        return ""\n', 'Separator()'),

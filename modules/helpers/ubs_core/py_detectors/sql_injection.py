@@ -2600,6 +2600,11 @@ def string_parts(node):
     for child in ast.walk(node):
         if isinstance(child, ast.Constant) and isinstance(child.value, str):
             parts.append(child.value)
+        elif isinstance(child, ast.Constant) and isinstance(child.value, bytes):
+            # SQL keywords are ASCII in an encoded query too. Latin-1 maps
+            # every byte losslessly for syntax discovery; it does not execute
+            # a source program's codec or grant a native decode/consumer proof.
+            parts.append(child.value.decode('latin-1'))
     return parts
 
 
@@ -2611,7 +2616,7 @@ def looks_like_sql(node):
 
 
 def all_static_strings(node):
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+    if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
         return True
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
         return all_static_strings(node.left) and all_static_strings(node.right)

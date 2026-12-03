@@ -4554,6 +4554,17 @@ class _Flow:
                 return type(expression.value) in {str, bytes, int, float, complex, bool, type(None)}
             if isinstance(expression, ast.Name):
                 return self.materialized_generator_binding(lookup(expression.id), NO_REFERENCES, state)
+            if (native_callback and isinstance(expression, ast.Compare) and len(expression.ops) == 1
+                    and isinstance(expression.ops[0], (ast.Eq, ast.NotEq))):
+                for operand in (expression.left, expression.comparators[0]):
+                    choices = _binding_choices(lookup(operand.id) if isinstance(operand, ast.Name)
+                                               else operand if isinstance(operand, ast.Constant) else None)
+                    if not choices or not all(
+                            isinstance(value, (_LiteralString, _GeneratorString)) and value.format_safe
+                            or isinstance(value, ast.Constant) and type(value.value) in {
+                                str, bytes, int, float, complex, bool, type(None)} for value in choices):
+                        return False
+                return True
             if isinstance(expression, ast.Attribute) and expression.attr in {
                     'join', 'strip', 'lstrip', 'rstrip', 'lower', 'upper',
                     'capitalize', 'casefold', 'swapcase', 'title', 'replace',
@@ -6043,7 +6054,8 @@ class _Flow:
             for value in _binding_choices(binding):
                 self.engine.budget.spend()
                 if isinstance(value, _ZipIterator):
-                    if (value.native_kind == 'filter' and not value.repeating
+                    if ((value.native_kind in {'takewhile', 'dropwhile'}
+                         or value.native_kind == 'filter' and not value.repeating)
                             and isinstance(value.mapper, _ClosureValue) and value.mapper.cells):
                         return True
                     pending.extend((*value.rows, *value.inputs, value.mapper))
@@ -6468,7 +6480,7 @@ class _Flow:
         yielded = []
         if state.reachable:
             binding = self.expression_bindings.get(call)
-            if iterator.native_kind == 'filter' and binding is None:
+            if iterator.native_kind in {'filter', 'takewhile', 'dropwhile'} and binding is None:
                 function = mapper.value if isinstance(mapper, _ClosureValue) else mapper
                 function = function.function if isinstance(function, _FunctionValue) else function
                 if isinstance(function, ast.FunctionDef):
@@ -6632,6 +6644,139 @@ class _Flow:
         # binding remains a stream/vector rather than being replaced by this
         # private cursor. A nested adapter instead keeps the original cursor.
         return self.capture_zip_iterator(expression, state, iterator)
+
+    def while_value(self, node, state, target, name, inputs):
+        """Capture an owned predicate and its actual lazy input cursor."""
+        kind = name.rsplit('.', 1)[-1]
+        positions = self.call_positions(node, inputs.arguments, state)
+        if (inputs.keywords or len(positions) != 2
+                or any(isinstance(expression, (ast.Starred, _ArgumentExpansion))
+                       for expression, _fact, _binding, _refs in positions)):
+            raise AnalysisLimit(f'native {kind} call shape is unresolved; analysis is incomplete')
+        predicate_node, _fact, predicate, predicate_refs = positions[0]
+        fresh_lambda = (predicate_node,) if isinstance(predicate_node, ast.Lambda) else ()
+        if (isinstance(target, _BoundCallable) and target.producer_unproved
+                or not self.stdin_parser_stable(node, members={
+                    kind, '__iter__', '__next__', '__bool__', '__len__'},
+                    deferred_lambdas=fresh_lambda)):
+            raise AnalysisLimit(f'native {kind} callable identity is unresolved; analysis is incomplete')
+        symbolic = set()
+        for _expression, _fact, binding, _references in positions:
+            self.require_value(binding)
+            choices = _binding_choices(binding)
+            if not choices:
+                return CLEAN
+            symbolic.update(value.parameter for value in choices if isinstance(value, _SymbolicValue))
+        if symbolic:
+            self.filter_parameters.update(symbolic)
+            return CLEAN
+        predicates = _binding_choices(predicate)
+        if len(predicates) != 1:
+            raise AnalysisLimit(f'native {kind} predicate alternatives are unresolved; analysis is incomplete')
+        mapper = next(iter(predicates))
+        function = mapper.value if isinstance(mapper, _ClosureValue) else mapper
+        function = function.function if isinstance(function, _FunctionValue) else function
+        native = (mapper if isinstance(mapper, str) else mapper.name
+                  if isinstance(mapper, _BoundCallable) and mapper.namespace_proven else None)
+        if (native not in _NATIVE_MAP_SANITIZERS
+                and not isinstance(function, (ast.FunctionDef, ast.Lambda))
+                or isinstance(function, (ast.FunctionDef, ast.Lambda)) and function in self.engine.generators
+                or isinstance(mapper, _BoundCallable) and (
+                    mapper.producer_unproved or mapper.references & state.mutated)):
+            raise AnalysisLimit(f'native {kind} predicate identity is unresolved; analysis is incomplete')
+        if (predicate_refs & state.mutated or any(isinstance(ref, ast.Call) for ref in predicate_refs)
+                or not self.filter_predicate_inert(mapper, state)):
+            raise AnalysisLimit(f'native {kind} predicate ownership is unresolved; analysis is incomplete')
+        child = self.itertools_input(state, positions[1])
+        if child.native_kind == 'items' and child.repeating:
+            # A while adapter retries its child after EOF. Only takewhile's
+            # false predicate is a permanent stop; raw streams may resume.
+            child = replace(child, native_kind='while-input')
+        key = (node, 'native-while-predicate')
+        call = self.engine.method_calls.get(key)
+        if call is None:
+            call = ast.copy_location(ast.Call(
+                func=ast.copy_location(ast.Name(id='@while:predicate', ctx=ast.Load()), predicate_node),
+                args=[ast.copy_location(ast.Name(id='@while:item', ctx=ast.Load()), predicate_node)],
+                keywords=[]), predicate_node)
+            self.engine.method_calls[key] = call
+            self.engine.original_calls[call] = self.engine.original_calls.get(node, node)
+        result = self.install_zip_iterator(node, state, _ZipIterator(
+            child.rows, None, child.references | predicate_refs, repeating=child.repeating,
+            exhaustible=child.exhaustible, native_kind=kind, inputs=(child,),
+            mapper=mapper, mapper_call=call))
+        if isinstance(mapper, _ClosureValue):
+            self.engine.budget.spend(len(mapper.cells))
+            self.filter_capture_cells.update(ref for _name, ref in mapper.cells)
+        return result
+
+    def while_step(self, state, iterator, phases):
+        """Keep take's permanent stop separate from drop's passthrough phase."""
+        kind = iterator.native_kind
+        if len(phases) != 1:
+            # A fieldwise branch join cannot pair each wrapper phase with
+            # its own child's position. Recombining stopped/testing states
+            # would replay a row that the native takewhile can never yield.
+            raise AnalysisLimit(f'native {kind} joined cursor phases are unresolved; analysis is incomplete')
+        if not self.filter_predicate_inert(iterator.mapper, state):
+            raise AnalysisLimit(f'native {kind} predicate ownership changed; analysis is incomplete')
+        pending, yielded, exhausted = [], [], []
+        for phase in phases:
+            branch = state.copy()
+            branch.put_cell(iterator.cursor, _CellContents(binding=phase), written=True)
+            pending.append((branch, phase.index))
+        repeated = None
+        while pending:
+            current, phase = pending.pop()
+            self.engine.budget.spend()
+            if phase < 0:
+                exhausted.append(current)
+                continue
+            if kind == 'dropwhile' and phase == 0 and iterator.repeating:
+                # Rejected unbounded input can repeat callback writes. Widen
+                # its native state to a fixed point without inventing output.
+                joined = _join_states(repeated, current)
+                if joined == repeated:
+                    continue
+                repeated = joined.copy()
+                current = joined
+            rows, ended = self.zip_step(current, iterator.inputs[0])
+            exhausted.append(ended)
+            for branch, fact, element in rows:
+                if phase == 1:
+                    yielded.append((branch, fact, element))
+                    continue
+                predicates, stopped = self.map_step(
+                    branch, iterator, _ArgumentVector(((element, fact),)))
+                exhausted.append(stopped)
+                for tested, _predicate_fact, binding in predicates:
+                    truth = set()
+                    for value in _binding_choices(binding):
+                        if isinstance(value, _GeneratorString) and value.format_safe:
+                            truth.update((False, True))
+                        elif isinstance(value, _LiteralString) and value.format_safe:
+                            truth.add(bool(value.value))
+                        elif (isinstance(value, ast.Constant) and type(value.value)
+                              in {str, bytes, int, float, complex, bool, type(None)}):
+                            truth.add(bool(value.value))
+                        else:
+                            raise AnalysisLimit(f'native {kind} predicate truth is unresolved; analysis is incomplete')
+                    if not truth:
+                        raise AnalysisLimit(f'native {kind} predicate result is unresolved; analysis is incomplete')
+                    for outcome in truth:
+                        selected = tested.copy() if len(truth) > 1 else tested
+                        if kind == 'takewhile':
+                            if outcome:
+                                yielded.append((selected, fact, element))
+                            else:
+                                selected.put_cell(iterator.cursor, _CellContents(binding=_ZipCursor(-1)), written=True)
+                                exhausted.append(selected)
+                        elif outcome:
+                            pending.append((selected, 0))
+                        else:
+                            selected.put_cell(iterator.cursor, _CellContents(binding=_ZipCursor(1)), written=True)
+                            yielded.append((selected, fact, element))
+        return yielded, _join_states(*exhausted)
 
     def compress_value(self, node, state, target, inputs):
         """Capture two native cursors; selectors never become yielded data.
@@ -6950,6 +7095,8 @@ class _Flow:
             return self.itertools_step(state, iterator, phases)
         if iterator.native_kind == 'compress':
             return self.compress_step(state, iterator)
+        if iterator.native_kind in {'takewhile', 'dropwhile'}:
+            return self.while_step(state, iterator, phases)
         if iterator.native_kind == 'starmap':
             return self.starmap_step(state, iterator)
         yielded, exhausted = [], []
@@ -6990,7 +7137,7 @@ class _Flow:
                 yielded.extend(mapped)
                 exhausted.append(stopped)
                 continue
-            value = row.operands[0][0] if iterator.native_kind in {'filter', 'items', 'compress-input'} else row
+            value = row.operands[0][0] if iterator.native_kind in {'filter', 'items', 'compress-input', 'while-input'} else row
             yielded.append((branch, join_facts(*(fact for _value, fact in row.operands)), value))
         return yielded, _join_states(*exhausted)
 
@@ -7017,9 +7164,9 @@ class _Flow:
         return join_facts(*facts)
 
     def zip_materialize(self, node, state, iterators):
-        if any(iterator.native_kind in {'map', 'starmap', 'chain', 'islice', 'compress'} or iterator.native_kind == 'filter' and not iterator.repeating
+        if any(iterator.native_kind in {'map', 'starmap', 'chain', 'islice', 'compress', 'takewhile', 'dropwhile'} or iterator.native_kind == 'filter' and not iterator.repeating
                for iterator in iterators):
-            if not all(iterator.native_kind in {'map', 'starmap', 'chain', 'islice', 'compress'} or iterator.native_kind == 'filter' and not iterator.repeating
+            if not all(iterator.native_kind in {'map', 'starmap', 'chain', 'islice', 'compress', 'takewhile', 'dropwhile'} or iterator.native_kind == 'filter' and not iterator.repeating
                        for iterator in iterators):
                 raise AnalysisLimit('native map materialization alternatives are unresolved; analysis is incomplete')
             return self.map_materialize(node, state, iterators)
@@ -7190,7 +7337,7 @@ class _Flow:
         if native and name == 'itertools.compress':
             return self.compress_value(node, state, target, inputs)
         if native and name in {'itertools.takewhile', 'itertools.dropwhile'}:
-            raise AnalysisLimit(f'native {name} predicate iteration is unmodeled; analysis is incomplete')
+            return self.while_value(node, state, target, name, inputs)
         if native and name in _ITERTOOLS_ADAPTERS:
             return self.itertools_value(node, state, target, name, inputs)
         if native and name in {'len', 'builtins.len'} and len(node.args) == 1 and not node.keywords:
@@ -7278,6 +7425,13 @@ class _Flow:
         if not iterator.exhaustible:
             raise AnalysisLimit('native iterator exhaustion is unproved; analysis is incomplete')
         head, finished = state.copy(), None
+        if iterator.repeating and iterator.native_kind == 'dropwhile':
+            # The first yielded item establishes passthrough permanently.
+            # Keep that one-time transition out of the loop's widening join:
+            # its testing entry can never recur on a back edge.
+            yielded, exhausted = self.zip_step(head, iterator)
+            finished = _join_states(finished, exhausted)
+            head = _join_states(*(iteration(branch, fact, row) for branch, fact, row in yielded))
         while head is not None and iterator.repeating and self.native_prefix(iterator, head):
             yielded, exhausted = self.zip_step(head, iterator)
             finished = _join_states(finished, exhausted)
@@ -7818,6 +7972,14 @@ class _Flow:
 
         def inert(expression):
             self.engine.budget.spend()
+            if isinstance(expression, ast.Lambda):
+                # A fresh callback with no lexical cells owns only its
+                # already-proved primitive defaults. Its body remains lazy.
+                parent = self.engine.parents.get(expression)
+                return (isinstance(parent, ast.Call) and parent.args and parent.args[0] is expression
+                        and identity(parent.func) in {'itertools.takewhile', 'itertools.dropwhile'}
+                        and not self.engine.closures.get(expression)
+                        and self.filter_predicate_inert(expression, state))
             if isinstance(expression, (ast.Tuple, ast.List)):
                 return all(inert(value) for value in expression.elts)
             if isinstance(expression, ast.Call):
@@ -8069,7 +8231,7 @@ class _Flow:
             # binary stream, and bytes cannot consume a text stream.
             original_bindings = _binding_choices(binding)
             mapped = [value for value in original_bindings
-                      if isinstance(value, _ZipIterator) and (value.native_kind in {'map', 'starmap', 'compress'}
+                      if isinstance(value, _ZipIterator) and (value.native_kind in {'map', 'starmap', 'compress', 'takewhile', 'dropwhile'}
                           or value.native_kind == 'filter' and not value.repeating)]
             if mapped:
                 if len(mapped) != len(original_bindings):
@@ -10293,7 +10455,7 @@ class _Flow:
             if zipped is not None:
                 return zipped
             if (name.rsplit('.', 1)[-1] == 'join'
-                    and any(isinstance(value, _ZipIterator) and value.native_kind in {'filter', 'map', 'starmap', 'compress'}
+                    and any(isinstance(value, _ZipIterator) and value.native_kind in {'filter', 'map', 'starmap', 'compress', 'takewhile', 'dropwhile'}
                             for expression in node.args
                             for value in _binding_choices(self.expression_bindings.get(expression)))):
                 # An exact native string/bytes join can consume filtered
@@ -10525,7 +10687,10 @@ class _Flow:
 
             has_cells = closure is not None or state.cells is not None or owner.globals.cells is not None
             summary = self.engine.call_summary(function, values, summary_keys, overrides,
-                                               cell_context=cell_context if has_cells else None)
+                cell_context=cell_context if has_cells else None,
+                value_parameters=frozenset(argument.arg for argument in (
+                    *function.args.posonlyargs, *function.args.args, *function.args.kwonlyargs))
+                    if native_callback else frozenset())
             cell_map, cell_keys = {}, set()
             if prepared:
                 _contextual, _keys, cell_map, cell_bound, cell_refs, cell_values = prepared[0]
@@ -11687,21 +11852,28 @@ class _Flow:
                 executed = state.copy()
                 self.expr(comparator, executed)
                 state.replace(_join_states(state, executed))
-            if (self.materialized_generator_depth and len(node.ops) == 1
-                    and isinstance(node.ops[0], (ast.Eq, ast.NotEq))):
+            if len(node.ops) == 1 and isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
                 # Compare captured exact primitives, never an object's Python
                 # equality protocol or a name's possibly changed initializer.
                 values = []
                 for binding in (left_binding, right_binding):
-                    if isinstance(binding, _LiteralString) and binding.format_safe:
-                        self.engine.budget.spend(len(binding.value))
-                        values.append(binding.value)
-                    elif isinstance(binding, ast.Constant) and type(binding.value) in {
-                            str, bytes, int, float, complex, bool, type(None)}:
-                        values.append(binding.value)
+                    choices = _binding_choices(binding)
+                    if choices and all(
+                            isinstance(value, (_LiteralString, _GeneratorString)) and value.format_safe
+                            or isinstance(value, ast.Constant) and type(value.value) in {
+                                str, bytes, int, float, complex, bool, type(None)} for value in choices):
+                        values.append(choices)
                 if len(values) == 2:
-                    result = (values[0] == values[1]) != isinstance(node.ops[0], ast.NotEq)
-                    self.expression_bindings[node] = _PREDICATE_RESULTS[result]
+                    outcomes = set()
+                    for left in values[0]:
+                        for right in values[1]:
+                            self.engine.budget.spend(1 + sum(len(value.value) for value in (left, right)
+                                                          if isinstance(value, _LiteralString)))
+                            if isinstance(left, _GeneratorString) or isinstance(right, _GeneratorString):
+                                outcomes.update((False, True))
+                            else:
+                                outcomes.add((left.value == right.value) != isinstance(node.ops[0], ast.NotEq))
+                    self.expression_bindings[node] = _join_bindings(*(_PREDICATE_RESULTS[value] for value in outcomes))
             return CLEAN  # A comparison produces a bool, not executable text.
         if isinstance(node, ast.UnaryOp):
             operand = self.expr(node.operand, state)
@@ -14057,7 +14229,8 @@ class _Analysis:
             choices.append(value)
         return _join_bindings(*choices)
 
-    def call_summary(self, function, values, candidate_keys=None, global_overrides=(), *, cell_context=None):
+    def call_summary(self, function, values, candidate_keys=None, global_overrides=(), *, cell_context=None,
+                     value_parameters=frozenset()):
         # A provisional summary may discover a captured global only through
         # another helper. Follow those ordinary summary dependencies until
         # this call's context includes the captures it actually reads. Each
@@ -14072,7 +14245,10 @@ class _Analysis:
             # contextual solve. Normalizing it as a same-spelled local would
             # discard the ownership evidence and fail that solve permanently.
             self.reads[('summaries', function)] = base
-        required_values = frozenset()
+        # Native callbacks already proved primitive inputs and frame ownership.
+        # Preserve those actual values for returned predicates; a symbolic
+        # parameter cannot decide where a lazy while adapter stops or starts.
+        required_values = value_parameters
         while True:
             contextual, keys = cell_context(required) if cell_context is not None else (values, candidate_keys)
             summary = self._call_summary(function, contextual, keys,

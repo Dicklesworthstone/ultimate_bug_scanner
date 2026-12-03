@@ -1349,16 +1349,16 @@ class CompressedIteratorTests(SourceTest):
                           'def compress(data,selectors):\n return ["fixed"]\n'
                           'cursor.execute(list(compress([input()],[True]))[0])\n')
 
-    def test_unmodeled_predicate_adapters_are_explicitly_incomplete(self):
-        for name, predicate in (('takewhile', 'True'), ('dropwhile', 'False')):
+    def test_opaque_predicate_adapters_are_explicitly_incomplete(self):
+        for name in ('takewhile', 'dropwhile'):
             with self.subTest(name=name), self.assertRaisesRegex(taint_py.AnalysisLimit, name):
                 self.scan('import itertools,sys\n'
-                          f'eval(next(itertools.{name}(lambda value:{predicate},sys.stdin)))\n')
+                          f'eval(next(itertools.{name}(opaque,sys.stdin)))\n')
 
     def test_incomplete_adapters_retain_prefix_and_independent_findings(self):
         for expression in ('itertools.compress(sys.stdin,opaque)',
-                           'itertools.takewhile(lambda value:True,sys.stdin)',
-                           'itertools.dropwhile(lambda value:False,sys.stdin)'):
+                           'itertools.takewhile(opaque,sys.stdin)',
+                           'itertools.dropwhile(opaque,sys.stdin)'):
             source = ('import itertools,sys\ncursor.execute(input())\n'
                       f'def unsupported():\n rows={expression}\n'
                       'def independent():\n cursor.execute(input())\n'
@@ -1429,6 +1429,221 @@ print(json.dumps(observed))
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), ['done', 'second', 'done', 'fourth'])
+
+
+class WhileIteratorTests(SourceTest):
+    def test_selected_stdin_retains_original_source_in_every_sink_domain(self):
+        for name, predicate in (('takewhile', 'True'), ('dropwhile', 'False')):
+            for stream, convert in (('sys.stdin', ''), ('sys.__stdin__', '')):
+                for sink, rule in (('eval(value)', 'eval'), ('os.system(value)', 'command'),
+                                   ('cursor.execute(value)', 'sql'), ('HttpResponse(value)', 'xss'),
+                                   ('requests.get(value)', 'ssrf')):
+                    with self.subTest(name=name, stream=stream, sink=sink):
+                        findings = self.assert_rules('import itertools,sys,os,requests\n'
+                            f'value=next(itertools.{name}(lambda row:{predicate},{stream})){convert}\n'
+                            f'{sink}\n', rule)
+                        self.assertEqual([finding['line'] for finding in findings], [3])
+
+    def test_aliases_captured_constructors_and_owned_helper_factories(self):
+        for name, predicate in (('takewhile', 'True'), ('dropwhile', 'False')):
+            for setup, expression in (
+                    (f'from itertools import {name} as choose\n', f'choose(lambda row:{predicate},sys.stdin)'),
+                    (f'choose=itertools.{name}\nitertools=None\n', f'choose(lambda row:{predicate},sys.stdin)'),
+                    (f'def choose(stream):\n return itertools.{name}(lambda row:{predicate},stream)\n',
+                     'choose(sys.stdin)')):
+                with self.subTest(name=name, setup=setup):
+                    self.assert_rules('import itertools,sys\n' + setup
+                                      + f'cursor.execute(next({expression}))\n', 'sql')
+            self.assert_rules('import itertools,sys\ndef read(stream):\n'
+                f' return next(itertools.{name}(lambda row:{predicate},stream))\n'
+                'cursor.execute(read(sys.stdin))\n', 'sql')
+
+    def test_empty_inputs_and_constant_predicates_stay_precise(self):
+        for name, predicate, data, expected in (
+                ('takewhile', 'True', '[]', ()), ('dropwhile', 'False', '[]', ()),
+                ('takewhile', 'False', '[input()]', ()), ('dropwhile', 'True', '[input()]', ()),
+                ('takewhile', 'True', '[input()]', ('eval',)),
+                ('dropwhile', 'False', '[input()]', ('eval',))):
+            with self.subTest(name=name, predicate=predicate, data=data):
+                self.assert_rules('import itertools\n'
+                    f'eval(next(itertools.{name}(lambda row:{predicate},{data}),"fixed"))\n', *expected)
+        self.assert_rules('import itertools,sys\n'
+            'eval(next(itertools.dropwhile(lambda row:True,sys.stdin),"fixed"))\n')
+
+    def test_native_scalar_sentinels_choose_exact_positions(self):
+        cases = (
+            ('takewhile', 'row != "stop"', '["stop",input()]', (), ''),
+            ('takewhile', 'row != "stop"', '[input(),"stop"]', ('sql',), ''),
+            ('dropwhile', 'row == "skip"', '["skip",input()]', ('sql',), ''),
+            ('dropwhile', 'row == 0', '[0,input()]', ('sql',), ''),
+            ('takewhile', 'row != "stop"', '["fixed","stop",input()]', (), 'next(rows)\n'),
+        )
+        for name, predicate, data, expected, advance in cases:
+            with self.subTest(name=name, predicate=predicate, data=data):
+                self.assert_rules('import itertools\n'
+                    f'rows=itertools.{name}(lambda row:{predicate},{data})\n'
+                    + advance + 'cursor.execute(next(rows,"fixed"))\n', *expected)
+        self.assert_rules('import itertools\nstop="first"\n'
+            'rows=itertools.takewhile(lambda row:row != stop,[input()])\n'
+            'stop="last"\ncursor.execute(next(rows,"fixed"))\n', 'sql')
+
+    def test_materializers_loops_and_typed_joins_keep_selected_items(self):
+        for name, predicate in (('takewhile', 'True'), ('dropwhile', 'False')):
+            for consumer in ('list(rows)[0]', 'tuple(rows)[0]', '"".join(rows)', 'rows.__next__()'):
+                with self.subTest(name=name, consumer=consumer):
+                    self.assert_rules('import itertools\n'
+                        f'rows=itertools.{name}(lambda row:{predicate},[input()])\n'
+                        f'cursor.execute({consumer})\n', 'sql')
+            self.assert_rules('import itertools,sys\n'
+                f'for row in itertools.{name}(lambda row:{predicate},sys.stdin):\n cursor.execute(row)\n', 'sql')
+        self.assert_rules('import itertools\n'
+            'values=list(itertools.takewhile(lambda row:row != "stop",["fixed","stop",input()]))\n'
+            'cursor.execute(values[0])\n')
+
+    def test_take_false_consumes_one_item_and_then_stays_stopped(self):
+        source = ('import itertools\nchild=itertools.chain([input(),"fixed",input()])\n'
+                  'rows=itertools.takewhile(lambda row:False,child)\n'
+                  'next(rows,"fixed")\nalias=rows\nnext(alias,"fixed")\n'
+                  'cursor.execute(next(child))\ncursor.execute(next(child))\n')
+        findings = self.assert_rules(source, 'sql')
+        self.assertEqual([finding['line'] for finding in findings], [8])
+
+    def test_drop_false_bypasses_predicate_on_all_later_items(self):
+        source = ('import itertools\nvalue="fixed"\ndef predicate(row):\n global value\n'
+                  ' value=row\n return False\n'
+                  'rows=itertools.dropwhile(predicate,["fixed",input()])\n'
+                  'alias=rows\nnext(alias)\ncursor.execute(next(rows))\ncursor.execute(value)\n')
+        findings = self.assert_rules(source, 'sql')
+        self.assertEqual([finding['line'] for finding in findings], [10])
+
+    def test_discarded_items_keep_callback_writes_and_construction_is_lazy(self):
+        for name, predicate in (('takewhile', 'False'), ('dropwhile', 'True')):
+            prefix = ('import itertools\nvalue="fixed"\ndef remember(row):\n global value\n'
+                      f' value=row\n return {predicate}\n'
+                      f'rows=itertools.{name}(remember,[input()])\n')
+            with self.subTest(name=name):
+                self.assert_rules(prefix + 'cursor.execute(value)\n')
+                findings = self.assert_rules(prefix + 'list(rows)\ncursor.execute(value)\n', 'sql')
+                self.assertEqual([finding['line'] for finding in findings], [9])
+
+    def test_callback_stopiteration_and_exceptions_keep_resumable_child(self):
+        for name in ('takewhile', 'dropwhile'):
+            prefix = ('import itertools\nvalue="fixed"\ndef stop(row):\n global value\n'
+                      ' value=row\n raise StopIteration\n'
+                      f'rows=itertools.{name}(stop,["fixed",input()])\n')
+            with self.subTest(name=name):
+                findings = self.assert_rules(prefix + 'next(rows,"fixed")\ncursor.execute(value)\n'
+                    'next(rows,"fixed")\ncursor.execute(value)\n', 'sql')
+                self.assertEqual([finding['line'] for finding in findings], [11])
+                self.assert_rules(prefix.replace('raise StopIteration', 'raise ValueError()')
+                    + 'try:\n next(rows)\nexcept ValueError:\n pass\n'
+                    'try:\n next(rows)\nexcept ValueError:\n pass\n'
+                    'cursor.execute(value)\n', 'sql')
+
+    def test_predicate_sanitization_never_sanitizes_the_yielded_item(self):
+        self.assert_rules('import itertools,html\n'
+            'value=next(itertools.takewhile(html.escape,[input()]),"fixed")\n'
+            'HttpResponse(value)\n', 'xss')
+        self.assert_rules('import itertools,html\n'
+            'value=next(itertools.takewhile(lambda row:True,[input()]))\n'
+            'HttpResponse(html.escape(value))\n'
+            'cursor.execute("SELECT ?",(value,))\n')
+
+    def test_bare_return_is_false_and_captured_predicate_is_not_rebound(self):
+        for name, expected in (('takewhile', ()), ('dropwhile', ('sql',))):
+            with self.subTest(name=name):
+                self.assert_rules('import itertools\ndef predicate(row):\n return\n'
+                    f'rows=itertools.{name}(predicate,[input()])\n'
+                    'predicate=lambda row:True\ncursor.execute(next(rows,"fixed"))\n', *expected)
+
+    def test_eof_retry_and_mutated_native_backings_remain_incomplete(self):
+        for name, predicate in (('takewhile', 'True'), ('dropwhile', 'False')):
+            for body in (
+                    f'rows=itertools.{name}(lambda row:{predicate},sys.stdin)\n'
+                    'next(rows,"fixed")\nnext(rows,"fixed")\n',
+                    f'items=["fixed"]\nrows=itertools.{name}(lambda row:{predicate},items)\n'
+                    'items[0]=input()\nnext(rows)\n'):
+                with self.subTest(name=name, body=body), self.assertRaises(taint_py.AnalysisLimit):
+                    self.scan('import itertools,sys\n' + body)
+
+    def test_binary_stream_callback_ownership_and_joined_cursor_phases_are_explicit(self):
+        for name, predicate in (('takewhile', 'True'), ('dropwhile', 'False')):
+            with self.subTest(name=name), self.assertRaisesRegex(taint_py.AnalysisLimit, 'callback frame'):
+                self.scan('import itertools,sys\n'
+                    f'rows=itertools.{name}(lambda row:{predicate},sys.stdin.buffer)\n'
+                    'cursor.execute(next(rows).decode())\n')
+        with self.assertRaisesRegex(taint_py.AnalysisLimit, 'joined cursor phases'):
+            self.scan('import itertools\n'
+                'rows=itertools.takewhile(lambda row:row != "stop",["stop",input()])\n'
+                'if input():\n next(rows,"fixed")\n'
+                'cursor.execute(next(rows,"fixed"))\n')
+
+    def test_unknown_protocols_callable_factories_and_late_owned_captures_stay_incomplete(self):
+        for name in ('takewhile', 'dropwhile'):
+            for body in (
+                    f'next(itertools.{name}(opaque,[input()]))\n',
+                    f'next(itertools.{name}(lambda row:Owner(),[input()]))\n',
+                    f'next(itertools.{name}(lambda row:row == opaque,[input()]))\n',
+                    f'next(itertools.{name}(factory(),[input()]))\n',
+                    f'itertools.{name}=replacement\nnext(itertools.{name}(lambda row:True,sys.stdin))\n',
+                    f'itertools.{name}(predicate=lambda row:True,iterable=[input()])\n'):
+                with self.subTest(name=name, body=body), self.assertRaises(taint_py.AnalysisLimit):
+                    self.scan('import itertools,sys\n' + body)
+        with self.assertRaises(taint_py.AnalysisLimit):
+            self.scan('import itertools\ndef run():\n held="fixed"\n'
+                ' def predicate(row):\n  unused=held\n  return True\n'
+                ' rows=itertools.takewhile(predicate,[])\n held=Owner()\nrun()\n')
+
+    def test_local_lookalikes_do_not_borrow_native_predicate_semantics(self):
+        for name in ('takewhile', 'dropwhile'):
+            with self.subTest(name=name):
+                self.assert_rules(f'from itertools import {name}\n'
+                    f'def {name}(predicate,items):\n return [input()]\n'
+                    f'cursor.execute({name}(None,[])[0])\n', 'sql')
+
+    def test_native_cpython_stop_passthrough_retry_and_callback_order(self):
+        source = '''
+import io,itertools,json
+observed=[]
+for factory in (itertools.takewhile,itertools.dropwhile):
+    events=[]
+    choices=iter([StopIteration,True,False])
+    def predicate(row):
+        events.append(row)
+        outcome=next(choices)
+        if outcome is StopIteration:
+            raise StopIteration
+        return outcome
+    child=iter(['first','second','third','fourth'])
+    rows=factory(predicate,child)
+    observed.append([next(rows,'done') for _ in range(4)])
+    assert events == ['first','second','third']
+    if factory is itertools.takewhile:
+        assert next(child) == 'fourth'
+    stream=io.StringIO('payload')
+    rows=factory(lambda row:factory is itertools.takewhile,stream)
+    assert next(rows) == 'payload'
+    assert next(rows,'done') == 'done'
+    stream.seek(0)
+    assert next(rows) == 'payload'
+stream=io.StringIO('payload')
+keep=True
+rows=itertools.dropwhile(lambda row:keep,stream)
+assert next(rows,'done') == 'done'
+stream.seek(0)
+keep=False
+assert next(rows) == 'payload'
+child=iter(['first','second'])
+rows=itertools.takewhile(lambda row:False,child)
+assert next(rows,'done') == next(rows,'done') == 'done'
+assert next(child) == 'second'
+print(json.dumps(observed))
+'''
+        result = subprocess.run([sys.executable, '-c', textwrap.dedent(source)],
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [['done','second','done','done'],
+                                                   ['done','third','fourth','done']])
 
 
 class ChainFromIterableTests(SourceTest):
@@ -3956,6 +4171,75 @@ class RunnerIntegrationTests(unittest.TestCase):
         self.assertEqual(sites, expected, report)
         return report
 
+    def test_while_adapters_module_and_runner_keep_sites_and_partial_findings(self):
+        cases = (
+            ('take-text', 'import itertools,sys\n'
+             'rows=itertools.takewhile(lambda line:True,sys.stdin)\n'
+             'cursor.execute(next(rows))\n', [(3, 1)], False),
+            ('drop-text', 'import itertools,sys\n'
+             'rows=itertools.dropwhile(lambda line:False,sys.stdin)\n'
+             'cursor.execute(next(rows))\n', [(3, 1)], False),
+            ('take-stopped', 'import itertools\n'
+             'rows=itertools.takewhile(lambda line:False,[input()])\n'
+             'cursor.execute(next(rows,"SELECT 1"))\n', [], False),
+            ('drop-exhausted', 'import itertools\n'
+             'rows=itertools.dropwhile(lambda line:True,[input()])\n'
+             'cursor.execute(next(rows,"SELECT 1"))\n', [], False),
+            ('discarded-callback', 'import itertools\nvalue="fixed"\ndef remember(line):\n'
+             ' global value\n value=line\n return True\n'
+             'list(itertools.dropwhile(remember,[input()]))\ncursor.execute(value)\n',
+             [(8, 1)], False),
+            ('partial', 'import itertools,sys\ncursor.execute(input())\n'
+             'rows=itertools.takewhile(opaque,sys.stdin)\n', [(2, 1)], True),
+            ('binary-partial', 'import itertools,sys\ncursor.execute(input())\n'
+             'rows=itertools.dropwhile(lambda line:False,sys.stdin.buffer)\n'
+             'cursor.execute(next(rows).decode())\n', [(2, 1)], True),
+        )
+        artifacts = ROOT / 'test-suite/artifacts/python-while-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='formats-', dir=artifacts))
+        for name, source, expected, partial in cases:
+            project = scratch / name
+            project.mkdir()
+            target = project / 'view.py'
+            target.write_text(source, encoding='utf-8')
+            (project / 'unselected.py').write_text('cursor.execute(input())\n', encoding='utf-8')
+            for meta in (False, True):
+                for output in ('json', 'sarif'):
+                    with self.subTest(case=name, meta=meta, output=output):
+                        self.zip_public_report(target, project / f'{meta}-{output}', meta=meta,
+                            output=output, expected=expected, partial=partial,
+                            partial_label='callback' if name == 'binary-partial' else 'while')
+
+    def test_while_adapters_cache_edits_suppression_and_partial_nonreuse(self):
+        artifacts = ROOT / 'test-suite/artifacts/python-while-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='cache-', dir=artifacts))
+        target = scratch / 'view.py'
+        prefix = 'import itertools,sys\nrows=itertools.takewhile(lambda line:True,sys.stdin)\n'
+        unsafe = prefix + 'cursor.execute(next(rows))\n'
+        clean = ('import itertools\nrows=itertools.takewhile(lambda line:False,[input()])\n'
+                 'cursor.execute(next(rows,"SELECT 1"))\n')
+        suppressed = prefix + 'cursor.execute(next(rows))  # ubs:ignore[python.taint.sql]\n'
+        for index, (source, expected, hits) in enumerate((
+                (unsafe, [(3, 1)], 0), (unsafe, [(3, 1)], 1),
+                (clean, [], 0), (suppressed, [], 0))):
+            with self.subTest(index=index):
+                target.write_text(source, encoding='utf-8')
+                report = self.zip_public_report(target, scratch / f'cache-{index}', meta=True,
+                    output='json', expected=expected, cache=True, partial_label='while')
+                self.assertEqual(report['profile']['cache_hits'], hits, report)
+        entries = set((scratch / 'cache').glob('*/files/**/*.json'))
+        self.assertTrue(entries, 'Completed while-adapter scans must create reusable cache entries')
+        target.write_text('import itertools,sys\ncursor.execute(input())\n'
+                          'rows=itertools.dropwhile(opaque,sys.stdin)\n', encoding='utf-8')
+        for index in range(2):
+            with self.subTest(partial=index):
+                self.zip_public_report(target, scratch / f'partial-{index}', meta=True, output='json',
+                    expected=[(2, 1)], partial=True, cache=True, partial_label='while')
+                self.assertEqual(set((scratch / 'cache').glob('*/files/**/*.json')), entries,
+                                 'An incomplete while-adapter scan must not enter the completed cache')
+
     def test_compress_module_and_runner_keep_sites_selection_and_partial_findings(self):
         cases = (
             ('unsafe', 'import itertools,sys\nrows=itertools.compress(sys.stdin,[True])\n'
@@ -3965,7 +4249,7 @@ class RunnerIntegrationTests(unittest.TestCase):
             ('partial', 'import itertools,sys\ncursor.execute(input())\n'
              'rows=itertools.compress(sys.stdin,opaque)\n', [(2,1)], True, 'compress'),
             ('takewhile', 'import itertools,sys\ncursor.execute(input())\n'
-             'rows=itertools.takewhile(lambda value:True,sys.stdin)\n', [(2,1)], True, 'takewhile'),
+             'rows=itertools.takewhile(opaque,sys.stdin)\n', [(2,1)], True, 'takewhile'),
         )
         artifacts = ROOT / 'test-suite/artifacts/python-compress-public'
         artifacts.mkdir(parents=True, exist_ok=True)

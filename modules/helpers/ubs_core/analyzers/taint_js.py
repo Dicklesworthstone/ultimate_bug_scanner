@@ -3215,6 +3215,106 @@ class _Flow:
                 slots[None] = _Fact(joined, _refs(joined), absent=True)
         return receiver
 
+    def fill_argument_spans(self, arguments, index, ref, state):
+        """Keep literal bounds only for an unescaped, fresh argument array.
+
+        Heap scalars do not retain numeric values. Reusing an earlier array
+        initializer after alias writes would turn stale syntax into a false
+        cleanup proof; only the actual literal passed at this call is exact.
+        """
+        if index >= len(arguments) or arguments[index] is None:
+            return []
+        left, right = arguments[index]
+        text, code = self.engine.text, self.scope.code
+        while left < right and text[left].isspace():
+            left += 1
+        while right > left and text[right - 1].isspace():
+            right -= 1
+        while code[left:left + 1] == '(' and self.pairs.get(left) == right - 1:
+            left, right = left + 1, right - 1
+            while left < right and text[left].isspace():
+                left += 1
+            while right > left and text[right - 1].isspace():
+                right -= 1
+        if (code[left:left + 1] != '[' or self.pairs.get(left) != right - 1
+                or ref != (self.scope, left) or ref in state.weak_refs):
+            return []
+        spans = []
+        for begin, finish in _chunks(code, left + 1, right - 1):
+            raw = text[begin:finish].strip()
+            if raw.startswith('...'):
+                return []
+            if raw or finish < right - 1:
+                spans.append((begin, finish) if raw else None)
+        return spans
+
+    def applied_array_fill(self, arguments, prepared, state, *, reflective, location):
+        """Read ordinary apply argument arrays after all outer effects ran."""
+        if location is not None and re.match(r'new\s+', self.engine.text[location:]):
+            # Neither Function.prototype.apply nor Reflect.apply constructs.
+            self.throws.append((frozenset(), state.copy()))
+            raise _NoNormalCompletion
+        actual, uncertain, _missing, kinds = prepared
+        values = [value for value, _absent in actual]
+        target_index = 1 if reflective else 0
+        list_index = target_index + 1
+        if uncertain is not None or len(values) <= target_index:
+            self.incomplete.add('Array.fill apply requires known adapter argument positions')
+            return self.materialize(_join(*values), state)
+        target = values[target_index]
+        refs = _refs(target)
+        if (not refs or frozenset(target) or getattr(target, 'absent', False)
+                or getattr(target, 'scalar_alternative', False)
+                or any(ref not in state.array_lengths for ref in refs)):
+            self.incomplete.add('Array.fill apply requires a known native array receiver')
+            return self.materialize(_join(*values), state)
+        if len(values) <= list_index or kinds.get(list_index) in {'null', 'undefined'}:
+            # Function.prototype.apply permits omitted/nullish lists. Reflect
+            # always performs CreateListFromArrayLike, which rejects them.
+            if reflective:
+                self.throws.append((frozenset(), state.copy()))
+                raise _NoNormalCompletion
+            return self.array_fill(target, [], ([], None, set(), {}), state)
+        arglist = values[list_index]
+        arrays = _refs(arglist)
+        if (not arrays or frozenset(arglist) or getattr(arglist, 'absent', False)
+                or getattr(arglist, 'scalar_alternative', False)
+                or not self.ordinary_spread_iterator(arrays, state)
+                or any(state.array_lengths.get(ref) is None or state.array_lengths[ref] > 1024
+                       for ref in arrays)):
+            self.incomplete.add('Array.fill apply requires a bounded ordinary argument array')
+            self.throws.append((frozenset(), state.copy()))
+            return self.materialize(_join(*values), state)
+        branches = []
+        for ref in arrays:
+            length = state.array_lengths[ref]
+            self.engine.budget.spend(1 + length)
+            # All indexed reads precede the native fill, including arguments
+            # it ignores. The ordinary-property proof excludes later getters
+            # that could mutate an earlier value or the destination array.
+            spans = self.fill_argument_spans(arguments, list_index, ref, state)
+            slots, supplied, supplied_kinds = state.heap[ref], [], {}
+            for index in range(min(length, 3)):
+                value = slots.get(str(index), _ABSENT)
+                absent = value is _ABSENT
+                if absent:
+                    value = frozenset()
+                    supplied_kinds[index] = 'undefined'
+                elif index < len(spans) and spans[index] is not None:
+                    left, right = spans[index]
+                    raw = self.engine.text[left:right].strip().strip('() \t\r\n')
+                    if raw == 'null':
+                        supplied_kinds[index] = 'null'
+                    elif raw == 'undefined' and self.global_undefined(left):
+                        supplied_kinds[index] = 'undefined'
+                supplied.append((value, absent))
+            branch = state.copy() if len(arrays) > 1 else state
+            self.array_fill(target, spans, (supplied, None, set(), supplied_kinds), branch)
+            branches.append(branch)
+        if len(branches) > 1:
+            self.replace_state(state, _join_states(*branches))
+        return target
+
     def array_callback(self, callee, element, receiver, this_arg, state, location, method,
                        accumulator=None, *, element_undefined=False):
         """Use ordinary call summaries for a synchronous native callback."""
@@ -3796,6 +3896,16 @@ class _Flow:
             return 'array', receiver, method
         return None
 
+    def native_fill_adapter(self, receiver, method, state):
+        """Capture the native call/apply adapter before argument evaluation."""
+        owners = (_ARRAY_FILL, ('builtin', 'Function.prototype'), ('builtin', 'Object.prototype'))
+        proven = (method in {'call', 'apply'} and _refs(receiver) == {_ARRAY_FILL}
+                  and not frozenset(receiver) and not getattr(receiver, 'absent', False)
+                  and not getattr(receiver, 'scalar_alternative', False)
+                  and not any(key in state.heap.get(owner, {}) for owner in owners
+                              for key in (method, None, '__proto__', *_HEAP_METADATA)))
+        return ('array-fill-' + method if proven else 'array-fill-unknown'), receiver, method
+
     def array_postfix(self, fact, cursor, end, state):
         """Retain evaluated receivers through native array calls and selectors."""
         code = self.scope.code
@@ -3817,20 +3927,9 @@ class _Flow:
                         self.incomplete.add('Array.fill borrowed callable is incomplete')
                         break
                     bmethod = borrowed.group(1)
-                    fill_slots = state.heap.get(_ARRAY_FILL, {})
-                    func_proto = state.heap.get(('builtin', 'Function.prototype'), {})
-                    obj_proto = state.heap.get(('builtin', 'Object.prototype'), {})
-                    proven_call = (
-                        bmethod == 'call' and _refs(fact) == {_ARRAY_FILL} and not frozenset(fact)
-                        and not getattr(fact, 'absent', False)
-                        and not getattr(fact, 'scalar_alternative', False)
-                        and not any(
-                            k in container
-                            for container in (fill_slots, func_proto, obj_proto)
-                            for k in ('call', None, _ARRAY_WRITE_CONTRACT, _METHOD_LOOKUP_CONTRACT, '__proto__')))
                     arguments = [(left, right) for left, right in _chunks(code, opening + 1, closing)
                                  if self.engine.code[left:right].strip()]
-                    native = (('array-fill-call' if proven_call else 'array-fill-unknown'), fact, bmethod)
+                    native = self.native_fill_adapter(fact, bmethod, state)
                     values, prepared, ranges = self.evaluate_call_arguments(native, arguments, state)
                     fact = self.mutation_call(native, ranges, values, state, prepared, location=cursor)
                     cursor = closing + 1
@@ -4020,18 +4119,7 @@ class _Flow:
         if _ARRAY_AT in refs:
             return 'array-at-unknown', receiver, 'at'
         if _ARRAY_FILL in refs:
-            fill_slots = state.heap.get(_ARRAY_FILL, {})
-            func_proto = state.heap.get(('builtin', 'Function.prototype'), {})
-            obj_proto = state.heap.get(('builtin', 'Object.prototype'), {})
-            proven_call = (
-                method == 'call' and refs == {_ARRAY_FILL} and not frozenset(receiver)
-                and not getattr(receiver, 'absent', False)
-                and not getattr(receiver, 'scalar_alternative', False)
-                and not any(
-                    k in container
-                    for container in (fill_slots, func_proto, obj_proto)
-                    for k in ('call', None, _ARRAY_WRITE_CONTRACT, _METHOD_LOOKUP_CONTRACT, '__proto__')))
-            return ('array-fill-call' if proven_call else 'array-fill-unknown'), receiver, method
+            return self.native_fill_adapter(receiver, method, state)
         if _ARRAY_FROM in refs:
             # Borrowed constructor invocation and bound receiver semantics
             # need a separate proof; the captured native must not vanish.
@@ -4142,6 +4230,8 @@ class _Flow:
         if kind == 'array-fill-unknown':
             self.incomplete.add('Array.fill borrowed callable requires supported native receiver semantics')
             return self.materialize(_join(*values), state)
+        if kind == 'array-fill-apply':
+            return self.applied_array_fill(arguments, prepared, state, reflective=False, location=location)
         if kind == 'array-fill-call':
             if not values or (uncertain is not None and uncertain == 0):
                 self.incomplete.add('Array.fill borrowed callable requires supported native receiver semantics')
@@ -4171,10 +4261,13 @@ class _Flow:
                     return self.borrowed_projection(projection[2], prepared, state, location, list_index=2)
                 self.incomplete.add(f'Object.{projection[2]} requires a proven reflective invocation')
                 return self.materialize(_join(*values), state)
-            if kind == 'reflect-unknown':
-                return None
-            if values and _ARRAY_FILL in _refs(values[0]):
-                self.incomplete.add('Array.fill borrowed callable requires supported native receiver semantics')
+            fill = _alternatives(*targets)
+            if _ARRAY_FILL in _refs(fill):
+                if (kind == 'reflect' and uncertain != 0 and _refs(fill) == {_ARRAY_FILL}
+                        and not frozenset(fill) and not getattr(fill, 'absent', False)
+                        and not getattr(fill, 'scalar_alternative', False)):
+                    return self.applied_array_fill(arguments, prepared, state, reflective=True, location=location)
+                self.incomplete.add('Array.fill requires a proven reflective invocation')
                 return self.materialize(_join(*values), state)
             return None
         if kind == 'array' and method == 'fill':
@@ -4675,7 +4768,7 @@ class _Flow:
             self.throws.append((frozenset(), state.copy()))
         # Integer-bound transfers read source literals at *actual* argument
         # positions. One spread at the call site can supply zero or many slots.
-        bounds = native and (native[0] in {'array-fill-call', 'projection-call', 'projection-apply'} or (
+        bounds = native and (native[0] in {'array-fill-call', 'array-fill-apply', 'projection-call', 'projection-apply'} or (
             native[0] == 'reflect' and native[2] == 'apply') or (
             native[0] == 'array' and native[2] in {
                 'at', 'fill', 'splice', 'slice', 'copyWithin', 'toSpliced', 'with', 'flat'}))

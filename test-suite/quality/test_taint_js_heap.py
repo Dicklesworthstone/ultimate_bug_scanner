@@ -6198,6 +6198,35 @@ class HeapTaintTests(unittest.TestCase):
         self.assertEqual(Counter(f['rule'].removeprefix('javascript.taint.') for f in findings),
                          Counter(rules), (source, findings))
 
+    @unittest.skipUnless(shutil.which('ast-grep') or os.environ.get('UBS_AST_GREP_BIN'),
+                         'real module and meta-runner integration requires ast-grep')
+    def test_fill_apply_public_json_sarif_and_incomplete_bounds(self):
+        cases = (
+            ('source', 'const items=["safe"];\n'
+             'Array.prototype.fill.apply(items,[req.query.html]);\nres.send(items[0]);\n',
+             [('javascript.taint.xss', 3, 1)], False, ''),
+            ('clean', 'const items=[req.query.html];\n'
+             'Array.prototype.fill.apply(items,["clean"]);\nres.send(items[0]);\n', [], False, ''),
+            ('reflect-range', 'const items=["safe","safe"];\n'
+             'Reflect.apply(Array.prototype.fill,items,[req.query.html,1,2]);\nres.send(items[1]);\n',
+             [('javascript.taint.xss', 3, 1)], False, ''),
+            ('opaque-bound', 'const items=[req.query.html];\n'
+             'Array.prototype.fill.apply(items,["clean",offset]);\nres.send(items[0]);\n',
+             [('javascript.taint.xss', 3, 1)], True, 'Array.fill'),
+        )
+        artifacts = ROOT / 'test-suite/artifacts/javascript-fill-apply-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='formats-', dir=artifacts))
+        for name, source, expected, partial, reason in cases:
+            project = scratch / name
+            project.mkdir()
+            target = project / 'handler.js'
+            target.write_text(source, encoding='utf-8')
+            for meta, fmt in itertools.product((False, True), ('json', 'sarif')):
+                with self.subTest(case=name, meta=meta, format=fmt):
+                    self.sort_public_report(target, project / f'{meta}-{fmt}', meta=meta, fmt=fmt,
+                                            expected=expected, partial=partial, partial_reason=reason)
+
     def test_fill_opaque_bounds_keep_evidence_and_report_incomplete(self):
         self.assert_fill_partial('const items = [req.query.html]; '
                                  'items.fill("safe", offset); res.send(items[0]);', 'xss')
@@ -6897,6 +6926,156 @@ class BorrowedArrayFillTests(unittest.TestCase):
             path.write_text('function handler(req, res, obj) {\n' + body + '\n}\n', encoding='utf-8')
             return list(taint_js.scan_file_findings(path))
 
+    def assert_apply_case(self, body, expected):
+        node = shutil.which('node')
+        if node is not None:
+            prefix = ('const req = {query:{html:"<UNTRUSTED>"}}; const output=[]; '
+                      'const res={send(value){output.push(value);}}; ')
+            result = subprocess.run([node, '-e', prefix + body
+                                     + '; process.stdout.write(JSON.stringify(output));'],
+                                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, (body, result.stderr))
+            self.assertEqual(json.loads(result.stdout), expected, body)
+        findings = self.scan_file(body)
+        self.assertEqual([finding[0] for finding in findings],
+                         ['js.taint.xss'] * expected.count('<UNTRUSTED>'), (body, findings))
+
+    def test_fill_apply_and_reflect_preserve_native_identity_and_returned_aliases(self):
+        calls = (
+            'Array.prototype.fill.apply(items, args)',
+            'const_fn.apply(items, args)',
+            '[].fill.apply(items, args)',
+            'Reflect.apply(Array.prototype.fill, items, args)',
+            'Reflect.apply(const_fn, items, args)',
+        )
+        for call in calls:
+            for value, expected in (('req.query.html', '<UNTRUSTED>'), ('"clean"', 'clean')):
+                with self.subTest(call=call, value=value):
+                    self.assert_apply_case('const items=[req.query.html]; '
+                        'const const_fn=Array.prototype.fill; const args=[' + value + ']; '
+                        'const returned=' + call + '; res.send(returned[0]); res.send(items[0]);',
+                        [expected, expected])
+
+    def test_fill_apply_literal_bounds_and_sparse_arguments(self):
+        for call in ('Array.prototype.fill.apply(items, ARGS)',
+                     'Reflect.apply(Array.prototype.fill, items, ARGS)'):
+            for args, expected in (
+                ('[req.query.html, 1, 2]', ['safe', '<UNTRUSTED>', 'safe']),
+                ('[req.query.html, -2, -1]', ['safe', '<UNTRUSTED>', 'safe']),
+                ('[req.query.html, 2, 1]', ['safe', 'safe', 'safe']),
+                ('[req.query.html, , 1]', ['<UNTRUSTED>', 'safe', 'safe']),
+                ('[req.query.html, 1, undefined]', ['safe', '<UNTRUSTED>', '<UNTRUSTED>']),
+                ('[req.query.html, null, 1]', ['<UNTRUSTED>', 'safe', 'safe']),
+                ('[req.query.html, true, 2]', ['safe', '<UNTRUSTED>', 'safe']),
+            ):
+                with self.subTest(call=call, args=args):
+                    self.assert_apply_case('const items=["safe","safe","safe"]; '
+                        + call.replace('ARGS', args) + '; res.send(items[0]); '
+                        'res.send(items[1]); res.send(items[2]);', expected)
+
+    def test_fill_apply_reads_argument_array_after_all_outer_arguments(self):
+        for call in ('Array.prototype.fill.apply(items,args,replace())',
+                     'Reflect.apply(Array.prototype.fill,items,args,replace())'):
+            for before, after, expected in (
+                ('"safe"', 'req.query.html', '<UNTRUSTED>'),
+                ('req.query.html', '"clean"', 'clean'),
+            ):
+                with self.subTest(call=call, after=after):
+                    self.assert_apply_case('const items=["safe"]; const args=[' + before + ']; '
+                        'function replace(){args[0]=' + after + ';} ' + call
+                        + '; res.send(items[0]);', [expected])
+        self.assert_apply_case('const items=["safe"]; const args=[req.query.html]; '
+            'function grow(){items.push("safe");} '
+            'Array.prototype.fill.apply(items,args,grow()); '
+            'res.send(items[0]); res.send(items[1]);', ['<UNTRUSTED>', '<UNTRUSTED>'])
+        self.assert_apply_case('const items=[req.query.html,,]; '
+            'Array.prototype.fill.apply(items,items); res.send(items[1]);', ['<UNTRUSTED>'])
+
+    def test_fill_apply_native_dispatch_is_captured_before_argument_mutations(self):
+        self.assert_apply_case('const items=["safe"]; const fn=Array.prototype.fill; '
+            'function replace(){fn.apply=function(){return "clean";}; return [req.query.html];} '
+            'fn.apply(items,replace()); res.send(items[0]);', ['<UNTRUSTED>'])
+        self.assert_apply_case('const items=["safe"]; '
+            'function replace(){Reflect.apply=function(){return "clean";}; return [req.query.html];} '
+            'Reflect.apply(Array.prototype.fill,items,replace()); res.send(items[0]);', ['<UNTRUSTED>'])
+
+    def test_fill_apply_preserves_object_values_and_selected_helper_effects(self):
+        self.assert_apply_case('const box={html:"safe"}; const items=[null,null]; '
+            'function put(target,args){return Array.prototype.fill.apply(target,args);} '
+            'const alias=put(items,[box]); alias[0].html=req.query.html; '
+            'res.send(items[1].html);', ['<UNTRUSTED>'])
+        self.assert_apply_case('function put(target,args){return Reflect.apply(Array.prototype.fill,target,args);} '
+            'const dirty=["safe"]; const clean=["safe"]; '
+            'put(dirty,[req.query.html]); put(clean,["clean"]); '
+            'res.send(dirty[0]); res.send(clean[0]);', ['<UNTRUSTED>', 'clean'])
+        findings = self.scan_file('const items=["safe"]; '
+            'Array.prototype.fill.apply(items,[DOMPurify.sanitize(req.query.html)]); '
+            'res.send(items[0]); eval(items[0]);')
+        self.assertEqual([finding[0] for finding in findings], ['js.taint.eval'])
+
+    def test_fill_apply_resolves_function_parameters_and_outer_argument_spreads(self):
+        cases = (
+            'function put(fn,target,args){return fn.apply(target,args);} '
+            'const items=["safe"]; put(Array.prototype.fill,items,[req.query.html]);',
+            'const items=["safe"]; const args=[items,[req.query.html]]; '
+            'Array.prototype.fill.apply(...args);',
+            'const items=["safe"]; const args=[Array.prototype.fill,items,[req.query.html]]; '
+            'Reflect.apply(...args);',
+            'const items=["safe"]; Array.prototype.fill.apply(...[items,[req.query.html,0,1]]);',
+        )
+        for body in cases:
+            with self.subTest(body=body):
+                self.assert_apply_case(body + ' res.send(items[0]);', ['<UNTRUSTED>'])
+
+    def test_fill_apply_missing_argument_lists_and_reflect_throw_paths(self):
+        for args in ('', ', null', ', undefined', ', []', ', [,]'):
+            with self.subTest(args=args):
+                self.assert_apply_case('const items=[req.query.html]; '
+                    'Array.prototype.fill.apply(items' + args + '); res.send(items[0]);', [None])
+        for args in ('', ', null', ', undefined'):
+            with self.subTest(reflect=args):
+                self.assert_apply_case('const items=[req.query.html]; '
+                    'try {Reflect.apply(Array.prototype.fill,items' + args + ');} catch(error) {} '
+                    'res.send(items[0]);', ['<UNTRUSTED>'])
+        for call in ('Array.prototype.fill.apply(items,["clean"])',
+                     'Reflect.apply(Array.prototype.fill,items,["clean"])'):
+            with self.subTest(construct=call):
+                self.assert_apply_case('const items=[req.query.html]; try {new ' + call
+                    + ';} catch(error) {} res.send(items[0]);', ['<UNTRUSTED>'])
+
+    def test_fill_apply_argument_alternatives_do_not_certify_unconditional_cleanup(self):
+        for call in ('Array.prototype.fill.apply(items,args)',
+                     'Reflect.apply(Array.prototype.fill,items,args)'):
+            with self.subTest(call=call):
+                findings = self.scan_file('const items=["safe"]; '
+                    'const args=flag ? [req.query.html] : []; ' + call + '; res.send(items[0]);')
+                self.assertEqual([finding[0] for finding in findings], ['js.taint.xss'])
+                findings = self.scan_file('const items=[req.query.html]; '
+                    'const args=flag ? ["clean"] : [req.query.html]; ' + call + '; res.send(items[0]);')
+                self.assertEqual([finding[0] for finding in findings], ['js.taint.xss'])
+
+    def test_fill_apply_opaque_lists_and_mutated_adapters_remain_incomplete(self):
+        cases = (
+            'const args=unknown; Array.prototype.fill.apply(items,args);',
+            'const args={0:"clean",length:1}; Array.prototype.fill.apply(items,args);',
+            'const args=["clean",offset]; Array.prototype.fill.apply(items,args);',
+            'const args=["clean"]; args.length=1000000; Array.prototype.fill.apply(items,args);',
+            'const args=["clean"]; Object.defineProperty(args,"3",{get(){items[0]=req.query.html;}}); '
+            'Array.prototype.fill.apply(items,args);',
+            'const args=["clean"]; Object.setPrototypeOf(args,{0:req.query.html}); '
+            'Array.prototype.fill.apply(items,args);',
+            'const args=new Proxy(["clean"],{}); Array.prototype.fill.apply(items,args);',
+            'Function.prototype.apply=function(){}; Array.prototype.fill.apply(items,["clean"]);',
+            'delete Function.prototype.apply; Array.prototype.fill.apply(items,["clean"]);',
+            'delete Reflect.apply; Reflect.apply(Array.prototype.fill,items,["clean"]);',
+            'Array.prototype.fill.apply(items,["clean",{valueOf(){items[0]=req.query.html;return 1;}}]);',
+        )
+        for body in cases:
+            with self.subTest(body=body):
+                with self.assertRaises(taint.AnalysisLimit):
+                    self.scan_file('const items=[req.query.html]; try {' + body
+                                   + '} catch(error) {} res.send(items[0]);')
+
     def test_borrowed_array_fill_call_matches_node_runtime_witness(self):
         cases = [
             ('proto-fill-call-unsafe', True,
@@ -6940,10 +7119,6 @@ class BorrowedArrayFillTests(unittest.TestCase):
     def test_borrowed_array_fill_unsupported_invocations_report_incomplete(self):
         from ubs_core.analyzers import taint_js
         for name, body in [
-            ('proto-fill-apply',
-             'const a = ["safe"]; Array.prototype.fill.apply(a, [req.query.html]); res.send(a[0]);'),
-            ('reflect-apply-fill',
-             'const a = ["safe"]; Reflect.apply(Array.prototype.fill, a, [req.query.html]); res.send(a[0]);'),
             ('non-array-receiver-call',
              'Array.prototype.fill.call(obj, req.query.html); res.send(obj[0]);'),
             ('bare-fill-call',

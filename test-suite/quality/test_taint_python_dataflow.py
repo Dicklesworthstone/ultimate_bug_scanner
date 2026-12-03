@@ -109,6 +109,162 @@ class SinkArgumentTests(SourceTest):
         self.assert_rules('eval(event["body"])\n', 'eval')
 
 
+class PathlibReadTests(SourceTest):
+    def test_native_text_reads_feed_generator_predicates(self):
+        for setup, expression in (
+            ('from pathlib import Path\n', "Path('config.txt').read_text()"),
+            ('import pathlib as paths\n', "paths.Path('config.txt').read_text(encoding='utf-8')"),
+            ('from pathlib import PosixPath as File\n', "File('config.txt').read_text('utf-8', 'strict')"),
+        ):
+            with self.subTest(expression=expression):
+                self.assert_rules(setup + f'text = {expression}\n'
+                                  "found = any(marker in text for marker in ('allow', 'deny'))\n"
+                                  "eval('fixed')\n")
+
+    def test_native_text_read_lines_retain_primitive_elements(self):
+        self.assert_rules('''
+            from pathlib import Path
+            lines = Path('config.txt').read_text(encoding='utf-8').splitlines()
+            matched = any('allow' in line for line in lines)
+            eval('fixed')
+        ''')
+
+    def test_global_loop_captures_keep_their_resume_state_boundary(self):
+        with self.assertRaisesRegex(taint_py.AnalysisLimit, 'live delayed reads'):
+            self.scan('''
+                from pathlib import Path
+                lines = Path('config.txt').read_text(encoding='utf-8').splitlines()
+                for line in lines:
+                    matched = any(marker in line for marker in ('allow', 'deny'))
+                eval('fixed')
+            ''')
+
+    def test_native_text_reads_preserve_incoming_source_provenance(self):
+        for sink, rule in (("cursor.execute('select ' + text)", 'sql'),
+                           ('os.system(text)', 'command'), ('eval(text)', 'eval'),
+                           ('HttpResponse(text)', 'xss'), ('requests.get(text)', 'ssrf')):
+            with self.subTest(rule=rule):
+                self.assert_rules('from pathlib import Path\nimport os, requests\n'
+                                  'text = Path(input()).read_text()\n'
+                                  "matched = any(marker in text for marker in ('allow', 'deny'))\n"
+                                  + sink + '\n', rule)
+
+    def test_captured_native_readers_retain_their_receiver(self):
+        cases = (
+            "from pathlib import Path\nFile = Path\nPath = None\n"
+            "text = File('config.txt').read_text()\n",
+            "from pathlib import Path\npath = Path('config.txt')\nread = path.read_text\n"
+            "path = None\ntext = read()\n",
+            "import pathlib\nFile = pathlib.Path\npathlib = None\n"
+            "text = File('config.txt').read_text()\n",
+        )
+        for source in cases:
+            with self.subTest(source=source):
+                self.assert_rules(source + "matched = any(marker in text for marker in ('allow',))\n"
+                                  "eval('fixed')\n")
+
+    def test_native_text_results_reach_selected_predicate_helpers(self):
+        self.assert_rules('''
+            from pathlib import Path
+            def allowed(text):
+                return any(marker in text for marker in ('allow', 'deny'))
+            matched = allowed(Path('config.txt').read_text())
+            eval('fixed')
+        ''')
+
+    def test_native_read_contract_matches_cpython(self):
+        # Execute only a harmless stdlib type/predicate witness, never a
+        # scanned security fixture or any text read from the input file.
+        artifacts = ROOT / 'test-suite' / 'artifacts' / 'python-pathlib-native'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        work = Path(tempfile.mkdtemp(prefix='read-', dir=artifacts))
+        source = work / 'config.txt'
+        source.write_text('allow\nsecond line\n', encoding='utf-8')
+        witness = '''
+from pathlib import Path
+import json, sys
+File = Path
+path = File(sys.argv[1])
+read = path.read_text
+path = None
+text = read(encoding='utf-8', errors='strict')
+print(json.dumps([type(text) is str, any('allow' in line for line in text.splitlines()),
+                  all(type(line) is str for line in text.splitlines())]))
+'''
+        (work / 'witness.py').write_text(witness, encoding='utf-8')
+        native = subprocess.run([sys.executable, '-c', witness, str(source)],
+                                text=True, capture_output=True, check=False, timeout=20)
+        (work / 'stdout.log').write_text(native.stdout, encoding='utf-8')
+        (work / 'stderr.log').write_text(native.stderr, encoding='utf-8')
+        self.assertEqual(native.returncode, 0, native.stderr)
+        self.assertEqual(json.loads(native.stdout), [True, True, True])
+
+    def test_unproved_readers_cannot_grant_primitive_generator_inputs(self):
+        cases = (
+            "from .pathlib import Path\ntext = Path('config.txt').read_text()\n",
+            "from pathlib import Path\nPath = external_path\ntext = Path('config.txt').read_text()\n",
+            "from pathlib import Path\nPath.read_text = external_read\ntext = Path('config.txt').read_text()\n",
+            "from pathlib import Path\nconfigure(Path)\ntext = Path('config.txt').read_text()\n",
+            "from pathlib import Path\npath = Path('config.txt')\nconfigure(path)\ntext = path.read_text()\n",
+            "from pathlib import Path\ntext = Path(custom_path).read_text()\n",
+            "from pathlib import Path\ntext = Path('config.txt').read_text(encoding=custom_encoding)\n",
+            "from pathlib import Path\ntext = Path('config.txt').read_text(encoding='application-codec')\n",
+            "from pathlib import Path\ntext = Path('config.txt').read_text(errors='application-handler')\n",
+            "from pathlib import Path\nconfigure(Path.read_text)\ntext = Path('config.txt').read_text()\n",
+            "from pathlib import Path\nimport io\nconfigure(io)\ntext = Path('config.txt').read_text()\n",
+            "from pathlib import Path\nimport codecs\ncodecs.register_error('strict', custom_handler)\n"
+            "text = Path('config.txt').read_text()\n",
+            "from pathlib import Path\npath = Path('config.txt')\nread = path.read_text\n"
+            "configure(path)\ntext = read()\n",
+        )
+        for source in cases:
+            with self.subTest(source=source):
+                with self.assertRaises(taint_py.AnalysisLimit):
+                    self.scan(source + "matched = any(marker in text for marker in ('allow',))\n"
+                              "eval('fixed')\n")
+
+    def test_open_protocol_mutation_and_escaped_members_remain_incomplete(self):
+        operations = (
+            'Path.open = custom_open\n',
+            'File = Path\nFile.read_text = custom_read\n',
+            'path.open = custom_open\n',
+            'path.read_text = custom_read\n',
+            'configure(path.open)\n',
+            'saved_open = path.open\nconfigure(saved_open)\n',
+            'configure(path.absolute)\n',
+            'configure(read)\n',
+            'import sys\nsys.addaudithook(hook)\n',
+            'from sys import addaudithook as install\ninstall(hook)\n',
+            'import sys\nsys.settrace(tracer)\n',
+            'import threading\nthreading.setprofile(profiler)\n',
+            'import sys\nconfigure(sys.modules)\n',
+            'import io\nio.text_encoding = custom_encoding\n',
+            'import io\nconfigure(io.text_encoding)\n',
+            'box = [path]\nconfigure(box)\n',
+            'box = (path,)\nconfigure(box)\n',
+            "box = {'reader': path}\nconfigure(box)\n",
+            'box = [read]\nconfigure(box)\n',
+            'box = [[path]]\nconfigure(box)\n',
+            'holder.path = path\nconfigure(holder)\n',
+            'import posixpath\nposixpath.splitroot = custom_parser\n',
+            'from posixpath import splitroot as parse\nconfigure(parse)\n',
+            'import ntpath\nconfigure(ntpath)\n',
+            'from pathlib import _local as internals\nconfigure(internals)\n',
+            'import io\nconfigure(io.TextIOWrapper)\n',
+        )
+        for operation in operations:
+            with self.subTest(operation=operation):
+                source = ("from pathlib import Path\npath = Path('config.txt')\n"
+                          'read = path.read_text\n' + operation + 'text = read()\n'
+                          "matched = any(marker in text for marker in ('allow',))\n"
+                          "eval('fixed')\n")
+                with self.assertRaises(taint_py.AnalysisLimit):
+                    self.scan(source)
+
+    def test_unused_native_path_containers_do_not_invent_read_obligations(self):
+        self.assert_rules("from pathlib import Path\npaths = [Path('config.txt')]\neval('fixed')\n")
+
+
 class EnvironmentSourceTests(SourceTest):
     def test_original_argv_and_its_bound_methods_retain_the_process_source(self):
         cases = (
@@ -3740,7 +3896,7 @@ class SuppressionTests(SourceTest):
 @unittest.skipUnless(os.environ.get('UBS_TAINT_E2E') == '1', 'set UBS_TAINT_E2E=1 to run real runner integration')
 class RunnerIntegrationTests(unittest.TestCase):
     def zip_public_report(self, target, artifact, *, meta, output, expected, partial=False, cache=False,
-                          partial_label='zip'):
+                          partial_label='zip', rule='python.taint.sql'):
         command = ROOT / ('ubs' if meta else 'modules/ubs-python.sh')
         arguments = [str(command), str(target), '--ci', '--no-color', f'--format={output}']
         if meta:
@@ -3759,7 +3915,7 @@ class RunnerIntegrationTests(unittest.TestCase):
             self.assertEqual(report['status'], 'partial' if partial else 'ok', report)
             rule_key = 'rule_id' if meta else 'rule'
             findings = [row for row in report.get('findings', [])
-                        if row[rule_key] == 'python.taint.sql']
+                        if row[rule_key] == rule]
             if meta:
                 sites = [(row['line'], row['col']) for row in findings]
                 locations = findings
@@ -3784,7 +3940,7 @@ class RunnerIntegrationTests(unittest.TestCase):
         else:
             self.assertEqual(report['version'], '2.1.0', report)
             findings = [row for run in report['runs'] for row in run.get('results', [])
-                        if row['ruleId'] == 'python.taint.sql']
+                        if row['ruleId'] == rule]
             sites = []
             for row in findings:
                 location = row['locations'][0]['physicalLocation']
@@ -3853,6 +4009,64 @@ class RunnerIntegrationTests(unittest.TestCase):
                     expected=[(2,1)],partial=True,cache=True,partial_label='compress')
                 self.assertEqual(set((scratch / 'cache').glob('*/files/**/*.json')),entries,
                                  'An incomplete compress scan must not enter the completed cache')
+
+    def test_pathlib_module_and_runner_keep_sites_selection_and_partial_findings(self):
+        predicate = "matched = any(marker in text for marker in ('allow',))\n"
+        cases = (
+            ('unsafe', 'from pathlib import Path\ntext = Path(input()).read_text()\n'
+             + predicate + 'HttpResponse(text)\n', [(4, 1)], False),
+            ('clean', "from pathlib import Path\ntext = Path('config.txt').read_text()\n"
+             + predicate + 'HttpResponse(text)\n', [], False),
+            ('partial', "from pathlib import Path\nHttpResponse(input())\npath = Path('config.txt')\n"
+             'box = [path]\nconfigure(box)\ntext = path.read_text()\n' + predicate,
+             [(2, 1)], True),
+        )
+        artifacts = ROOT / 'test-suite/artifacts/python-pathlib-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='formats-', dir=artifacts))
+        for name, source, expected, partial in cases:
+            project = scratch / name
+            project.mkdir()
+            target = project / 'view.py'
+            target.write_text(source, encoding='utf-8')
+            (project / 'unselected.py').write_text('HttpResponse(input())\n', encoding='utf-8')
+            for meta in (False, True):
+                for output in ('json', 'sarif'):
+                    with self.subTest(case=name, meta=meta, output=output):
+                        self.zip_public_report(target, project / f'{meta}-{output}', meta=meta,
+                            output=output, expected=expected, partial=partial,
+                            partial_label='pathlib', rule='python.taint.xss')
+
+    def test_pathlib_cache_edits_suppression_and_partial_nonreuse(self):
+        artifacts = ROOT / 'test-suite/artifacts/python-pathlib-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='cache-', dir=artifacts))
+        target = scratch / 'view.py'
+        prefix = ('from pathlib import Path\ntext = Path(input()).read_text()\n'
+                  "matched = any(marker in text for marker in ('allow',))\n")
+        unsafe = prefix + 'HttpResponse(text)\n'
+        clean = ("from pathlib import Path\ntext = Path('config.txt').read_text()\n"
+                 "matched = any(marker in text for marker in ('allow',))\nHttpResponse(text)\n")
+        suppressed = prefix + 'HttpResponse(text)  # ubs:ignore[python.taint.xss]\n'
+        for index, (source, expected, hits) in enumerate((
+                (unsafe, [(4, 1)], 0), (unsafe, [(4, 1)], 1),
+                (clean, [], 0), (suppressed, [], 0))):
+            with self.subTest(index=index):
+                target.write_text(source, encoding='utf-8')
+                report = self.zip_public_report(target, scratch / f'cache-{index}', meta=True,
+                    output='json', expected=expected, cache=True, rule='python.taint.xss')
+                self.assertEqual(report['profile']['cache_hits'], hits, report)
+        entries = set((scratch / 'cache').glob('*/files/**/*.json'))
+        self.assertTrue(entries, 'Completed pathlib scans must create reusable cache entries')
+        target.write_text("from pathlib import Path\nHttpResponse(input())\npath = Path('config.txt')\n"
+                          'box = [path]\nconfigure(box)\ntext = path.read_text()\n'
+                          "matched = any(marker in text for marker in ('allow',))\n", encoding='utf-8')
+        for index in range(2):
+            with self.subTest(partial=index):
+                self.zip_public_report(target, scratch / f'partial-{index}', meta=True, output='json',
+                    expected=[(2, 1)], partial=True, cache=True, partial_label='pathlib', rule='python.taint.xss')
+                self.assertEqual(set((scratch / 'cache').glob('*/files/**/*.json')), entries,
+                                 'An incomplete pathlib scan must not enter the completed cache')
 
     def test_starmap_module_and_runner_keep_sites_selection_and_partial_findings(self):
         cases = (

@@ -94,6 +94,17 @@ _STDIN_PARSER_CARRIERS = (_STDIN_EAGER_PARSERS | _STDIN_CSV_PARSERS | _STDIN_STR
 _STDIN_OPAQUE_ARGUMENTS = '@stdin:opaque-arguments'
 _TEXT_SOURCE_CALLS = frozenset({'os.getenv', 'os.environ.get', 'os.environ.__getitem__'})
 _TEXT_SOURCE_CARRIERS = _TEXT_SOURCE_CALLS | frozenset({'os', 'os.environ', 'os.environb', 'os._Environ'})
+_PATHLIB_CONSTRUCTORS = frozenset({'pathlib.Path', 'pathlib.PosixPath', 'pathlib.WindowsPath'})
+_PATHLIB_HOOKS = frozenset({'sys.addaudithook', 'sys.settrace', 'sys.setprofile',
+                          'threading.settrace', 'threading.settrace_all_threads',
+                          'threading.setprofile', 'threading.setprofile_all_threads'})
+_PATHLIB_CARRIERS = (frozenset({'pathlib', 'io', 'io.open', 'io.text_encoding', 'builtins.open',
+                              'threading', 'os.path', 'posixpath', 'ntpath', 'os.getcwd', 'os.getcwdb'})
+                     | _PATHLIB_HOOKS
+                     | _PATHLIB_CONSTRUCTORS
+                     | frozenset(f'{owner}.{method}' for owner in _PATHLIB_CONSTRUCTORS
+                                 for method in ('open', 'read_text', 'read_bytes')))
+_PATHLIB_HANDLE = '@pathlib.path'
 _ENV_PATH_CALLS = frozenset({'os.get_exec_path', 'os.path.expandvars', 'posixpath.expandvars', 'ntpath.expandvars'})
 _POSIX_VARIABLE = re.compile(r'\$(\w+|\{[^}]*\}?)', re.ASCII)
 # Single quotes, $$, %% and unterminated percent/braced fields are consumed
@@ -505,6 +516,12 @@ class _UrllibOpener:
 
 def _http_contract(value, contract=(_HTTPClient, _HTTPPending, _HTTPPrepared, _UrllibRequest, _UrllibOpener)):
     return isinstance(value, _BoundCallable) and isinstance(value.receiver_binding, contract)
+
+
+def _pathlib_contract(value):
+    return (isinstance(value, _BoundCallable) and isinstance(value.receiver_binding, str)
+            and value.receiver_binding in _PATHLIB_CONSTRUCTORS
+            and value.name in {_PATHLIB_HANDLE, _PATHLIB_HANDLE + '.read_text'})
 
 
 @dataclass(frozen=True)
@@ -1062,6 +1079,7 @@ def _native_text_source_escapes(nodes, parents):
     This is an authority proof only; ordinary source taint is unchanged.
     """
     carriers = set(_TEXT_SOURCE_CARRIERS | _STDIN_STREAMS | _STDIN_API_NAMES | {'sys', 'codecs'})
+    carriers.update(_PATHLIB_CARRIERS)
     carriers.update(f'{stream}.reconfigure' for stream in ('sys.stdin', 'sys.__stdin__'))
     aliases = defaultdict(set, {name: {name} for name in carriers & _IMPLICIT_IDENTITIES})
     for node in nodes:
@@ -1070,7 +1088,7 @@ def _native_text_source_escapes(nodes, parents):
                 qualified = ('.' * node.level + (node.module + '.' if node.module else '') + alias.name
                              if isinstance(node, ast.ImportFrom) else
                              alias.name if alias.asname else alias.name.split('.', 1)[0])
-                if qualified.startswith('codecs.'):
+                if qualified.startswith(('codecs.', 'pathlib.', 'io.', 'os.path.', 'posixpath.', 'ntpath.')):
                     carriers.add(qualified)
                 if qualified in carriers:
                     aliases[alias.asname or alias.name.split('.')[0]].add(qualified)
@@ -1115,7 +1133,21 @@ def _native_text_source_escapes(nodes, parents):
             # Registry/error-handler changes can execute callbacks during a
             # native read or getenv's filesystem decoding. No codec protocol
             # is modeled by the exact text-result contract.
-            escaped.update(('os', 'sys'))
+            escaped.update(('os', 'sys', 'pathlib'))
+        if any(name.startswith(('pathlib.', 'io.')) and name not in _PATHLIB_CARRIERS for name in names):
+            # Internal modules, class dictionaries and saved descriptors can
+            # replace Path's implementation without a direct read_text store.
+            escaped.add('pathlib')
+        if any(name in {'os.path', 'posixpath', 'ntpath'}
+               or name.startswith(('os.path.', 'posixpath.', 'ntpath.')) for name in names):
+            # Path's parser modules are mutable implementation dependencies.
+            # Their callbacks/transport need separate native contracts before
+            # a later file read can certify an inert primitive producer.
+            escaped.add('pathlib')
+        if names & (_PATHLIB_HOOKS | {'sys.modules', 'sys.meta_path', 'sys.path_hooks'}):
+            # Opening a file invokes audit hooks; tracing and import-state
+            # exposure can replace its reader through a callback as well.
+            escaped.add('pathlib')
         if names & {'sys.stdin.reconfigure', 'sys.__stdin__.reconfigure'}:
             escaped.add('sys')
         if any(name.startswith(('os.environ.', 'os.environb.'))
@@ -1377,6 +1409,8 @@ def _without_object_contract(binding):
     for value in _binding_choices(binding):
         if _http_contract(value):
             raise AnalysisLimit('HTTP client mutation or escape is unresolved; analysis is incomplete')
+        if _pathlib_contract(value):
+            raise AnalysisLimit('pathlib receiver mutation or escape is unresolved; analysis is incomplete')
         if isinstance(value, _CsvReader):
             raise AnalysisLimit('CSV reader mutation or escape is unresolved; analysis is incomplete')
         if isinstance(value, _StdinCallableIterator):
@@ -2904,6 +2938,12 @@ class _Flow:
                 raise AnalysisLimit('local instance storage or opaque escape is unresolved; analysis is incomplete')
             if _http_contract(value):
                 raise AnalysisLimit('HTTP client storage or escape is unresolved; analysis is incomplete')
+            if isinstance(value, _BoundCallable) and (
+                    value.name == _PATHLIB_HANDLE or value.name.startswith(_PATHLIB_HANDLE + '.')):
+                # Unsupported heap transport exposes the same object through
+                # its container. Revoke the original receiver and saved
+                # methods too; invalidating only the outer list loses aliases.
+                self.mutate(value.references, CLEAN, state)
             name = (value if isinstance(value, str) else value.name
                     if isinstance(value, _BoundCallable) and value.namespace_proven else None)
             if name in _URLLIB_APIS or name in {'urllib', 'urllib.request', 'urllib.request.OpenerDirector'}:
@@ -4110,6 +4150,71 @@ class _Flow:
         return self.text_source_binding(node, name, self.expression_bindings.get,
             producer_unproved=isinstance(target, _BoundCallable) and target.producer_unproved)
 
+    def pathlib_stable(self, node):
+        """Prove the native path, open and decoder implementations intact."""
+        if any(engine.native_text_source_escapes & {'pathlib', 'io', 'os', 'builtins'}
+               for engine in self.engine.generator_peers):
+            return False
+        return self.stdin_parser_stable(node, members={
+            'Path', 'PosixPath', 'WindowsPath', 'PurePath', 'PurePosixPath', 'PureWindowsPath',
+            'open', 'read', 'read_text', 'read_bytes', 'text_encoding', 'TextIOWrapper', 'FileIO', 'getcwd', 'getcwdb',
+            '__new__', '__init__', '__fspath__', '__str__', '__getattribute__', '__del__',
+            '__class__', '__bases__', '__code__', '__defaults__', '__kwdefaults__'})
+
+    def pathlib_value(self, node, target, state):
+        """Keep exact native read_text results, without assigning file contents.
+
+        The ordinary taint facts still come from the evaluated path/operands.
+        This contract only describes the result's primitive type. Custom
+        path-like inputs, decoders, escaped receivers and replaced classes
+        retain opaque results rather than acquiring formatting authority.
+        """
+        name = (target if isinstance(target, str) else target.name
+                if isinstance(target, _BoundCallable) and target.namespace_proven else None)
+        constructor = name in _PATHLIB_CONSTRUCTORS
+        reader = _pathlib_contract(target) and name == _PATHLIB_HANDLE + '.read_text'
+        if not constructor and not reader:
+            return None
+        if (not self.pathlib_stable(node)
+                or isinstance(target, _BoundCallable) and (
+                    target.producer_unproved or target.references & state.mutated)
+                or any(isinstance(argument, ast.Starred) for argument in node.args)):
+            return None
+        for expression in (*node.args, *(keyword.value for keyword in node.keywords)):
+            self.require_value(self.expression_bindings.get(expression))
+            if (self.unproved_producer(self.expression_bindings.get(expression))
+                    or self.expression_references.get(expression, NO_REFERENCES) & state.mutated):
+                return None
+        if constructor:
+            if node.keywords or not all(self.native_string_binding(self.expression_bindings.get(argument))
+                                       for argument in node.args):
+                return None
+            return _BoundCallable(_PATHLIB_HANDLE, frozenset({node}),
+                join_facts(*(self.expression_facts.get(argument, CLEAN) for argument in node.args)),
+                True, receiver_binding=name)
+        parameters = ('encoding', 'errors')
+        if len(node.args) > len(parameters):
+            return None
+        supplied = dict(zip(parameters, node.args))
+        for keyword in node.keywords:
+            if keyword.arg not in {*parameters, 'newline'} or keyword.arg in supplied:
+                return None
+            supplied[keyword.arg] = keyword.value
+        allowed = {
+            'encoding': {None, 'utf-8', 'utf8', 'ascii', 'latin-1', 'latin1',
+                         'utf-16', 'utf-16-le', 'utf-16-be', 'utf-32', 'utf-32-le', 'utf-32-be'},
+            'errors': {None, 'strict', 'ignore', 'replace', 'surrogateescape', 'surrogatepass', 'backslashreplace'},
+            'newline': {None, '', '\n', '\r', '\r\n'},
+        }
+        for parameter, expression in supplied.items():
+            choices = _binding_choices(self.expression_bindings.get(expression))
+            if not choices or not all(
+                    isinstance(value, _LiteralString) and value.value in allowed[parameter]
+                    or isinstance(value, ast.Constant) and value.value is None
+                    for value in choices):
+                return None
+        return _GeneratorString()
+
     @staticmethod
     def unproved_producer(binding):
         return any(isinstance(value, _UnprovedProducer)
@@ -4193,12 +4298,12 @@ class _Flow:
                 value = _StdinCallableIterator(value.reader, value.eof_terminated, False)
             elif isinstance(value, _ByteBuffer):
                 value = _ByteBuffer(value.empty, False)
-            elif isinstance(value, str) and value in _STDIN_PARSER_CARRIERS | _TEXT_SOURCE_CARRIERS | {'range', 'builtins.range'}:
+            elif isinstance(value, str) and value in _STDIN_PARSER_CARRIERS | _TEXT_SOURCE_CARRIERS | _PATHLIB_CARRIERS | {'range', 'builtins.range'}:
                 value = _BoundCallable(value, NO_REFERENCES, namespace_proven=True,
                                        producer_unproved=True)
             elif isinstance(value, _BoundCallable) and (
                     value.receiver_binding is not None
-                    or value.name in _STDIN_PARSER_CARRIERS | _TEXT_SOURCE_CARRIERS | {'range', 'builtins.range'}):
+                    or value.name in _STDIN_PARSER_CARRIERS | _TEXT_SOURCE_CARRIERS | _PATHLIB_CARRIERS | {'range', 'builtins.range'}):
                 value = _BoundCallable(value.name, value.references, value.receiver, value.namespace_proven,
                                        True, self.without_format_authority(value.receiver_binding)
                                        if value.receiver_binding is not None else None)
@@ -9915,6 +10020,12 @@ class _Flow:
             raise AnalysisLimit('prepared HTTP request called as a function; analysis is incomplete')
         native_name = (target if isinstance(target, str) else target.name
                        if isinstance(target, _BoundCallable) and target.namespace_proven else None)
+        path_value = self.pathlib_value(node, target, state)
+        if path_value is not None:
+            self.expression_bindings[node] = path_value
+            self.expression_references[node] = frozenset({node})
+            self.possible_exception(state)
+            return join_facts(receiver, *arguments, *keywords.values())
         if native_name in {'range', 'builtins.range'}:
             return self.range_value(node, state, target, inputs)
         if (self.materialized_generator_depth and native_name in _STDIN_EAGER_PARSERS
@@ -10570,10 +10681,10 @@ class _Flow:
                 isinstance(value, (_LiteralString, _GeneratorString, _LiteralJoinInstance, _LiteralMethodInstance,
                                    _ArgumentVector, _LiteralMapping, _NativeSequence, _NativeRange, _CsvReader, _StdinCallableIterator, _ZipIterator, _ByteBuffer,
                                    _SymbolicValue, ast.Constant))
-                or isinstance(value, str) and value in _STDIN_PARSER_CARRIERS | _TEXT_SOURCE_CARRIERS | {'range', 'builtins.range'}
+                or isinstance(value, str) and value in _STDIN_PARSER_CARRIERS | _TEXT_SOURCE_CARRIERS | _PATHLIB_CARRIERS | {'range', 'builtins.range'}
                 or isinstance(value, _BoundCallable) and (
                     value.receiver_binding is not None
-                    or value.name in _STDIN_PARSER_CARRIERS | _TEXT_SOURCE_CARRIERS | {'range', 'builtins.range'})
+                    or value.name in _STDIN_PARSER_CARRIERS | _TEXT_SOURCE_CARRIERS | _PATHLIB_CARRIERS | {'range', 'builtins.range'})
                 for value in _binding_choices(summary.returned_binding) if not _http_contract(value)))
             if not format_frame_inert and isinstance(node, ast.Call):
                 format_frame_inert = (self.generator_predicate_frame(
@@ -10880,7 +10991,8 @@ class _Flow:
                     # must not relax pre-existing CSV/mapping escape checks.
                     escaping = _join_bindings(*(
                         choice for choice in _binding_choices(value)
-                        if not _http_contract(choice) and not isinstance(choice, _StdinCallableIterator)))
+                        if not _http_contract(choice) and not _pathlib_contract(choice)
+                        and not isinstance(choice, _StdinCallableIterator)))
                 self.escape_literal_mapping(escaping, self.expression_references.get(expression, NO_REFERENCES), state)
                 if {'functools', _PARTIAL_CHANGED_MODULE} & _binding_choices(value) and name not in {
                         'print', 'str', 'repr', 'bool', 'builtins.print', 'builtins.str', 'builtins.repr'}:
@@ -11117,7 +11229,7 @@ class _Flow:
             bases = _binding_choices(self.expression_bindings.get(node.value))
             if node.attr in {'join', 'strip', 'lstrip', 'rstrip', 'lower', 'upper',
                              'capitalize', 'casefold', 'swapcase', 'title', 'replace',
-                             'removeprefix', 'removesuffix', 'full_url', 'get_full_url'}:
+                             'removeprefix', 'removesuffix', 'full_url', 'get_full_url', 'read_text'}:
                 # A helper's symbolic receiver otherwise erases the scalar
                 # producer contract before its bound method is captured.
                 self.require_value(self.expression_bindings.get(node.value))
@@ -11142,6 +11254,12 @@ class _Flow:
                 function = base.function if isinstance(base, (_FunctionValue, _ClosureValue)) else base
                 native = (base if isinstance(base, str) else base.name
                           if isinstance(base, _BoundCallable) and base.namespace_proven else None)
+                if _pathlib_contract(base) and base.name == _PATHLIB_HANDLE and node.attr == 'read_text':
+                    if base.references & state.mutated:
+                        raise AnalysisLimit('pathlib receiver changed before reading; analysis is incomplete')
+                    candidates.append(_BoundCallable(_PATHLIB_HANDLE + '.read_text', base.references,
+                        base.receiver, True, base.producer_unproved, base.receiver_binding))
+                    continue
                 if (native in _URLLIB_APIS or native in _AIOHTTP_API_NAMES or native in _HTTPX_API_NAMES
                         or native in _URLLIB3_API_NAMES
                         or native in {'urllib', 'urllib.request', 'urllib.request.OpenerDirector'}) and node.attr in _HTTP_REFLECTIVE_MEMBERS:

@@ -10,6 +10,11 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Model verified native `pathlib.Path.read_text()` results as strings in Python
+  dataflow, including captured readers, `splitlines()`, and generator predicates.
+  Preserve operand taint across sink domains and reject primitive-result proofs
+  after reader, class, decoder, hook, namespace, or receiver mutation and escape.
+
 - Preserve native Python iterator callback context in LDAP and response-header
   analysis. Consuming `map`, `filter`, or `itertools.starmap` no longer raises an
   internal argument error; sink-specific escaping and unsupported callback

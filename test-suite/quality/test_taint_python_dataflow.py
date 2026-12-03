@@ -1432,6 +1432,81 @@ print(json.dumps(observed))
 
 
 class WhileIteratorTests(SourceTest):
+    def test_identity_comprehensions_keep_selected_slots_and_clean_length(self):
+        for name, predicate in (('takewhile', 'True'), ('dropwhile', 'False')):
+            for data, line in (('["fixed",input()]', 5), ('[input(),"fixed"]', 4)):
+                with self.subTest(name=name, data=data):
+                    findings = self.assert_rules('import itertools\n'
+                        f'rows=itertools.{name}(lambda row:{predicate},{data})\n'
+                        'values=[row for row in rows]\n'
+                        'cursor.execute(values[0])\ncursor.execute(values[1])\n'
+                        'cursor.execute(len(values))\n', 'sql')
+                    self.assertEqual([finding['line'] for finding in findings], [line])
+
+    def test_drop_consumes_guaranteed_prefix_before_widening_callback_effects(self):
+        prefix = ('import itertools,sys\nvalue=next(itertools.chain([input()]))\n'
+                  'def clear(row):\n global value\n'
+                  ' value="fixed"\n return True\n')
+        for child in ('itertools.chain(["first"],sys.stdin)',
+                      'itertools.chain.from_iterable((["first"],sys.stdin))',
+                      'itertools.islice(itertools.chain(["skip","first"],sys.stdin),1,None)'):
+            for consumer in ('next(rows,"fixed")', 'list(rows)', '[row for row in rows]'):
+                with self.subTest(child=child, consumer=consumer):
+                    self.assert_rules(prefix + f'rows=itertools.dropwhile(clear,{child})\n'
+                                      + consumer + '\ncursor.execute(value)\n')
+        self.assert_rules(prefix
+            + 'rows=itertools.dropwhile(clear,sys.stdin)\n'
+            'next(rows,"fixed")\ncursor.execute(value)\n', 'sql')
+        self.assert_rules(prefix.replace('value="fixed"', 'value=row')
+            + 'rows=itertools.dropwhile(clear,itertools.chain(["first"],sys.stdin))\n'
+            'next(rows,"fixed")\ncursor.execute(value)\n', 'sql')
+        self.assert_rules('import itertools,sys\nvalue="fixed"\ndef remember(row):\n'
+            ' global value\n value=row\n return True\n'
+            'rows=itertools.dropwhile(remember,itertools.chain([input()],sys.stdin))\n'
+            'next(rows,"fixed")\ncursor.execute(value)\n', 'sql')
+        for initial in ('input()', 'sys.stdin.readline()'):
+            with self.subTest(initial=initial), self.assertRaisesRegex(taint_py.AnalysisLimit, 'callback frame'):
+                self.scan(prefix.replace('next(itertools.chain([input()]))', initial)
+                    + 'rows=itertools.dropwhile(clear,itertools.chain(["first"],sys.stdin))\n'
+                    'next(rows,"fixed")\ncursor.execute(value)\n')
+
+    def test_native_cpython_prefix_effects_and_comprehension_slots(self):
+        source = '''
+import io,itertools
+for adapter,predicate in ((itertools.takewhile,lambda row:True),
+                          (itertools.dropwhile,lambda row:False)):
+    for items in (['fixed','payload'],['payload','fixed']):
+        values=[row for row in adapter(predicate,items)]
+        assert values == items and len(values) == 2
+for tail in ('','payload\\n'):
+    for factory in (lambda stream:itertools.chain(['first'],stream),
+                    lambda stream:itertools.chain.from_iterable((['first'],stream)),
+                    lambda stream:itertools.islice(itertools.chain(['skip','first'],stream),1,None)):
+        for consume in (lambda rows:next(rows,'fixed'),list,lambda rows:[row for row in rows]):
+            value='payload'
+            def clear(row):
+                global value
+                value='fixed'
+                return True
+            consume(itertools.dropwhile(clear,factory(io.StringIO(tail))))
+            assert value == 'fixed'
+    value='payload'
+    list(itertools.dropwhile(clear,io.StringIO(tail)))
+    assert value == ('fixed' if tail else 'payload')
+    value='fixed'
+    def remember(row):
+        global value
+        value=row
+        return True
+    list(itertools.dropwhile(remember,itertools.chain(['payload'],io.StringIO(tail))))
+    assert value == (tail if tail else 'payload')
+print('native prefix and slot oracles passed')
+'''
+        result = subprocess.run([sys.executable, '-c', textwrap.dedent(source)],
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'native prefix and slot oracles passed')
+
     def test_selected_stdin_retains_original_source_in_every_sink_domain(self):
         for name, predicate in (('takewhile', 'True'), ('dropwhile', 'False')):
             for stream, convert in (('sys.stdin', ''), ('sys.__stdin__', '')):
@@ -4170,6 +4245,39 @@ class RunnerIntegrationTests(unittest.TestCase):
                 self.assertIn(partial_label, json.dumps(invocation))
         self.assertEqual(sites, expected, report)
         return report
+
+    def test_while_precision_module_and_runner_keep_exact_sites_and_partial_findings(self):
+        cases = (
+            ('take-slots', 'import itertools\n'
+             'rows=itertools.takewhile(lambda row:True,["fixed",input()])\n'
+             'values=[row for row in rows]\ncursor.execute(values[0])\n'
+             'cursor.execute(values[1])\ncursor.execute(len(values))\n', [(5, 1)], False),
+            ('drop-slots', 'import itertools\n'
+             'rows=itertools.dropwhile(lambda row:False,[input(),"fixed"])\n'
+             'values=[row for row in rows]\ncursor.execute(values[0])\n'
+             'cursor.execute(values[1])\ncursor.execute(len(values))\n', [(4, 1)], False),
+            ('clear-prefix', 'import itertools,sys\nvalue=next(itertools.chain([input()]))\n'
+             'def clear(row):\n global value\n value="fixed"\n return True\n'
+             'rows=itertools.dropwhile(clear,itertools.chain(["first"],sys.stdin))\n'
+             'next(rows,"fixed")\ncursor.execute(value)\n', [], False),
+            ('partial', 'import itertools\ncursor.execute(input())\n'
+             'rows=itertools.takewhile(opaque,[input()])\n'
+             'values=[row for row in rows]\n', [(2, 1)], True),
+        )
+        artifacts = ROOT / 'test-suite/artifacts/python-while-precision-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='formats-', dir=artifacts))
+        for name, source, expected, partial in cases:
+            project = scratch / name
+            project.mkdir()
+            target = project / 'view.py'
+            target.write_text(source, encoding='utf-8')
+            (project / 'unselected.py').write_text('cursor.execute(input())\n', encoding='utf-8')
+            for meta in (False, True):
+                for output in ('json', 'sarif'):
+                    with self.subTest(case=name, meta=meta, output=output):
+                        self.zip_public_report(target, project / f'{meta}-{output}', meta=meta,
+                            output=output, expected=expected, partial=partial, partial_label='while')
 
     def test_while_adapters_module_and_runner_keep_sites_and_partial_findings(self):
         cases = (

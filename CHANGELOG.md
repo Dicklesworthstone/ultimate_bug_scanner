@@ -10,6 +10,12 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Preserve per-element Python taint through finite identity comprehensions over
+  native `itertools.takewhile()` and `dropwhile()`, keeping clean siblings and
+  collection lengths clean. Execute guaranteed finite input prefixes before
+  widening `dropwhile()` callback effects over an unbounded stream, so definite
+  cleanup is preserved without losing dirty-prefix or possibly empty input paths.
+
 - Preserve JavaScript taint when native `Object.assign()` writes can fail on
   frozen, sealed, nonextensible, or readonly targets. Retain aliases, argument
   effects, and partial copies observed by catch blocks, and mark unsupported

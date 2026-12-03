@@ -6732,9 +6732,12 @@ class _Flow:
             if phase < 0:
                 exhausted.append(current)
                 continue
-            if kind == 'dropwhile' and phase == 0 and iterator.repeating:
+            if (kind == 'dropwhile' and phase == 0 and iterator.repeating
+                    and not self.native_prefix(iterator.inputs[0], current)):
                 # Rejected unbounded input can repeat callback writes. Widen
                 # its native state to a fixed point without inventing output.
+                # A guaranteed finite prefix runs first: joining its entry
+                # would restore values that its callback definitely replaced.
                 joined = _join_states(repeated, current)
                 if joined == repeated:
                     continue
@@ -12176,7 +12179,8 @@ class _Flow:
                 and not first.is_async and not first.ifs
                 and isinstance(first.target, ast.Name) and isinstance(node.elt, ast.Name)
                 and node.elt.id == first.target.id and choices
-                and all(isinstance(value, _ZipIterator) and value.native_kind == 'filter'
+                and all(isinstance(value, _ZipIterator)
+                        and value.native_kind in {'filter', 'takewhile', 'dropwhile'}
                         and not value.repeating for value in choices)):
             # This identity comprehension copies only primitive selected
             # elements; its iteration target never escapes the local scope.

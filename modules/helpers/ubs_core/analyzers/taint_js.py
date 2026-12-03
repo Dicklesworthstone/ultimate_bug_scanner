@@ -48,8 +48,10 @@ _OPAQUE_CALLABLE = ('builtin', 'opaque-callable')
 _ARRAY_FROM = ('builtin', 'Array.from')
 _ARRAY_AT = ('builtin', 'Array.prototype.at')
 _ARRAY_FILL = ('builtin', 'Array.prototype.fill')
-_OBJECT_PROJECTION_NAMES = ('keys', 'values', 'entries')
+_OBJECT_PROJECTION_NAMES = ('keys', 'values', 'entries', 'fromEntries')
 _OBJECT_PROJECTIONS = {('builtin', 'Object.' + name): name for name in _OBJECT_PROJECTION_NAMES}
+_INHERIT_KEY = object()
+_KEY_UPDATE = re.compile(r'(?:\+\+|--|(?:\*\*|<<|>>>|>>|\|\||&&|\?\?|[-+*/%&|^])=|(?<![=<>!])=(?!=|>)|\bdelete\b)')
 
 
 def _collapsed(ref):
@@ -496,7 +498,8 @@ class _Fact(frozenset):
     can refer to it before a later property write introduces any source.
     """
 
-    def __new__(cls, traces=(), refs=(), *, absent=False, non_array=None, scalar_alternative=None):
+    def __new__(cls, traces=(), refs=(), *, absent=False, non_array=None, scalar_alternative=None,
+                key_value=_INHERIT_KEY):
         value = super().__new__(cls, traces)
         object.__setattr__(value, 'refs', frozenset(refs))
         object.__setattr__(value, 'absent', absent)
@@ -504,6 +507,11 @@ class _Fact(frozenset):
                            if non_array is None else non_array)
         object.__setattr__(value, 'scalar_alternative', getattr(traces, 'scalar_alternative', False)
                            if scalar_alternative is None else scalar_alternative)
+        # A finite literal property-key proof is independent of taint and heap
+        # identity. Generic expressions erase it when they materialize facts;
+        # aliases and selected heap slots keep it without rereading old source.
+        object.__setattr__(value, 'key_value', getattr(traces, 'key_value', None)
+                           if key_value is _INHERIT_KEY else key_value)
         return value
 
     def __setattr__(self, name, value):
@@ -517,15 +525,16 @@ class _Fact(frozenset):
                 and self.refs == getattr(other, 'refs', frozenset())
                 and self.absent == getattr(other, 'absent', False)
                 and self.non_array == getattr(other, 'non_array', False)
-                and self.scalar_alternative == getattr(other, 'scalar_alternative', False))
+                and self.scalar_alternative == getattr(other, 'scalar_alternative', False)
+                and self.key_value == getattr(other, 'key_value', None))
 
     def __ne__(self, other):
         return not self == other
 
     def __hash__(self):
         # Retain the frozenset hash for ordinary scalar facts.
-        return (hash((frozenset(self), self.refs, self.absent, self.non_array, self.scalar_alternative))
-                if self.refs or self.absent or self.non_array or self.scalar_alternative
+        return (hash((frozenset(self), self.refs, self.absent, self.non_array, self.scalar_alternative, self.key_value))
+                if self.refs or self.absent or self.non_array or self.scalar_alternative or self.key_value is not None
                 else frozenset.__hash__(self))
 
 
@@ -665,7 +674,10 @@ def _join(*facts):
     return _Fact(traces.values(), frozenset().union(*(_refs(fact) for fact in nonempty)),
                  absent=any(getattr(fact, 'absent', False) for fact in nonempty),
                  non_array=all(getattr(fact, 'non_array', False) for fact in nonempty),
-                 scalar_alternative=any(getattr(fact, 'scalar_alternative', False) for fact in nonempty))
+                 scalar_alternative=any(getattr(fact, 'scalar_alternative', False) for fact in nonempty),
+                 key_value=(getattr(first, 'key_value', None) if all(
+                     getattr(fact, 'key_value', None) == getattr(first, 'key_value', None) for fact in nonempty)
+                     else None))
 
 
 def _step(fact, name):
@@ -677,7 +689,8 @@ def _step(fact, name):
         traces.append(_Trace(trace.origin, path, trace.sql_state))
     return _Fact(traces, _refs(fact), absent=getattr(fact, 'absent', False),
                  non_array=getattr(fact, 'non_array', False),
-                 scalar_alternative=getattr(fact, 'scalar_alternative', False))
+                 scalar_alternative=getattr(fact, 'scalar_alternative', False),
+                 key_value=getattr(fact, 'key_value', None))
 
 
 def _alternatives(*facts):
@@ -691,6 +704,9 @@ def _alternatives(*facts):
     # finite uncertainty outside both source provenance and heap references.
     return _Fact(result, _refs(result), absent=getattr(result, 'absent', False),
                  non_array=bool(facts) and all(getattr(fact, 'non_array', False) for fact in facts),
+                 key_value=(getattr(facts[0], 'key_value', None) if facts and all(
+                     getattr(fact, 'key_value', None) == getattr(facts[0], 'key_value', None) for fact in facts)
+                     else None),
                  scalar_alternative=(getattr(result, 'scalar_alternative', False)
                      or bool(_refs(result)) and any(not _refs(fact) and not getattr(fact, 'absent', False)
                                                    for fact in facts)))
@@ -704,7 +720,8 @@ def _sql_transfer(fact, state):
                          'opaque' if state == 'opaque' or trace.sql_state == 'opaque' else state)
                   for trace in fact), _refs(fact), absent=getattr(fact, 'absent', False),
                  non_array=getattr(fact, 'non_array', False),
-                 scalar_alternative=getattr(fact, 'scalar_alternative', False))
+                 scalar_alternative=getattr(fact, 'scalar_alternative', False),
+                 key_value=getattr(fact, 'key_value', None))
 
 
 class _State(dict):
@@ -1583,6 +1600,31 @@ class _Flow:
             return None
         selectors, cursor = self.selectors(start + root.end(), end)
         return root.group(), selectors, cursor
+
+    def grouped_access(self, start, end):
+        """Retain reference identity through grouping and following selectors."""
+        code, openings, cursor = self.scope.code, [], start
+        while code[cursor:cursor + 1] == '(' and self.engine.text[cursor:cursor + 1] == '(':
+            closing = self.pairs.get(cursor)
+            if closing is None or closing >= end:
+                return None
+            self.engine.budget.spend()
+            openings.append(closing)
+            cursor += 1
+            while cursor < end and code[cursor].isspace():
+                cursor += 1
+        parsed = self.access(cursor, end)
+        if parsed is None:
+            return None
+        root, selectors, cursor = parsed
+        for closing in reversed(openings):
+            while cursor < end and code[cursor].isspace():
+                cursor += 1
+            if cursor != closing:
+                return None
+            following, cursor = self.selectors(closing + 1, end)
+            selectors.extend(following)
+        return root, selectors, cursor
 
     def selectors(self, cursor, end, stop_at_call=False):
         code, text = self.scope.code, self.engine.text
@@ -3906,18 +3948,27 @@ class _Flow:
                               for key in (method, None, '__proto__', *_HEAP_METADATA)))
         return ('array-fill-' + method if proven else 'array-fill-unknown'), receiver, method
 
-    def array_postfix(self, fact, cursor, end, state):
+    def array_postfix(self, fact, cursor, end, state, *, update_prefix=False):
         """Retain evaluated receivers through native array calls and selectors."""
         code = self.scope.code
         while cursor < end:
             selectors, selected_end = self.selectors(cursor, end, stop_at_call=True)
+            receiver = None
             for key, computed in selectors:
                 selected = self.value(*computed, state) if computed is not None else frozenset()
                 unknown = not _refs(fact) or bool(frozenset(fact))
+                receiver = fact
                 fact = self.property(fact, key, state)
                 if unknown:
                     fact = _join(fact, selected)
             cursor = selected_end
+            if (self.engine.has_property_key_updates and receiver is not None
+                    and (_KEY_UPDATE.match(code[cursor:end].lstrip())
+                         or update_prefix and not code[cursor:end].strip(' \t\r\n;'))
+                    and (getattr(fact, 'key_value', None) is not None or key is None)):
+                # The receiver has already run exactly once. Keep its actual
+                # identity when a following update invalidates a scalar key.
+                self.write_property(receiver, key, _Fact(fact, _refs(fact), key_value=None), state)
             if _ARRAY_FILL in _refs(fact):
                 borrowed = re.match(r'\s*\.\s*(call|apply|bind)\s*\(', code[cursor:end])
                 if borrowed is not None:
@@ -3961,6 +4012,8 @@ class _Flow:
 
     def object_projection(self, method, prepared, state, location):
         """Copy finite own properties, retaining value aliases and clean keys."""
+        if method == 'fromEntries':
+            return self.object_from_entries(prepared, state, location)
         actual, uncertain, _missing, kinds = prepared
         if uncertain is not None:
             self.incomplete.add(f'Object.{method} requires known argument positions')
@@ -4008,12 +4061,99 @@ class _Flow:
         for parent, keys in orders.items():
             branch, items = state.copy(), []
             for index, key in enumerate(keys):
-                value = frozenset() if method == 'keys' else branch.heap[parent][key]
+                name = (_Fact(non_array=True, key_value=key) if self.engine.tracks_property_keys
+                        else frozenset())
+                value = name if method == 'keys' else branch.heap[parent][key]
                 if method == 'entries':
-                    value = install((self.scope, location, 'object-entry', index), [frozenset(), value], branch)
+                    value = install((self.scope, location, 'object-entry', index), [name, value], branch)
                 items.append(value)
             install(result, items, branch)
             branches.append(branch)
+        self.replace_state(state, _join_states(*branches))
+        return _Fact(refs=(result,))
+
+    def object_from_entries(self, prepared, state, location):
+        """Construct an ordinary object from finite, proven native entries.
+
+        Entry reads use the current heap, including key reassignments and
+        shallow aliases. Literal key proofs never come from allocation source
+        text, which can be stale after a helper or later argument writes.
+        """
+        actual, uncertain, _missing, kinds = prepared
+        if uncertain is not None:
+            self.incomplete.add('Object.fromEntries requires known argument positions')
+            return self.materialize(_join(*(value for value, _ in actual)), state)
+        if not actual or kinds.get(0) in {'null', 'undefined'} or re.match(r'new\s+', self.engine.text[location:]):
+            self.throws.append((frozenset(), state.copy()))
+            raise _NoNormalCompletion
+        source = actual[0][0]
+        refs = _refs(source)
+        if (not refs or frozenset(source) or getattr(source, 'absent', False)
+                or getattr(source, 'scalar_alternative', False)
+                or any(state.array_lengths.get(ref) is None for ref in refs)
+                or not self.ordinary_spread_iterator(refs, state)):
+            self.incomplete.add('Object.fromEntries requires a finite ordinary native iterable')
+            return self.materialize(source, state)
+        result = (self.scope, location, 'object-from-entries')
+        branches = []
+        for parent in refs:
+            branch, slots, order, throws = state.copy(), {}, [], False
+            length = branch.array_lengths[parent]
+            self.engine.budget.spend(1 + length)
+            for index in range(length):
+                entry = branch.heap[parent].get(str(index), _ABSENT)
+                entries = _refs(entry)
+                if not entries and (entry is _ABSENT or getattr(entry, 'non_array', False)):
+                    # Iterator holes yield undefined; primitive entries throw
+                    # before any result object can escape the native call.
+                    self.throws.append((frozenset(), branch.copy()))
+                    throws = True
+                    break
+                if (not entries or frozenset(entry) or getattr(entry, 'absent', False)
+                        or getattr(entry, 'scalar_alternative', False)
+                        or any(ref[0] == 'builtin' or _function_scope(ref) is not None for ref in entries)
+                        or any(_OPAQUE_CALLABLE in _refs(branch.heap[ref].get(key, _ABSENT))
+                               for ref in entries for key in ('0', '1'))
+                        or not self.ordinary_spread_iterator(entries, branch)):
+                    self.incomplete.add('Object.fromEntries entry reads require ordinary object properties')
+                    return self.materialize(source, state)
+                keys, values = [], []
+                for ref in entries:
+                    self.engine.budget.spend(1 + len(branch.heap[ref]))
+                    key = branch.heap[ref].get('0', _ABSENT)
+                    key_value = 'undefined' if key is _ABSENT else getattr(key, 'key_value', None)
+                    if (key_value is None or key_value == '__proto__' or frozenset(key) or _refs(key)
+                            or getattr(key, 'absent', False) and key is not _ABSENT):
+                        self.incomplete.add('Object.fromEntries key requires a known primitive property value')
+                        return self.materialize(source, state)
+                    keys.append(key_value)
+                    value = branch.heap[ref].get('1', _ABSENT)
+                    values.append(frozenset() if value is _ABSENT else value)
+                if len(set(keys)) != 1:
+                    self.incomplete.add('Object.fromEntries entry alternatives require an unambiguous key')
+                    return self.materialize(source, state)
+                key = keys[0]
+                value = _alternatives(*values)
+                # CreateDataProperty creates an own slot even for undefined;
+                # duplicate keys replace values without changing insertion order.
+                slots[key] = _Fact(value, _refs(value), absent=False)
+                if self.array_index(key) is None and key not in order:
+                    order.append(key)
+            if throws:
+                continue
+            previous = branch.heap.get(result)
+            own_order = tuple(order)
+            if previous is not None:
+                slots = {key: _alternatives(previous.get(key, _ABSENT), slots.get(key, _ABSENT))
+                         for key in previous.keys() | slots.keys()}
+                branch.weak_refs.add(result)
+                if branch.own_orders.get(result) != own_order:
+                    own_order = None
+            branch.heap[result] = slots
+            branch.own_orders[result] = own_order
+            branches.append(branch)
+        if not branches:
+            raise _NoNormalCompletion
         self.replace_state(state, _join_states(*branches))
         return _Fact(refs=(result,))
 
@@ -5052,7 +5192,8 @@ class _Flow:
         # Default initializers run against the caller's heap. Their returned,
         # thrown and captured-write values can carry real object identities,
         # unlike the already-materialized ordinary scalar summaries.
-        result = _Fact(refs=_refs(fact))
+        result = _Fact(refs=_refs(fact), non_array=getattr(fact, 'non_array', False),
+                       key_value=getattr(fact, 'key_value', None))
         for trace in fact:
             if trace.origin[0] == 'capture':
                 incoming = _cell_value(trace.origin[1], state)
@@ -5080,7 +5221,7 @@ class _Flow:
         text = self.engine.text
         while start < end and text[start].isspace():
             start += 1
-        while end > start and text[end - 1].isspace():
+        while end > start and (text[end - 1].isspace() or text[end - 1] == ';'):
             end -= 1
         while text[start:start + 1] == '(' and self.pairs.get(start) == end - 1:
             start, end = start + 1, end - 1
@@ -5092,8 +5233,74 @@ class _Flow:
         if (re.fullmatch(r'''(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')''', raw, re.S)
                 or re.fullmatch(r'(?:true|false|null|[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?n?)', raw)
                 or raw == 'undefined' and self.global_undefined(start)):
-            return _Fact(value, _refs(value), absent=getattr(value, 'absent', False), non_array=True)
+            key = None
+            if self.engine.tracks_property_keys:
+                if (len(raw) >= 2 and raw[0] in '\'"' and raw[-1] == raw[0]
+                        and '\\' not in raw[1:-1] and len(raw) <= 1026):
+                    key = raw[1:-1]
+                elif raw in {'true', 'false', 'null', 'undefined'}:
+                    key = raw
+                elif (len(raw) <= 17 and re.fullmatch(r'[+-]?(?:0|[1-9][0-9]*)', raw)
+                      and abs(int(raw)) <= 9007199254740991):
+                    key = str(int(raw))
+            return _Fact(value, _refs(value), absent=getattr(value, 'absent', False), non_array=True,
+                         key_value=key)
         return value
+
+    def invalidate_property_key_updates(self, start, end, state):
+        """Unsupported updates cannot retain an old literal property-key proof.
+
+        These operators do not introduce new taint origins, but their exact
+        scalar result is outside the finite key domain. Keep the existing
+        provenance while invalidating a selected binding or live heap slot.
+        """
+        if not self.engine.has_property_key_updates:
+            return
+        code = self.scope.code
+        if _KEY_UPDATE.search(code[start:end]) is None:
+            return
+        consumed = start
+        for match in re.finditer(r'(?<![\w$.])[A-Za-z_$][\w$]*', code[start:end]):
+            position = start + match.start()
+            if position < consumed:
+                continue
+            # A reference can group either the whole target or a receiver:
+            # (key)++, ++((entry))[0], and (holder.entry)[0] *= 2 all write
+            # through the same binding/slot as their ungrouped spelling.
+            opening = position
+            while opening > start:
+                before = opening - 1
+                while before >= start and code[before].isspace():
+                    before -= 1
+                if before < start or code[before] != '(' or self.engine.text[before] != '(':
+                    break
+                previous = before - 1
+                while previous >= start and code[previous].isspace():
+                    previous -= 1
+                if previous >= start and (code[previous].isalnum() or code[previous] in '_$)]'):
+                    break  # A call's arguments do not identify its returned receiver.
+                opening = before
+            access = self.grouped_access(opening, end)
+            if access is None:
+                opening, access = position, self.access(position, end)
+            if access is None:
+                continue
+            root, selectors, cursor = access
+            suffix = code[cursor:end].lstrip()
+            prefix = code[start:opening].rstrip()
+            deletion = bool(selectors) and re.search(r'\bdelete$', prefix)
+            if not _KEY_UPDATE.match(suffix) and not prefix.endswith(('++', '--')) and not deletion:
+                continue
+            consumed = cursor
+            self.engine.budget.spend()
+            prior = self.read_access(access, state, evaluate_keys=False)
+            if selectors:
+                receiver = self.read_access((root, selectors[:-1], cursor), state, evaluate_keys=False)
+                key = selectors[-1][0]
+                if getattr(prior, 'key_value', None) is not None or key is None:
+                    self.write_property(receiver, key, _Fact(prior, _refs(prior), key_value=None), state)
+            elif getattr(prior, 'key_value', None) is not None:
+                self.assign(root, _Fact(prior, _refs(prior), key_value=None), state, position)
 
     def value_expression(self, start, end, state):
         self.engine.budget.spend()
@@ -5137,7 +5344,7 @@ class _Flow:
             return value
         deletion = re.match(r'delete\b\s*', code[start:end])
         if deletion is not None:
-            target = self.access(start + deletion.end(), end)
+            target = self.grouped_access(start + deletion.end(), end)
             if target is not None and target[1] and target[2] == end:
                 receiver = self.read_access((target[0], target[1][:-1], target[2]), state)
                 key, computed = target[1][-1]
@@ -5185,7 +5392,7 @@ class _Flow:
                 return fact
             if closing == end - 1:
                 return self.allocate(start, end, state)
-        access = self.access(start, end)
+        access = self.grouped_access(start, end)
         assignment = (re.match(r'\s*(=(?!=|>)|\+=|\|\|=|&&=|\?\?=)\s*', code[access[2]:end])
                       if access else None)
         call_reference = None
@@ -5196,7 +5403,8 @@ class _Flow:
                 access = ('', (), operator_start)
                 assignment = re.match(r'(=(?!=|>)|\+=|\|\|=|&&=|\?\?=)\s*', code[operator_start:end])
         if assignment:
-            target = re.sub(r'\s+', '', text[start:access[2]])
+            target = (access[0] if call_reference is None and not access[1]
+                      else re.sub(r'\s+', '', text[start:access[2]]))
             rhs = access[2] + assignment.end(1)
             while rhs < end and code[rhs].isspace():
                 if any(child.start == rhs for child in self.scope.children):
@@ -5223,15 +5431,19 @@ class _Flow:
                 # The receiver and computed key are evaluated once, before
                 # the split. A RHS write, call or throw belongs only to the
                 # taken branch; the bypass store must remain reachable.
-                fact, evaluated = self.branch_value(rhs, end, state.copy())
+                fact, evaluated = self.branch_value(rhs, right, state.copy())
                 if evaluated is None:
                     return old
             else:
                 old = self.materialize(old, state)
                 evaluated = state
-                fact = self.value(rhs, end, evaluated)
+                # The lexical mask replaces a quoted literal's tail with
+                # whitespace. Keep its original extent when evaluating the
+                # RHS so a later key mutation does not become a lone quote.
+                fact = self.value(rhs, right, evaluated)
             if assignment.group(1) == '+=':
-                fact = _join(old, fact)
+                joined = _join(old, fact)
+                fact = _Fact(joined, _refs(joined), key_value=None)
             if receiver is not None and _refs(receiver):
                 self.write_property(receiver, key, _step(fact, target), evaluated)
                 if key == 'length' and assignment.group(1) == '=':
@@ -5251,7 +5463,7 @@ class _Flow:
                                     evaluated.heap[ref].pop(slot)
             else:
                 self.assign(target, fact, evaluated, start, self.callable(rhs, end, evaluated),
-                            self.binding_input(rhs, end, evaluated) if assignment.group(1) == '=' else None)
+                            self.binding_input(rhs, right, evaluated) if assignment.group(1) == '=' else None)
             for location, expr_start, rule, label in self.engine.write_sinks:
                 if (rule == self.rule and start <= location < expr_start <= rhs
                         and not code[expr_start:rhs].strip()):
@@ -5312,6 +5524,7 @@ class _Flow:
             merged = _join_states(state, branch)
             self.replace_state(state, merged)
             return _alternatives(left, right)
+        self.invalidate_property_key_updates(start, end, state)
         remainder = list(code[start:end])
         source_remainder = list(text[start:end])
         for child in self.scope.children:
@@ -5320,6 +5533,7 @@ class _Flow:
                 source_remainder[left - start:right - start] = [' '] * (right - left)
         facts = []
         sole_local_call = False
+        saw_call = False
         call_pattern = re.compile(r'(?<![\w$])(?:new\s+)?([A-Za-z_$][\w$]*'
                                   r'(?:(?:\s*\.\s*[A-Za-z_$][\w$]*)|(?:\s*\[[^\]\n;]*\]))*)\s*\(')
         call_code, call_offset = ((code.masked, code.offset) if isinstance(code, _ComponentCode)
@@ -5345,6 +5559,7 @@ class _Flow:
             if closing is None or closing >= end:
                 cursor = match_end
                 continue
+            saw_call = True
             if cursor < match_start:
                 facts.append(self.operand_snapshot(cursor, match_start, state))
                 remainder[cursor - start:match_start - start] = [' '] * (match_start - cursor)
@@ -5597,7 +5812,12 @@ class _Flow:
                 self.throws.append((self.materialize(_join(*argument_facts), state), state.copy()))
             self.sql_call_proof(match_start, closing + 1, proof_role, proof_value, state)
             call_fact, postfix_end = self.sql_postfix(call_fact, closing + 1, end, state)
-            call_fact, postfix_end = self.array_postfix(call_fact, postfix_end, end, state)
+            key_update_prefix = (self.engine.has_property_key_updates
+                                 and code[start:match_start].rstrip().endswith(('++', '--')))
+            if key_update_prefix:
+                self.incomplete.add('Object.fromEntries key mutation in a complex call expression is incomplete')
+            call_fact, postfix_end = self.array_postfix(call_fact, postfix_end, end, state,
+                                                       update_prefix=key_update_prefix)
             selectors, call_end = self.selectors(postfix_end, end, stop_at_call=True)
             for key, computed in selectors:
                 selected = self.value(*computed, state) if computed is not None else frozenset()
@@ -5611,6 +5831,8 @@ class _Flow:
             source_remainder[match_start - start:call_end - start] = [' '] * (call_end - match_start)
             cursor = call_end
         remaining = ''.join(remainder)
+        if self.engine.has_property_key_updates and saw_call and _KEY_UPDATE.search(remaining):
+            self.incomplete.add('Object.fromEntries key mutation in a complex call expression is incomplete')
         for source, _ in assignment_sources(''.join(source_remainder)):
             facts.append(frozenset({_Trace(('source', source), (source,))}))
         consumed = 0
@@ -5693,7 +5915,8 @@ class _Flow:
             name = compound.group(1)
             old = self.materialize(self.reference(name, state), state)
             fact = self.value(offset + compound.start(3), end, state)
-            self.assign(name, _join(old, fact), state, start)
+            joined = _join(old, fact)
+            self.assign(name, _Fact(joined, _refs(joined), key_value=None), state, start)
             return state
         declaration = None
         for pattern in (DESTRUCT_OBJECT, DESTRUCT_ARRAY, ASSIGN_DECL, ASSIGN_SIMPLE):
@@ -6230,6 +6453,8 @@ class _Engine:
             text, code = ''.join(chunks), ''.join(masks)
         self.text, self.code = text, code
         self.has_object_projections = any(name in text for name in _OBJECT_PROJECTION_NAMES)
+        self.tracks_property_keys = 'fromEntries' in text
+        self.has_property_key_updates = self.tracks_property_keys and _KEY_UPDATE.search(code) is not None
         # Allocation-site contexts are finite but their heap shapes can grow
         # exponentially through a small chain of binary factories. Count the
         # actual copied/traversed facts as well as transfers. Larger selected
@@ -6713,6 +6938,8 @@ class _Engine:
         # allocates objects. Only objects the callee receives or captures need
         # a separate heap context; unrelated caller cells cannot affect it.
         return (callee in self.heap_scopes
+                or self.tracks_property_keys and any(getattr(fact, 'key_value', None) is not None
+                    for fact in (*bound.values(), *(_cell_value(key, state) for key in self.capture_keys[callee])))
                 or any(_refs(fact) for fact in bound.values())
                 # Unassigned formals live in the visible-name map. Use the
                 # same lexical lookup as heap_input so a nested setter or
@@ -7225,8 +7452,15 @@ class _Engine:
                         {key: flow.materialize(value, thrown)
                          for key, value in thrown.cells.items()
                          if key[0] is not scope})
-        return (_join(*(flow.materialize(value, store)
-                       for value, store in flow.returns)), flow.effects,
+        returned = _join(*(flow.materialize(value, store) for value, store in flow.returns))
+        if self.tracks_property_keys:
+            # Scalar summaries may certify a literal only when every normal
+            # completion returns that same key. A fallthrough returns undefined.
+            choices = [value for value, _ in flow.returns]
+            key = getattr(choices[0], 'key_value', None) if choices and final is None else None
+            if key is not None and all(getattr(value, 'key_value', None) == key for value in choices):
+                returned = _Fact(returned, non_array=True, key_value=key)
+        return (returned, flow.effects,
                 {key: flow.materialize(value, final_store) for key, value in writes.items()},
                 joined is not None, throw_value, throw_writes, frozenset(flow.incomplete))
 

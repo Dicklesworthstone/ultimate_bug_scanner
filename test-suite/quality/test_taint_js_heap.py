@@ -5719,6 +5719,259 @@ class HeapTaintTests(unittest.TestCase):
                                                 cache=True, partial_reason='Object.values')
                 self.assertEqual(report['profile']['cache_hits'], cache_hits, report)
 
+    def test_object_from_entries_preserves_shallow_aliases_in_both_directions(self):
+        for write, read in (('out.item', 'box'), ('box', 'out.item')):
+            source = ('const box={html:"safe"};\n'
+                      'const out=Object.fromEntries([["item",box]]);\n'
+                      f'{write}.html=req.query.html;\nres.send({read}.html);')
+            with self.subTest(write=write):
+                findings = self.scan_sort(source, 'xss')
+                self.assertEqual(findings[0]['line'], 4)
+                self.assert_runtime_sends(source, ['review-input'])
+
+    def test_object_from_entries_duplicate_keys_and_siblings_are_precise(self):
+        source = ('const out=Object.fromEntries([["dirty",req.query.html],'
+                  '["safe","fixed"],["replace",req.query.html],["replace","clean"]]); '
+                  'res.send(out.safe); res.send(out.replace); res.send(out.dirty); '
+                  'out.dirty="fixed"; res.send(out.dirty);')
+        self.scan_sort(source, 'xss')
+        self.assert_runtime_sends(source, ['fixed', 'clean', 'review-input', 'fixed'])
+
+    def test_object_from_entries_reads_live_key_and_value_slots(self):
+        source = ('const entry=["old","fixed"]; const entries=[entry]; '
+                  'entry[0]="new"; entry[1]=req.query.html; '
+                  'const out=Object.fromEntries(entries); res.send(out.old); res.send(out.new);')
+        self.scan_sort(source, 'xss')
+        self.assert_runtime_sends(source, [None, 'review-input'])
+        source = ('const entry=["old",req.query.html]; '
+                  'const out=Object.fromEntries([entry],entry[0]="new"); '
+                  'res.send(out.old); res.send(out.new);')
+        self.scan_sort(source, 'xss')
+        self.assert_runtime_sends(source, [None, 'review-input'])
+
+    def test_object_from_entries_exact_keys_survive_aliases_helpers_and_data_objects(self):
+        for key in ('"item"', 'key', 'keyOf()', 'holder.key'):
+            source = ('const key="item"; const holder={key}; function keyOf(){return "item";} '
+                      'function make(entries){return Object.fromEntries(entries);} '
+                      f'const box={{html:"safe"}}; const out=make([{{0:{key},1:box}}]); '
+                      'out.item.html=req.query.html; res.send(box.html);')
+            with self.subTest(key=key):
+                self.scan_sort(source, 'xss')
+                self.assert_runtime_sends(source, ['review-input'])
+
+    def test_object_from_entries_projection_roundtrip_and_order(self):
+        source = ('const box={html:"safe"}; const out=Object.fromEntries(Object.entries({item:box})); '
+                  'out.item.html=req.query.html; res.send(box.html); '
+                  'const ordered=Object.fromEntries([["z","first"],[10,req.query.html],'
+                  '[2,"second"],["z","last"]]); const values=Object.values(ordered); '
+                  'res.send(values[0]); res.send(values[1]); res.send(values[2]);')
+        self.scan_sort(source, 'xss', 'xss')
+        self.assert_runtime_sends(source, ['review-input', 'second', 'review-input', 'last'])
+
+    def test_object_from_entries_captured_and_shadowed_callables(self):
+        source = ('const make=Object.fromEntries; Object.fromEntries=function(){return {item:"fixed"};}; '
+                  'const box={html:"safe"}; const out=make([["item",box]]); '
+                  'out.item.html=req.query.html; res.send(box.html); '
+                  'res.send(Object.fromEntries([["item",req.query.html]]).item);')
+        self.scan_sort(source, 'xss')
+        self.assert_runtime_sends(source, ['review-input', 'fixed'])
+        self.scan_sort('const Object={fromEntries:function(entries){return {item:"fixed"};}}; '
+                       'res.send(Object.fromEntries([["item",req.query.html]]).item);')
+
+    def test_object_from_entries_call_apply_and_reflect_keep_native_identity(self):
+        for call in ('Object.fromEntries.call(null,entries)',
+                     'Object.fromEntries.apply(null,[entries])',
+                     'Reflect.apply(Object.fromEntries,null,[entries])'):
+            source = ('const box={html:"safe"}; const entries=[["item",box]]; '
+                      f'const out={call}; out.item.html=req.query.html; res.send(box.html);')
+            with self.subTest(call=call):
+                self.scan_sort(source, 'xss')
+                self.assert_runtime_sends(source, ['review-input'])
+
+    def test_object_from_entries_primitive_keys_and_missing_values(self):
+        source = ('const out=Object.fromEntries([[false,req.query.html],[null,"fixed"],'
+                  '[undefined,"undefined-value"],[-0,"zero"],["missing"]]); '
+                  'res.send(out.false); res.send(out.null); res.send(out.undefined); '
+                  'res.send(out[0]); res.send(out.missing);')
+        self.scan_sort(source, 'xss')
+        self.assert_runtime_sends(source, ['review-input', 'fixed', 'undefined-value', 'zero', None])
+
+    def test_object_from_entries_empty_and_primitive_entry_completion(self):
+        source = ('const out=Object.fromEntries([]); res.send(out.item); '
+                  'try{Object.fromEntries([1]); res.send(req.query.html);}catch(error){} '
+                  'res.send("fixed");')
+        self.scan_sort(source)
+        self.assert_runtime_sends(source, [None, 'fixed'])
+        for entries in ('[null]', '[undefined]', '["entry"]', '[,]', 'null', 'undefined'):
+            with self.subTest(entries=entries):
+                self.scan_sort(f'Object.fromEntries({entries}); res.send(req.query.html);')
+
+    def test_object_from_entries_does_not_reuse_key_proof_after_scalar_transform(self):
+        for mutation in ('key+="suffix";', 'key="prefix"+key;', 'key=external;',
+                         'if(flag){key="different";}', 'key++;', '--key;', 'key*=2;',
+                         'key**=2;', 'key>>=1;'):
+            source = ('res.send(req.query.html); let key="item"; ' + mutation
+                      + 'Object.fromEntries([[key,"fixed"]]);')
+            with self.subTest(mutation=mutation):
+                self.scan_sort(source, 'xss', partial='Object.fromEntries.*key')
+        for mutation in ('entry[0]++;', 'entry[0]*=2;', 'entry[0]+="suffix";'):
+            with self.subTest(mutation=mutation):
+                self.scan_sort('res.send(req.query.html); const entry=["1","fixed"]; '
+                               + mutation + 'Object.fromEntries([entry]);',
+                               'xss', partial='Object.fromEntries.*key')
+        self.scan_sort('res.send(req.query.html); function choose(key){if(flag){return key;} '
+                       'return "other";} const key=choose("item"); '
+                       'Object.fromEntries([[key,"fixed"]]);', 'xss', partial='Object.fromEntries.*key')
+        self.scan_sort('res.send(req.query.html); function choose(){if(flag){return "item";}} '
+                       'Object.fromEntries([[choose(),"fixed"]]);', 'xss', partial='Object.fromEntries.*key')
+
+    def test_object_from_entries_grouped_updates_invalidate_live_keys(self):
+        for setup, mutation, entries, output in (
+            ('let key=1;', '(key)++;', '[[key,req.query.html]]', 'out[2]'),
+            ('let key=1;', '++(key);', '[[key,req.query.html]]', 'out[2]'),
+            ('let key="html";', '(key)+="Extra";', '[[key,req.query.html]]', 'out.htmlExtra'),
+            ('let key=2;', '(((key)))*=2;', '[[key,req.query.html]]', 'out[4]'),
+            ('const entry=[1,req.query.html];', '(entry[0])++;', '[entry]', 'out[2]'),
+            ('const entry=[1,req.query.html];', '++(entry[0]);', '[entry]', 'out[2]'),
+            ('const entry=[1,req.query.html];', '(entry)[0]++;', '[entry]', 'out[2]'),
+            ('const entry=[1,req.query.html];', '++((entry))[0];', '[entry]', 'out[2]'),
+            ('const holder={entry:[1,req.query.html]};', '(holder.entry)[0]++;',
+             '[holder.entry]', 'out[2]'),
+            ('let key=1; function update(){(key)++;}', 'update();',
+             '[[key,req.query.html]]', 'out[2]'),
+        ):
+            source = setup + mutation + f'const out=Object.fromEntries({entries}); res.send({output});'
+            with self.subTest(mutation=mutation, entries=entries):
+                self.scan_sort(source, 'xss', partial='Object.fromEntries.*key')
+                self.assert_runtime_sends(source, ['review-input'])
+
+    def test_object_from_entries_grouped_assignments_and_deletion_keep_live_slots(self):
+        for setup, mutation, entries in (
+            ('let key="before";', '(key)="after";', '[[key,req.query.html]]'),
+            ('const entry=["before",req.query.html];', '(entry[0])="after";', '[entry]'),
+            ('const entry=["before",req.query.html];', '((entry))[0]="after";', '[entry]'),
+            ('let entries=[["after","fixed"]];', '(entries)=[["after",req.query.html]];', 'entries'),
+        ):
+            source = (setup + mutation + f'const out=Object.fromEntries({entries}); '
+                      'res.send(out.before); res.send(out.after);')
+            with self.subTest(mutation=mutation):
+                self.scan_sort(source, 'xss')
+                self.assert_runtime_sends(source, [None, 'review-input'])
+        for target in ('(entry[0])', '(entry)[0]', '((entry))[0]'):
+            source = ('const entry=["html",req.query.html]; delete ' + target + '; '
+                      'const out=Object.fromEntries([entry]); res.send(out.html); res.send(out.undefined);')
+            with self.subTest(target=target):
+                self.scan_sort(source, 'xss')
+                self.assert_runtime_sends(source, [None, 'review-input'])
+
+    def test_object_from_entries_updates_of_returned_entries_preserve_uncertainty(self):
+        for declaration, mutation in (
+            ('function select(value){return value;}', 'select(entry)[0]++;'),
+            ('function select(value){return entry;}', 'select(other)[0]++;'),
+            ('function select(){return entry;}', 'select()[0]++;'),
+            ('function select(){return entry;}', '++select()[0];'),
+            ('function select(){return entry;}', 'select()[0]*=2;'),
+        ):
+            source = ('const entry=[1,req.query.html]; const other=[1,"fixed"]; '
+                      + declaration + mutation
+                      + 'const out=Object.fromEntries([entry]); res.send(out[2]);')
+            with self.subTest(declaration=declaration, mutation=mutation):
+                self.scan_sort(source, 'xss', partial='Object.fromEntries.*key')
+                self.assert_runtime_sends(source, ['review-input'])
+        source = ('const entry=[1,req.query.html]; const calls=[]; '
+                  'function select(){calls.push(req.query.html); return entry;} '
+                  'select()[0]++; const out=Object.fromEntries([entry]); '
+                  'res.send(out[2]); res.send(calls[0]); res.send(calls[1]);')
+        self.scan_sort(source, 'xss', 'xss', partial='Object.fromEntries.*key')
+        self.assert_runtime_sends(source, ['review-input', 'review-input', None])
+
+    def test_object_from_entries_unknown_protocols_keep_prior_findings(self):
+        for setup, expression in (
+            ('', 'Object.fromEntries(external)'),
+            ('const entries=[["item","fixed"]]; entries[Symbol.iterator]=external;',
+             'Object.fromEntries(entries)'),
+            ('const entry=["item","fixed"]; Object.defineProperty(entry,"1",{get:external});',
+             'Object.fromEntries([entry])'),
+            ('const entry={0:"item",get value(){return "fixed";}}; '
+             'Object.defineProperty(entry,"1",{get:external});', 'Object.fromEntries([entry])'),
+            ('Array.prototype[0]=external;', 'Object.fromEntries([["item","fixed"]])'),
+            ('', 'Object.fromEntries([[{toString:external},"fixed"]])'),
+            ('', 'Object.fromEntries([["__proto__","fixed"]])'),
+            ('delete Object.fromEntries;', 'Object.fromEntries([])'),
+        ):
+            with self.subTest(expression=expression, setup=setup):
+                self.scan_sort('res.send(req.query.html); ' + setup + expression + ';',
+                               'xss', partial='Object.fromEntries')
+
+    def test_object_from_entries_sanitizers_remain_sink_specific(self):
+        self.scan_sort('const out=Object.fromEntries([["item",DOMPurify.sanitize(req.query.html)]]); '
+                       'res.send(out.item); eval(out.item);', 'eval')
+        self.scan_sort('const out=Object.fromEntries([["item",req.query.html]]); '
+                       'out.item="fixed"; res.send(out.item);')
+
+    def test_object_from_entries_huge_iterables_keep_work_limits(self):
+        artifacts = ROOT / 'test-suite/artifacts/javascript-from-entries-budget'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='extent-', dir=artifacts))
+        path = scratch / 'handler.js'
+        path.write_text('const entries=[["item",req.query.html]]; entries.length=4294967295; '
+                        'const out=Object.fromEntries(entries); res.send(out.item);\n', encoding='utf-8')
+        with self.assertRaises(taint.AnalysisLimit):
+            list(taint.run(RunContext(lang='javascript', files=[path])))
+
+    @unittest.skipUnless(shutil.which('ast-grep') or os.environ.get('UBS_AST_GREP_BIN'),
+                         'real module and meta-runner integration requires ast-grep')
+    def test_object_from_entries_public_formats_selection_and_partial(self):
+        cases = (
+            ('unsafe', 'const box={html:"fixed"};\nconst out=Object.fromEntries([["item",box]]);\n'
+             'out.item.html=req.query.html;\nres.send(box.html);\n',
+             [('javascript.taint.xss', 4, 1)], False),
+            ('clean', 'const out=Object.fromEntries([["item",req.query.html],["item","fixed"]]);\n'
+             'res.send(out.item);\n', [], False),
+            ('partial', 'const out=Object.fromEntries(external);\nres.send(req.query.html);\n',
+             [('javascript.taint.xss', 2, 1)], True),
+        )
+        artifacts = ROOT / 'test-suite/artifacts/javascript-from-entries-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='formats-', dir=artifacts))
+        (scratch / 'unselected.js').write_text('res.send(req.query.html);\n', encoding='utf-8')
+        target = scratch / 'handler.js'
+        for name, source, expected, partial in cases:
+            target.write_text(source, encoding='utf-8')
+            for meta, fmt in itertools.product((False, True), ('json', 'sarif')):
+                with self.subTest(case=name, meta=meta, fmt=fmt):
+                    self.sort_public_report(target, scratch / f'{name}-{meta}-{fmt}', meta=meta,
+                                            fmt=fmt, expected=expected, partial=partial,
+                                            partial_reason='Object.fromEntries')
+
+    @unittest.skipUnless(shutil.which('ast-grep') or os.environ.get('UBS_AST_GREP_BIN'),
+                         'real meta-runner cache integration requires ast-grep')
+    def test_object_from_entries_public_cache_edits_suppression_and_partial_nonreuse(self):
+        artifacts = ROOT / 'test-suite/artifacts/javascript-from-entries-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='cache-', dir=artifacts))
+        target = scratch / 'handler.js'
+        unsafe = ('const box={html:"fixed"};\nconst out=Object.fromEntries([["item",box]]);\n'
+                  'out.item.html=req.query.html;\nres.send(box.html);\n')
+        clean = ('const out=Object.fromEntries([["item",req.query.html],["item","fixed"]]);\n'
+                 'res.send(out.item);\n')
+        suppressed = unsafe.replace('res.send(box.html);',
+                                    'res.send(box.html); // ubs:ignore[javascript.taint.xss]')
+        partial = unsafe + 'Object.fromEntries(external);\n'
+        expected = [('javascript.taint.xss', 4, 1)]
+        for index, (source, findings, incomplete, cache_hits) in enumerate((
+            (unsafe, expected, False, 0), (unsafe, expected, False, 1), (clean, [], False, 0),
+            (suppressed, [], False, 0), (unsafe, expected, False, 1),
+            (partial, expected, True, 0), (partial, expected, True, 0),
+        )):
+            with self.subTest(index=index):
+                if index not in (1, 6):
+                    target.write_text(source, encoding='utf-8')
+                report = self.sort_public_report(target, scratch / f'cache-{index}', meta=True,
+                                                fmt='json', expected=findings, partial=incomplete,
+                                                cache=True, partial_reason='Object.fromEntries')
+                self.assertEqual(report['profile']['cache_hits'], cache_hits, report)
+
     def test_object_keys_returns_fresh_array_of_clean_names(self):
         source = ('const input={10:req.query.html,2:"ok",after:req.query.html}; '
                   'const keys=Object.keys(input); res.send(keys[0]); res.send(keys[1]); '

@@ -10,6 +10,12 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Track JavaScript `Object.fromEntries()` through finite native entry arrays,
+  preserving shallow object aliases, clean sibling properties, duplicate-key
+  replacement, and `Object.entries()` round trips. Use current heap keys and
+  invalidate their proofs after grouped or call-result mutations; unsupported
+  iterators, coercions, and property protocols remain explicitly incomplete.
+
 - Recheck Swift text reports when SwiftLint, SwiftFormat, Periphery, or
   xcodebuild is available, so external policy and build changes cannot replay
   a stale clean report. Snapshot optional-tool identities to reject reports

@@ -3396,6 +3396,14 @@ $ ./ubs --only=golang test-suite/golang/buggy/resource_lifecycle.go
 
 Because the helper hashes AST positions, the manifest can assert on deterministic substrings (context/ticker/timer/file) and we avoid flakiness from color codes or log headings.
 
+The separate `go.iferr-return-nil` syntax rule flags a checked error followed by
+`return nil`. It excludes recognizable optional results such as `[]string`,
+`*uint64`, maps, channels and functions, using the nearest enclosing function's
+result type. An outer function's result does not apply to its nested closures.
+Unresolved named result types remain candidates because an alias or custom pointer
+may implement `error`. This rule does not perform package-wide type resolution;
+named optional types and shadowed predeclared type names still need manual review.
+
 Use `--skip-type-narrowing` (or `UBS_SKIP_TYPE_NARROWING=1`) when you want to bypass all of these guard analyzers—for example on air-gapped CI environments or when validating legacy projects one language at a time.
 
 ### **4. Speed Enables Tight Iteration Loops**

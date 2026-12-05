@@ -3,13 +3,12 @@
 Go port of the runtime ast-grep rule GENERATION in modules/ubs-golang.sh:
 ``write_ast_rules`` (2986-3407) plus ``write_ast_rules_v7_extras`` (3409-4447),
 the ``run_async_error_checks`` rule (608-628), and the async metadata
-declarations (111-121). Every YAML body below is byte-identical to the legacy
-heredoc (all rule heredocs are quoted ``<<'YAML'``).
+declarations (111-121). The rules originated in quoted legacy heredocs and
+are maintained here, including subsequent correctness fixes.
 
 ``generate(rule_dir, user_rules_dir=None)`` writes::
 
-    <rule_dir>/rules/*.yml            the 64 base rules plus the async rule
-                                      (byte-identical to the legacy heredocs)
+    <rule_dir>/rules/*.yml            the base rules plus the async rule
     <rule_dir>/sgconfig-go.yml        single-grammar config listing every base
                                       rule file — one ``scan -c`` invocation
                                       total, mirroring the legacy consolidated
@@ -1031,6 +1030,27 @@ message: "Empty if err != nil block; likely unfinished or swallowed error."
         "go.iferr-return-nil",
         r'''id: go.iferr-return-nil
 language: go
+utils:
+  optional-result:
+    any:
+      - kind: slice_type
+      - kind: map_type
+      - kind: channel_type
+      - kind: function_type
+      - kind: type_identifier
+        regex: '^any$'
+      - kind: interface_type
+        regex: '^interface\s*\{\s*\}$'
+      - kind: pointer_type
+        has:
+          any:
+            - kind: type_identifier
+              regex: '^(bool|byte|rune|string|u?int(8|16|32|64)?|uintptr|float(32|64)|complex(64|128))$'
+            - kind: slice_type
+            - kind: map_type
+            - kind: channel_type
+            - kind: function_type
+            - kind: pointer_type
 rule:
   all:
     - pattern: |
@@ -1039,6 +1059,26 @@ rule:
         }
     - not:
         regex: ','
+    # Optional built-in/composite results cannot carry an error method set.
+    # Keep unresolved named results: aliases and custom pointers can be errors.
+    # An outer function must not determine a nested closure's result type.
+    - not:
+        inside:
+          stopBy:
+            any:
+              - kind: function_declaration
+              - kind: method_declaration
+              - kind: func_literal
+          has:
+            field: result
+            any:
+              - matches: optional-result
+              - kind: parameter_list
+                has:
+                  kind: parameter_declaration
+                  has:
+                    field: type
+                    matches: optional-result
 severity: error
 message: "Error checked but dropped (return nil). Likely should return err or wrap it."
 ''',

@@ -405,6 +405,59 @@ class SecurityPairCoverageTest(unittest.TestCase):
 
 
 class AstGrepRulePackHelperTest(unittest.TestCase):
+    def test_go_dropped_error_rule_distinguishes_optional_result_types(self) -> None:
+        from ubs_core.go_ast import scan_config
+        from ubs_core.go_rules import generate
+
+        body = "if err != nil { return nil }; return nil"
+        cases = {
+            "error": (f"func example(err error) error {{ {body} }}", 1),
+            "parenthesized_error": (f"func example(err error) (error) {{ {body} }}", 1),
+            "named_error": (f"func example(err error) (result error) {{ {body} }}", 1),
+            "error_alias": (f"type failure = error\nfunc example(err error) failure {{ {body} }}", 1),
+            "error_interface": (f"type failure interface {{ Error() string }}\nfunc example(err error) failure {{ {body} }}", 1),
+            "error_pointer": (f"type failure struct {{}}\nfunc (*failure) Error() string {{ return \"failed\" }}\nfunc example(err error) *failure {{ {body} }}", 1),
+            "method": (f"func (s *service) example(err error) error {{ {body} }}", 1),
+            "generic": (f"func example[T any](err error) error {{ {body} }}", 1),
+            "closure": (f"var example = func(err error) error {{ {body} }}", 1),
+            "named_closure": (f"var example = func(err error) (result error) {{ {body} }}", 1),
+            "nested_block": ("func example(err error) error { if ready { " + body + " }; return nil }", 1),
+            "slice": (f"func example(err error) []string {{ {body} }}", 0),
+            "pointer": (f"func example(err error) *uint64 {{ {body} }}", 0),
+            "map": (f"func example(err error) map[string]int {{ {body} }}", 0),
+            "channel": (f"func example(err error) chan int {{ {body} }}", 0),
+            "callback": (f"func example(err error) func() error {{ {body} }}", 0),
+            "any": (f"func example(err error) any {{ {body} }}", 0),
+            "error_slice": (f"func example(err error) []error {{ {body} }}", 0),
+            "named_pointer": (f"func example(err error) (value *uint64) {{ {body} }}", 0),
+            "empty_interface": (f"func example(err error) interface{{}} {{ {body} }}", 0),
+            "slice_pointer": (f"func example(err error) *[]string {{ {body} }}", 0),
+            "map_pointer": (f"func example(err error) *map[string]int {{ {body} }}", 0),
+            "channel_pointer": (f"func example(err error) *chan int {{ {body} }}", 0),
+            "callback_pointer": (f"func example(err error) *func() error {{ {body} }}", 0),
+            "double_pointer": (f"func example(err error) **uint64 {{ {body} }}", 0),
+            "optional_in_error": ("func outer(err error) error { inner := func() *uint64 { " + body + " }; _ = inner; return err }", 0),
+            "error_in_optional": ("func outer(err error) *uint64 { inner := func() error { " + body + " }; _ = inner; return nil }", 1),
+            "nested_error": ("func outer(err error) error { inner := func() error { " + body + " }; _ = inner; return err }", 1),
+            "propagated": ("func example(err error) error { if err != nil { return err }; return nil }", 0),
+            "tuple": ("func example(err error) (*uint64, error) { if err != nil { return nil, err }; return nil, nil }", 0),
+            "lookalike": ('var text = `func example(err error) error { if err != nil { return nil } }`', 0),
+        }
+        with tempfile.TemporaryDirectory(prefix="ubs-go-error-result-") as temp_dir:
+            root = Path(temp_dir)
+            generate(root / "rules")
+            for name, (declaration, expected) in cases.items():
+                with self.subTest(name=name):
+                    source = root / f"{name}.go"
+                    source.write_text("package example\n" + declaration + "\n", encoding="utf-8")
+                    errors = []
+                    counts, matches = scan_config(
+                        root / "rules/sgconfig-go.yml", [source], {}, io.StringIO(),
+                        errors=errors,
+                    )
+                    self.assertEqual(errors, [])
+                    self.assertEqual(counts.get("go.iferr-return-nil", 0), expected, matches)
+
     def test_elixir_dump_keeps_a_runnable_config_and_reports_copy_errors(self) -> None:
         spec = next(spec for spec in rule_quality_harness.AST_GREP_SARIF_CHECKS
                     if spec["label"] == "elixir-rule-pack")

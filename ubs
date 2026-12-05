@@ -215,21 +215,21 @@ MODULE_PATH_TEMPLATE_LATEST="$REPO_RAW_LATEST/modules/ubs-%s.sh"
 
 # Known-good module digests (sha256) for supply-chain verification.
 declare -A MODULE_CHECKSUMS=(
-  [bash]='ef4ad2afb49df148f0b21948602a85c3200f81167f76a8ccb7b650c2869a0877'
-  [cpp]='ccba1458dc7fe40b11df80bd607ee395667f456bef31919f720660ed5787372a'
-  [csharp]='20341d2724d42e06e85ea5044e7b027c70abacbd52e9bc3d984bf6cc404557d2'
-  [elixir]='3f174d4e62393ed19fb86af90b83b3ecc6b3f271685c40a8e2013b7f7b7c12ed'
-  [golang]='2269f748a176dd3dae70065603ac032de9ec32c188698b774b116eb956b09558'
-  [hcl]='b13aca40e33c9bcbe3231687a2d92c3074b39048732f84b7b8759703a76ec8fa'
-  [java]='4f48259d28dd5633fd6c29c78490c149d780df35ede9b60eab8b2a5eb746490e'
-  [js]='3334a6954d214ec789fcde74ccec114143838e91b2ec6585362299ba67db790c'
-  [kotlin]='a82159f16a94b4aa86dfa7065e3bbca9dace65514621bdc34a717ecae9b9baa6'
-  [php]='27f87939a37843a02d8b4eb14bcb0ffd6fbdffe2f99296383fc4037682405267'
-  [python]='f63dd15ebebbd8b6d48f3e8a1e09f74f2fd40cfbf03c5f0dcd18a4076c9fbdf3'
-  [ruby]='466aca9193f67afeaf5df8ff561a90946251819397bbcd402ff6b5822c381da5'
-  [rust]='9d1fccdb505ee09a9e4076c1497d106b13d78d4dc0441f8fef1791988deafdb3'
-  [sql]='01941e3de0a26ed44865b75b3166e576bd7111728fe7ffceb6c16ccf9d864c5d'
-  [swift]='230ae34e0609fff0a549a6256a212914f8fa6590254cdef5e0340ebfd0d3b54e'
+  [bash]='9d8b432145332ef858477c47f10643e72a1789e0f234de052fdfddfd764d3dca'
+  [cpp]='abfef805b26562e6343cf3eff1fd5b7b7cce0f3ac7f33f19b8ba93dcb7ef65bf'
+  [csharp]='321095c5f5d95003aeb6ce43e223c325d7de5be0ca056a8f0491dc2e8c837a33'
+  [elixir]='f2735a9ef59cf2525f292ca4421169d44f7799ced388b1e7d3f833154ed7e0ce'
+  [golang]='19896595d133eeecc7e0e321e10b60fda59d92da3603b377e1f02271ee617c71'
+  [hcl]='8c91d98d90f947b55aea25fadc6a77752f8acc83e6202918d599b09d032ac4d3'
+  [java]='567d0db00afc9c1ce62d67e925f5d741d95837e3af59fc2e25e7efcd21706f2f'
+  [js]='794c073b861471d7c5046f48c2724a3063d5b0f0360d8a4babbeb78f16113492'
+  [kotlin]='501fde6d3c12aa4e42c8e3d901a9c0af5ac5e98be06c2217a8b24c7bd74f1aa7'
+  [php]='fbcf8babb85e3818594d60a8ebda267ba25004561cb0cc34983aa3d85d35aae3'
+  [python]='04fe4fb1769ecbc525a1cc77e33d0d8a39db98eac6eed15e55021cd3df583c80'
+  [ruby]='b3ff785ca240a6402b67be9fe523be0bdf29b8d01525d34cf0d40cb095b61a7c'
+  [rust]='d784f0c95adb80c2586a4151839a2749ca712197901892c9538d4565f9289c33'
+  [sql]='9532d9ccf56e079cbd366e4fc10ae28f0267e198f28d5731ca924be2a183a8de'
+  [swift]='1b3cb2e725e81201f93a18f15210f7b9345d2c83fe504ddf13d03e59d7752882'
 )
 
 # Helper assets used by some modules (AST correlation and type narrowing).
@@ -431,7 +431,7 @@ declare -A HELPER_CHECKSUMS=(
   ['helpers/ubs_core/go_patterns/errors.py']='5cdca8346078b8d8e9923cb0294575a90049f14b9169bc5025de9123cd8e0c26'
   ['helpers/ubs_core/go_patterns/json_fs.py']='e561c18ac8d49ca7d3a0644381b5624d3d0e5f975c43a3056e4ad177538a7b6b'
   ['helpers/ubs_core/go_patterns/misc.py']='d23874e0fd10bc3538fd0c9b4eae998dbcb3076dd66020a6c764c7bb297506bd'
-  ['helpers/ubs_core/go_rules.py']='a11e1036d06d313c102fda792f9842af7af69ad6250ec9dcb0c21ceaddc00ce1'
+  ['helpers/ubs_core/go_rules.py']='5f1b4b1edaed2a6b778317e7df8dac80211151e9e9811e586337f81ec0ddd613'
   ['helpers/ubs_core/go_scan.py']='497390991bd1f5f956c16cf7d54b0f94901814552b7b2e07cdb29d08f61d2967'
   ['helpers/ubs_core/hcl_scan.py']='78e256d0a730e75c63f2145fc00f9aa0417fa83477e350654b3c0b2b8668084f'
   ['helpers/ubs_core/io.py']='325268b5c0553b3a3b1f4b03dd55d4af338f7146fd737781b5bdba8f2366a5be'
@@ -605,7 +605,7 @@ declare -A HELPER_CHECKSUMS=(
   ['helpers/ubs_core/swift_rules.py']='a832cfbaa194d08944d2cc18b4683eb0ddc78b845da8de77163cb6882d605826'
   ['helpers/ubs_core/swift_scan.py']='9ccb18dff348be170e2abdfd2d20a6e88f18e4af65e695dd8e0ffc8cbc3c31d2'
   ['helpers/ubs_core/taint_flow.py']='b50925e0f4bf7263f41650a1274c208b5e2c2a994d7cdfd518fb26b3dd5251cf'
-  ['lib/ubs-common.sh']='d8c89165f3f000f08b81fa3234fe1f4248ec1bf7321b7a8ae9fd5bc805985eba'
+  ['lib/ubs-common.sh']='808d2d41185c28f70ee77857f9586a36175fece6e732f2159ce4dfce0a71a0aa'
 )
 
 # contract.json as shipped by earlier releases (sha256 -> first tag), kept out

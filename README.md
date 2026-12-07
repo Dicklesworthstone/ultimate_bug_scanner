@@ -9,7 +9,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT%2BOpenAI%2FAnthropic%20Rider-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
-[![Version](https://img.shields.io/badge/version-5.5.236-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
+[![Version](https://img.shields.io/badge/version-5.5.237-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
 
 <div align="center">
 
@@ -2134,6 +2134,30 @@ The rejection must dominate the write, and rebinding or shadowing revokes the
 proof. Arbitrary sanitizers and general interprocedural mutation effects remain
 outside this local model. Existing rule-specific statement suppressions apply
 at the sink; suppressing a source-line diagnostic does not clear its taint.
+
+### JavaScript captured object copies
+
+JavaScript taint analysis follows the native `Object.assign` function through
+saved aliases, selected local helpers, and supported `.call()`, `.apply()` and
+`Reflect.apply()` invocations:
+
+```javascript
+const copy = Object.assign;
+const response = { html: "safe" };
+copy(response, { html: req.query.html });
+res.send(response.html); // javascript.taint.xss
+```
+
+Copies preserve the actual target, shallow object aliases, source overwrite
+order and argument side effects. Fixed replacement values and unrelated fields
+stay clean; escaping keeps its original security domain. Missing or nullish
+targets throw after argument evaluation instead of allowing unreachable sinks
+to appear reachable.
+
+Unknown adapter arguments, accessors, unproved descriptor enumeration and target
+write contracts remain explicit incomplete-analysis boundaries. Such reports
+retain earlier findings and may conservatively retain taint; they do not certify
+custom property protocols or reflective calls as safe.
 
 ### JavaScript array concatenation
 

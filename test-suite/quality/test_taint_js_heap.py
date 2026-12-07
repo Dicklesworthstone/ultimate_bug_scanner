@@ -1784,6 +1784,297 @@ class HeapTaintTests(unittest.TestCase):
                                                 cache=True, partial_reason='Object.assign')
                 self.assertEqual(report['profile']['cache_hits'], hits, report)
 
+    def test_captured_assign_native_identity_survives_aliases_and_helpers(self):
+        cases = (
+            ('const copy=Object.assign;', 'copy(box,{html:req.query.html})'),
+            ('const {assign:copy}=Object;', 'copy(box,{html:req.query.html})'),
+            ('const holder={copy:Object.assign};', 'holder.copy(box,{html:req.query.html})'),
+            ('function copy(fn,target,source){return fn(target,source);}',
+             'copy(Object.assign,box,{html:req.query.html})'),
+            ('function get(){return Object.assign;} const copy=get();',
+             'copy(box,{html:req.query.html})'),
+            ('function copy(target,source,fn=Object.assign){return fn(target,source);}',
+             'copy(box,{html:req.query.html})'),
+            ('', 'Object["assign"](box,{html:req.query.html})'),
+        )
+        for setup, call in cases:
+            source = 'const box={html:"safe"}; ' + setup + call + '; res.send(box.html);'
+            with self.subTest(setup=setup, call=call):
+                self.assert_runtime_sends(source, ['review-input'])
+                self.scan_sort(source, 'xss')
+
+    def test_captured_assign_call_apply_and_reflect_adapters(self):
+        for call in ('copy(box,{html:req.query.html})',
+                     'copy.call(null,box,{html:req.query.html})',
+                     'copy.apply(null,[box,{html:req.query.html}])',
+                     'Reflect.apply(copy,null,[box,{html:req.query.html}])'):
+            source = ('const copy=Object.assign; const box={html:"safe"}; '
+                      + call + '; res.send(box.html);')
+            with self.subTest(call=call):
+                self.assert_runtime_sends(source, ['review-input'])
+                self.scan_sort(source, 'xss')
+
+    def test_captured_assign_preserves_target_return_and_shallow_source_aliases(self):
+        for call in ('copy(box,{child})', 'copy.call(null,box,{child})',
+                     'copy.apply(null,[box,{child}])', 'Reflect.apply(copy,null,[box,{child}])'):
+            source = ('const copy=Object.assign; const box={}; const child={html:"safe"}; '
+                      f'const returned={call}; returned.extra=req.query.html; child.html=req.query.html; '
+                      'res.send(box.extra); res.send(box.child.html);')
+            with self.subTest(call=call):
+                self.assert_runtime_sends(source, ['review-input', 'review-input'])
+                self.scan_sort(source, 'xss', 'xss')
+
+    def test_captured_assign_source_order_and_unmentioned_fields(self):
+        for sources, expected, rules in (
+            ('{html:req.query.html},{html:"safe"}', ['safe', 'review-input'], ('xss',)),
+            ('{html:"safe"},{html:req.query.html}', ['review-input', 'review-input'], ('xss', 'xss')),
+        ):
+            for call in (f'copy(box,{sources})', f'copy.call(null,box,{sources})',
+                         f'copy.apply(null,[box,{sources}])', f'Reflect.apply(copy,null,[box,{sources}])'):
+                source = ('const copy=Object.assign; const box={other:req.query.html}; '
+                          + call + '; res.send(box.html); res.send(box.other);')
+                with self.subTest(call=call):
+                    self.assert_runtime_sends(source, expected)
+                    self.scan_sort(source, *rules)
+
+    def test_captured_assign_sink_specific_sanitizer_domains(self):
+        self.scan_sort('const copy=Object.assign; const box={}; '
+                       'copy(box,{html:DOMPurify.sanitize(req.query.html)}); '
+                       'res.send(box.html); eval(box.html);', 'eval')
+        self.scan_sort('const copy=Object.assign; const box={}; '
+                       'copy.call(null,box,{sql:db.escape(req.query.html)}); '
+                       'db.query(box.sql); res.send(box.sql);', 'xss')
+        self.scan_sort('const copy=Object.assign; const box={html:req.query.html}; '
+                       'copy.apply(null,[box,{html:"safe"}]); res.send(box.html);')
+
+    def test_captured_assign_scalar_copy_and_optional_sources_do_not_alias(self):
+        source = ('const copy=Object.assign; const donor={html:"safe"}; const box=copy({},donor); '
+                  'donor.html=req.query.html; res.send(box.html);')
+        self.assert_runtime_sends(source, ['safe'])
+        self.scan_sort(source)
+        for expression in ('req.query.pick?{html:"safe"}:0', 'req.query.pick?{html:"safe"}:{}'):
+            source = ('const copy=Object.assign; const box={html:req.query.html}; '
+                      f'const donor={expression}; copy(box,donor); res.send(box.html);')
+            with self.subTest(expression=expression):
+                self.assert_runtime_sends(source, ['review-input'])
+                self.scan_sort(source, 'xss')
+
+    def test_captured_assign_callee_is_selected_before_argument_effects(self):
+        cases = (
+            'const copy=Object.assign; Object.assign=function(target){return target;}; '
+            'copy(box,{html:req.query.html});',
+            'function source(){Object.assign=function(target){return target;}; '
+            'return {html:req.query.html};} Object.assign(box,source());',
+            'const copy=Object.assign; function source(){copy.call=undefined; '
+            'return {html:req.query.html};} copy.call(null,box,source());',
+            'const copy=Object.assign; function source(){Reflect.apply=undefined; '
+            'return [box,{html:req.query.html}];} Reflect.apply(copy,null,source());',
+        )
+        for operation in cases:
+            source = 'const box={html:"safe"}; ' + operation + ' res.send(box.html);'
+            with self.subTest(operation=operation):
+                self.assert_runtime_sends(source, ['review-input'])
+                self.scan_sort(source, 'xss')
+
+    def test_captured_assign_arguments_keep_live_objects_and_snapshot_targets(self):
+        cases = (
+            'const copy=Object.assign; let target=box; '
+            'copy(target,(target={}, {html:req.query.html}));',
+            'const copy=Object.assign; const donor={html:"safe"}; '
+            'function update(){donor.html=req.query.html; return {};} copy(box,donor,update());',
+            'const copy=Object.assign; const args=[box,{html:"safe"}]; '
+            'function update(){args[1]={html:req.query.html}; return 0;} copy.apply(null,args,update());',
+            'const copy=Object.assign; const args=[box,{html:"safe"}]; '
+            'function update(){args[1]={html:req.query.html}; return 0;} Reflect.apply(copy,null,args,update());',
+        )
+        for operation in cases:
+            source = 'const box={html:"safe"}; ' + operation + ' res.send(box.html);'
+            with self.subTest(operation=operation):
+                self.assert_runtime_sends(source, ['review-input'])
+                self.scan_sort(source, 'xss')
+
+    def test_captured_assign_argument_vectors_and_helper_adapters(self):
+        cases = (
+            'const args=[box,{html:req.query.html}]; copy(...args);',
+            'const args=[null,box,{html:req.query.html}]; copy.call(...args);',
+            'const args=[copy,null,[box,{html:req.query.html}]]; Reflect.apply(...args);',
+            'function put(fn,target,source){return fn.apply(null,[target,source]);} '
+            'put(copy,box,{html:req.query.html});',
+        )
+        for operation in cases:
+            source = ('const copy=Object.assign; const box={html:"safe"}; '
+                      + operation + ' res.send(box.html);')
+            with self.subTest(operation=operation):
+                self.assert_runtime_sends(source, ['review-input'])
+                self.scan_sort(source, 'xss')
+
+    def test_captured_assign_own_overrides_and_local_lookalikes_use_selected_bodies(self):
+        for operation in (
+            'Object.assign=function(target,source){return target;}; Object.assign(box,{html:req.query.html});',
+            'const Object={assign:function(target,source){return target;}}; '
+            'const copy=Object.assign; copy(box,{html:req.query.html});',
+            'let copy=Object.assign; copy=function(target,source){return target;}; '
+            'copy(box,{html:req.query.html});',
+        ):
+            source = 'const box={html:"safe"}; ' + operation + ' res.send(box.html);'
+            with self.subTest(operation=operation):
+                self.assert_runtime_sends(source, ['safe'])
+                self.scan_sort(source)
+        source = ('const Object={assign:function(target,source){target.html=req.query.html;return target;}}; '
+                  'const box={html:"safe"}; const copy=Object.assign; copy(box,{}); res.send(box.html);')
+        self.assert_runtime_sends(source, ['review-input'])
+        self.scan_sort(source, 'xss')
+
+    def test_captured_assign_missing_nullish_and_constructor_calls_throw(self):
+        for call in ('copy()', 'copy(null)', 'copy(undefined)', 'copy.call(null)',
+                     'copy.call(null,null,{html:"safe"})', 'copy.apply(null,[])',
+                     'copy.apply(null,null)', 'copy.apply(null,[null,{html:"safe"}])',
+                     'Reflect.apply(copy,null,[])', 'Reflect.apply(copy,null,[,])',
+                     'Reflect.apply(copy,null,null)', 'new copy({})'):
+            source = ('const copy=Object.assign; try {' + call
+                      + '; res.send(req.query.html);} catch(error){res.send("caught");}')
+            with self.subTest(call=call):
+                self.assert_runtime_sends(source, ['caught'])
+                self.scan_sort(source)
+
+    def test_captured_assign_throws_after_evaluating_all_arguments(self):
+        for call in ('copy(null,{value:(box.html=req.query.html)})',
+                     'copy.call(null,null,{value:(box.html=req.query.html)})',
+                     'copy.apply(null,[null,{value:(box.html=req.query.html)}])',
+                     'Reflect.apply(copy,null,[null,{value:(box.html=req.query.html)}])'):
+            source = ('const copy=Object.assign; const box={html:"safe"}; try {' + call
+                      + '; box.html="fixed";} catch(error){} res.send(box.html);')
+            with self.subTest(call=call):
+                self.assert_runtime_sends(source, ['review-input'])
+                self.scan_sort(source, 'xss')
+
+    def test_captured_assign_readonly_sources_and_empty_copies_keep_precision(self):
+        for call in ('copy(box,donor,null,undefined,0,true)',
+                     'copy.call(null,box,donor,null,undefined,0,true)',
+                     'copy.apply(null,[box,donor,null,undefined,0,true])',
+                     'Reflect.apply(copy,null,[box,donor,null,undefined,0,true])'):
+            source = ('const copy=Object.assign; const box={}; const donor={html:req.query.html}; '
+                      'Object.freeze(donor); ' + call + '; copy(box,{html:"fixed"}); res.send(box.html);')
+            with self.subTest(call=call):
+                self.assert_runtime_sends(source, ['fixed'])
+                self.scan_sort(source)
+        source = ('const copy=Object.assign; const box={html:req.query.html}; Object.freeze(box); '
+                  'const same=copy.apply(null,[box,{},null]); res.send(same.html);')
+        self.assert_runtime_sends(source, ['review-input'])
+        self.scan_sort(source, 'xss')
+
+    def test_captured_assign_constrained_targets_keep_partial_writes(self):
+        for call in ('copy(box,{html:req.query.html,extra:"value"})',
+                     'copy.call(null,box,{html:req.query.html,extra:"value"})',
+                     'copy.apply(null,[box,{html:req.query.html,extra:"value"}])',
+                     'Reflect.apply(copy,null,[box,{html:req.query.html,extra:"value"}])'):
+            source = ('const copy=Object.assign; const box={html:"safe"}; Object.seal(box); try {'
+                      + call + '; box.html="fixed";} catch(error){} res.send(box.html);')
+            with self.subTest(call=call):
+                self.assert_runtime_sends(source, ['review-input'])
+                self.scan_sort(source, 'xss', partial='Object.assign.*writable')
+
+    def test_captured_assign_descriptor_enumeration_is_proven_or_explicitly_partial(self):
+        for descriptor in ('{value:req.query.html}',
+                           '{value:req.query.html,enumerable:false}',
+                           '{value:req.query.html,enumerable:true}'):
+            source = ('const copy=Object.assign; const donor={}; '
+                      f'Object.defineProperty(donor,"html",{descriptor}); '
+                      'const box={html:"fixed"}; copy(box,donor); res.send(box.html);')
+            enumerable = descriptor.endswith('enumerable:true}')
+            with self.subTest(descriptor=descriptor):
+                self.assert_runtime_sends(source, ['review-input' if enumerable else 'fixed'])
+                # Unproven enumeration can retain a conservative possible
+                # finding, but must never present it as exact complete output.
+                self.scan_sort(source, 'xss', partial=None if enumerable else 'Object.assign.*enumerable')
+        source = ('const copy=Object.assign; const donor={html:req.query.html}; '
+                  'Object.defineProperty(donor,"html",{writable:false}); '
+                  'const box=copy({},donor); res.send(box.html);')
+        self.assert_runtime_sends(source, ['review-input'])
+        self.scan_sort(source, 'xss')
+
+    def test_captured_assign_descriptor_getter_effects_never_certify_clean(self):
+        source = ('const copy=Object.assign; const box={html:"fixed"}; const donor={}; '
+                  'Object.defineProperty(donor,"html",{get(){box.html=req.query.html;return "fixed";},enumerable:true}); '
+                  'copy({},donor); res.send(box.html);')
+        self.assert_runtime_sends(source, ['review-input'])
+        self.scan_sort(source, partial='Object.assign.*enumerable')
+
+    def test_captured_assign_unknown_adapters_and_property_protocols_remain_partial(self):
+        for operation in (
+            'copy.apply(null,unknown);',
+            'copy.apply(null,{0:box,1:{html:"safe"},length:2});',
+            'Function.prototype.call=unknown; copy.call(null,box,{html:"safe"});',
+            'delete Function.prototype.apply; copy.apply(null,[box,{html:"safe"}]);',
+            'copy.apply=unknown; copy.apply(null,[box,{html:"safe"}]);',
+            'const args=[box,{}]; Object.defineProperty(args,"2",{get:unknown}); '
+            'Reflect.apply(copy,null,args);',
+            'delete Reflect.apply; Reflect.apply(copy,null,[box,{}]);',
+            'const args=[box]; args[1000000]=0; Reflect.apply(copy,null,args);',
+            'copy(box,{get html(){return req.query.html;}});',
+            'const donor={}; Object.defineProperty(donor,"html",{get(){return req.query.html;},enumerable:true}); '
+            'copy(box,donor);',
+            'const target=flag?box:null; copy(target,{html:"safe"});',
+            'copy.bind(null)(box,{html:"safe"});',
+        ):
+            source = 'const copy=Object.assign; const box={}; res.send(req.query.html); ' + operation
+            with self.subTest(operation=operation):
+                self.scan_sort(source, 'xss', partial='Object.assign')
+
+    @unittest.skipUnless(shutil.which('ast-grep') or os.environ.get('UBS_AST_GREP_BIN'),
+                         'real module and meta-runner integration requires ast-grep')
+    def test_captured_assign_public_formats_selection_and_partial_status(self):
+        cases = (
+            ('captured', 'const copy=Object.assign;\nconst box={html:"safe"};\n'
+             'copy(box,{html:req.query.html});\nres.send(box.html);\n',
+             [('javascript.taint.xss', 4, 1)], False),
+            ('reflect', 'const box={html:"safe"};\n'
+             'Reflect.apply(Object.assign,null,[box,{html:req.query.html}]);\nres.send(box.html);\n',
+             [('javascript.taint.xss', 3, 1)], False),
+            ('clean', 'const copy=Object.assign;\nconst box={html:req.query.html};\n'
+             'copy.apply(null,[box,{html:"fixed"}]);\nres.send(box.html);\n', [], False),
+            ('protocol', 'const copy=Object.assign;\nres.send(req.query.html);\n'
+             'copy.apply(null,unknown);\n', [('javascript.taint.xss', 2, 1)], True),
+        )
+        artifacts = ROOT / 'test-suite/artifacts/javascript-object-assign-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='captured-formats-', dir=artifacts))
+        for name, source, expected, partial in cases:
+            project = scratch / name
+            project.mkdir()
+            target = project / 'handler.js'
+            target.write_text(source, encoding='utf-8')
+            (project / 'unselected.js').write_text('res.send(req.query.html);\n', encoding='utf-8')
+            for meta, fmt in itertools.product((False, True), ('json', 'sarif')):
+                with self.subTest(case=name, meta=meta, format=fmt):
+                    self.sort_public_report(target, project / f'{meta}-{fmt}', meta=meta, fmt=fmt,
+                                            expected=expected, partial=partial,
+                                            partial_reason='Object.assign')
+
+    @unittest.skipUnless(shutil.which('ast-grep') or os.environ.get('UBS_AST_GREP_BIN'),
+                         'real meta-runner cache integration requires ast-grep')
+    def test_captured_assign_public_cache_edits_and_suppression(self):
+        artifacts = ROOT / 'test-suite/artifacts/javascript-object-assign-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='captured-cache-', dir=artifacts))
+        target = scratch / 'handler.js'
+        unsafe = ('const copy=Object.assign;\nconst box={html:"safe"};\n'
+                  'copy.call(null,box,{html:req.query.html});\nres.send(box.html);\n')
+        clean = unsafe.replace('html:req.query.html', 'html:"fixed"')
+        suppressed = unsafe.replace('res.send(box.html);',
+                                    'res.send(box.html); // ubs:ignore[javascript.taint.xss]')
+        expected = [('javascript.taint.xss', 4, 1)]
+        for index, (source, findings, hits) in enumerate((
+            (unsafe, expected, 0), (unsafe, expected, 1), (clean, [], 0),
+            (suppressed, [], 0), (unsafe, expected, 1),
+        )):
+            with self.subTest(index=index):
+                target.write_text(source, encoding='utf-8')
+                report = self.sort_public_report(target, scratch / f'cache-{index}', meta=True,
+                                                fmt='json', expected=findings, cache=True,
+                                                partial_reason='Object.assign')
+                self.assertEqual(report['profile']['cache_hits'], hits, report)
+
     def test_push_through_alias_updates_array(self):
         self.scan('const items = []; const alias = items; alias.push(req.query.html); res.send(items[0]);', 'xss')
 

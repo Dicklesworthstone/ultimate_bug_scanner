@@ -43,13 +43,15 @@ WIDENED = '<widened>'
 # It survives heap joins/summaries but is never copied as a JavaScript property.
 _ARRAY_WRITE_CONTRACT = ('array-write-contract',)
 _METHOD_LOOKUP_CONTRACT = ('method-lookup-contract',)
-_HEAP_METADATA = {_ARRAY_WRITE_CONTRACT, _METHOD_LOOKUP_CONTRACT}
+_OBJECT_READ_CONTRACT = ('object-read-contract',)
+_HEAP_METADATA = {_ARRAY_WRITE_CONTRACT, _METHOD_LOOKUP_CONTRACT, _OBJECT_READ_CONTRACT}
 _OPAQUE_CALLABLE = ('builtin', 'opaque-callable')
 _ARRAY_FROM = ('builtin', 'Array.from')
 _ARRAY_AT = ('builtin', 'Array.prototype.at')
 _ARRAY_FILL = ('builtin', 'Array.prototype.fill')
 _OBJECT_PROJECTION_NAMES = ('keys', 'values', 'entries', 'fromEntries', 'groupBy')
-_OBJECT_PROJECTIONS = {('builtin', 'Object.' + name): name for name in _OBJECT_PROJECTION_NAMES}
+_OBJECT_CALLABLES = {('builtin', 'Object.' + name): name
+                     for name in (*_OBJECT_PROJECTION_NAMES, 'assign')}
 _INHERIT_KEY = object()
 _KEY_UPDATE = re.compile(r'(?:\+\+|--|(?:\*\*|<<|>>>|>>|\|\||&&|\?\?|[-+*/%&|^])=|(?<![=<>!])=(?!=|>)|\bdelete\b)')
 
@@ -1665,7 +1667,7 @@ class _Flow:
                     # treated as a known clean non-native function.
                     self.incomplete.add('Object dynamic member projection requires a known native callable')
                 native = ('builtin', 'Object.' + key) if isinstance(key, str) else None
-                if native in _OBJECT_PROJECTIONS and not any(name in slots for name in (
+                if native in _OBJECT_CALLABLES and not any(name in slots for name in (
                         key, None, _ARRAY_WRITE_CONTRACT, _METHOD_LOOKUP_CONTRACT, '__proto__')):
                     state.heap.setdefault(native, {})
                     selected.append(_Fact(refs=(native,)))
@@ -2525,6 +2527,11 @@ class _Flow:
             for begin, finish in _chunks(code, left + 1, right - 1):
                 self.engine.budget.spend()
                 if not code[begin:finish].strip():
+                    # Scope masks also blank method bodies and their names.
+                    # A descriptor's get()/set() method is executable even
+                    # though its masked slice resembles an empty member.
+                    if any(begin <= child.start < finish for child in self.scope.children):
+                        return False
                     continue
                 _, colon = next(_chunks(code, begin, finish, ':'))
                 key = self.property_key(text[begin:colon])
@@ -2563,6 +2570,48 @@ class _Flow:
         return not any(any(key in state.heap.get(ref, {})
                            for key in (_ARRAY_WRITE_CONTRACT, '__proto__', None))
                        for ref in prototypes)
+
+    def descriptor_preserves_enumeration(self, method, arguments, prepared, state):
+        """Prove a literal data descriptor retains enumerable own properties.
+
+        Newly defined properties default to non-enumerable. Existing ordinary
+        data properties retain their flag when a descriptor omits it. Other
+        descriptor protocols stay explicitly incomplete when used as sources;
+        this is not a general property-descriptor model.
+        """
+        if method != 'defineProperty' or len(arguments) != 3:
+            return False
+        text, code = self.engine.text, self.scope.code
+        key_text = text[slice(*arguments[1])].strip()
+        if not key_text.startswith(('"', "'")) and not key_text.isdecimal():
+            return False
+        key = self.property_key(key_text)
+        left, right = arguments[2]
+        while left < right and text[left].isspace():
+            left += 1
+        while right > left and text[right - 1].isspace():
+            right -= 1
+        while code[left:left + 1] == '(' and self.pairs.get(left) == right - 1:
+            left, right = left + 1, right - 1
+            while left < right and text[left].isspace():
+                left += 1
+            while right > left and text[right - 1].isspace():
+                right -= 1
+        if code[left:left + 1] != '{' or self.pairs.get(left) != right - 1:
+            return False
+        enumerable = None
+        for begin, finish in _chunks(code, left + 1, right - 1):
+            self.engine.budget.spend()
+            _, colon = next(_chunks(code, begin, finish, ':'))
+            if colon != finish and self.property_key(text[begin:colon]) == 'enumerable':
+                enumerable = code[colon + 1:finish].strip()
+        if enumerable is not None:
+            return enumerable == 'true'
+        target = prepared[0][0][0]
+        return key is not None and all(
+            key in state.heap[ref] and not getattr(state.heap[ref][key], 'absent', False)
+            and _OBJECT_READ_CONTRACT not in state.heap[ref]
+            for ref in _refs(target))
 
     def plain_object_assign(self, arguments, prepared, state):
         """Require ordinary targets and known own data slots for native copies."""
@@ -4030,6 +4079,11 @@ class _Flow:
 
     def object_projection(self, method, prepared, state, location, *, arguments=()):
         """Copy finite own properties, retaining value aliases and clean keys."""
+        if method == 'assign':
+            # Captured and borrowed native identities share the ordinary
+            # mutation transfer, including target aliases and write contracts.
+            return self.mutation_call(('object', frozenset(), method), arguments, [],
+                                      state, prepared, location=location)
         if method == 'fromEntries':
             return self.object_from_entries(prepared, state, location)
         if method == 'groupBy':
@@ -4310,6 +4364,9 @@ class _Flow:
 
     def borrowed_projection(self, method, prepared, state, location, *, list_index, arguments=()):
         """Ignore thisArg, but retain every argument's evaluated side effects."""
+        if location is not None and re.match(r'new\s+', self.engine.text[location:]):
+            self.throws.append((frozenset(), state.copy()))
+            raise _NoNormalCompletion
         actual, uncertain, missing, kinds = prepared
         values = [value for value, _absent in actual]
         if uncertain is not None:
@@ -4335,6 +4392,43 @@ class _Flow:
                 # sparse arguments array reaches the target without throwing.
                 and all(state.array_lengths.get(ref) is not None and state.array_lengths[ref] <= 1024
                         for ref in refs)):
+            if method == 'assign':
+                # Unlike a projection, assign consumes every source in order.
+                # Read the live vector only after all adapter arguments ran;
+                # a trailing argument may replace an earlier indexed value.
+                branches, returned = [], []
+                for ref in refs:
+                    branch, slots = state.copy(), state.heap[ref]
+                    length = state.array_lengths[ref]
+                    self.engine.budget.spend(1 + length)
+                    spans = self.fill_argument_spans(arguments, list_index, ref, state)
+                    supplied, supplied_kinds = [], {}
+                    for index in range(length):
+                        value = slots.get(str(index), _ABSENT)
+                        absent = value is _ABSENT
+                        if absent:
+                            value = frozenset()
+                            supplied_kinds[index] = 'undefined'
+                        elif index < len(spans) and spans[index] is not None:
+                            left, right = spans[index]
+                            raw = self.engine.text[left:right].strip().strip('() \t\r\n')
+                            if raw == 'null':
+                                supplied_kinds[index] = 'null'
+                            elif raw == 'undefined' and self.global_undefined(left):
+                                supplied_kinds[index] = 'undefined'
+                        supplied.append((value, absent))
+                    try:
+                        value = self.object_projection(
+                            method, (supplied, None, set(), supplied_kinds), branch,
+                            location, arguments=[None] * length)
+                    except _NoNormalCompletion:
+                        continue
+                    returned.append(value)
+                    branches.append(branch)
+                if not branches:
+                    raise _NoNormalCompletion
+                self.replace_state(state, _join_states(*branches))
+                return _alternatives(*returned)
             if method == 'groupBy':
                 # Values come from the live argument array after all outer
                 # arguments ran. Source spans only classify an inline callback;
@@ -4399,12 +4493,12 @@ class _Flow:
     @staticmethod
     def object_projection_target(value):
         refs = _refs(value)
-        natives = refs & _OBJECT_PROJECTIONS.keys()
+        natives = refs & _OBJECT_CALLABLES.keys()
         if not natives:
             return None
         proven = (len(natives) == 1 and refs == natives and not frozenset(value)
                   and not getattr(value, 'absent', False) and not getattr(value, 'scalar_alternative', False))
-        method = _OBJECT_PROJECTIONS[next(iter(natives))] if len(natives) == 1 else 'projection'
+        method = _OBJECT_CALLABLES[next(iter(natives))] if len(natives) == 1 else 'projection'
         return 'object-projection' if proven else 'object-projection-unknown', value, method
 
     def native_target(self, name, state):
@@ -4496,7 +4590,7 @@ class _Flow:
         object_native = (refs == {('builtin', 'Object')} and not frozenset(receiver)
                          and method not in state.heap.get(('builtin', 'Object'), {})
                          and None not in state.heap.get(('builtin', 'Object'), {}))
-        if object_native and method in {'assign', 'defineProperty', 'defineProperties', 'freeze',
+        if object_native and method in {'defineProperty', 'defineProperties', 'freeze',
                                         'seal', 'preventExtensions', 'setPrototypeOf'}:
             return 'object', receiver, method
         reflect_native = (refs == {('builtin', 'Reflect')} and not frozenset(receiver)
@@ -4631,6 +4725,12 @@ class _Flow:
             self.mark_array_write_contracts(target, state, objects=True)
             if descriptor:
                 self.mark_array_write_contracts(_join(*values), state, recursive=True)
+                if not plain or not self.descriptor_preserves_enumeration(method, arguments, prepared, state):
+                    for ref in _refs(target):
+                        # Copying this source cannot certify its getter or
+                        # enumerability behavior. The marker survives joins,
+                        # aliases and selected helper summaries in the heap.
+                        state.heap.setdefault(ref, {})[_OBJECT_READ_CONTRACT] = frozenset()
                 if not plain:
                     # Descriptor/key protocols can affect captured and future
                     # arrays. Preserve that uncertainty until a fill writes.
@@ -4706,10 +4806,21 @@ class _Flow:
             # SQL objects nested inside those entries keep their identities.
             self.mutation_call(('array', target, 'push'), [], [], state, expanded)
             return receiver
-        if kind == 'object' and method == 'assign' and values:
+        if kind == 'object' and method == 'assign':
+            # ToObject(target) precedes source enumeration. Missing/nullish
+            # targets and construction have no normal completion, but all
+            # argument expressions have already executed at this point.
+            if ((uncertain is None and not values) or kinds.get(0) in {'null', 'undefined'}
+                    or location is not None and re.match(r'new\s+', self.engine.text[location:])):
+                self.throws.append((frozenset(), state.copy()))
+                raise _NoNormalCompletion
             # Capture the target's write contract after argument evaluation,
             # before opaque source protocols invalidate unrelated arrays.
-            target = values[0] if uncertain != 0 else _join(*values)
+            target = values[0] if values and uncertain != 0 else _join(*values)
+            if (uncertain == 0 or not _refs(target) or frozenset(target)
+                    or getattr(target, 'absent', False) or getattr(target, 'scalar_alternative', False)):
+                self.incomplete.add('Object.assign requires a known non-null object target')
+                self.throws.append((frozenset(), state.copy()))
             writable = self.object_assign_target_contract(target, state)
             plain = self.plain_object_assign(arguments, prepared, state)
             # Spread evaluation yields individual arguments, not one object
@@ -4717,12 +4828,17 @@ class _Flow:
             if not _refs(target):
                 self.mark_array_write_contracts(
                     _Fact(refs=(('builtin', 'Array.prototype'),)), state)
-                return None
+                return self.materialize(_join(*values), state)
             first_source = 1 if uncertain != 0 else 0
             may_write = False
             for index, source in enumerate(values[first_source:], first_source):
                 refs = _refs(source)
                 objects = [state.heap.get(ref, {}) for ref in refs]
+                if any(_OBJECT_READ_CONTRACT in obj or '__proto__' in obj
+                       or any(_OPAQUE_CALLABLE in _refs(value) for value in obj.values())
+                       for obj in objects):
+                    self.incomplete.add('Object.assign source requires ordinary enumerable data properties')
+                    self.throws.append((frozenset(), state.copy()))
                 wildcard = _join(frozenset(source), *(obj.get(None, frozenset()) for obj in objects))
                 if wildcard:
                     self.write_property(target, None, wildcard, state)
@@ -4746,8 +4862,10 @@ class _Flow:
                     incoming = self.property(source, key, state)
                     # Missing keys on an alternative source must retain the
                     # target's old value; Object.assign does not delete them.
-                    definite = (uncertain is None or index < uncertain) and refs and not frozenset(source) and all(
+                    definite = ((uncertain is None or index < uncertain) and refs and not frozenset(source)
+                        and not getattr(source, 'scalar_alternative', False) and all(
                         key in obj and not getattr(obj[key], 'absent', False) for obj in objects)
+                    )
                     self.write_property(target, key, incoming, state, optional=not definite or not writable)
             if may_write and not plain:
                 self.mark_array_write_contracts(
@@ -5023,7 +5141,7 @@ class _Flow:
         if (report and key == 'from' and ('builtin', 'Array') in _refs(receiver)
                 and self.native_target(name, state) is None):
             self.incomplete.add('Array.from requires a known native or selected callable')
-        if (report and key in _OBJECT_PROJECTION_NAMES and ('builtin', 'Object') in _refs(receiver)
+        if (report and key in {*_OBJECT_PROJECTION_NAMES, 'assign'} and ('builtin', 'Object') in _refs(receiver)
                 and self.native_target(name, state) is None):
             self.incomplete.add(f'Object.{key} requires a known native or selected callable')
         return None, receiver
@@ -5146,7 +5264,7 @@ class _Flow:
         # Integer-bound transfers read source literals at *actual* argument
         # positions. One spread at the call site can supply zero or many slots.
         bounds = native and (native[0] in {'array-fill-call', 'array-fill-apply', 'projection-call', 'projection-apply'} or (
-            native[0] == 'object-projection' and native[2] == 'groupBy') or (
+            native[0] == 'object-projection' and native[2] in {'groupBy', 'assign'}) or (
             native[0] == 'reflect' and native[2] == 'apply') or (
             native[0] == 'array' and native[2] in {
                 'at', 'fill', 'splice', 'slice', 'copyWithin', 'toSpliced', 'with', 'flat'}))

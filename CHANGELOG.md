@@ -10,6 +10,12 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Follow native JavaScript `Object.assign` through saved and helper-returned
+  callables, `.call()`, `.apply()` and `Reflect.apply()`. Preserve shallow aliases,
+  ordered source writes, evaluated argument effects and nullish-target throws.
+  Keep unsupported accessor, descriptor and adapter behavior explicitly partial
+  instead of reporting an unproved clean result.
+
 - Complete synchronous module-level Python `any()` / `all()` predicates over
   proven native text and current primitive loop values, including Path readers
   and captured string methods. Preserve short-circuit effects, retained opaque

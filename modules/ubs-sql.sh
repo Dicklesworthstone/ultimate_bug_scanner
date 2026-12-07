@@ -4,7 +4,7 @@
 set -Eeuo pipefail
 
 # Bootstrap the same checksum-pinned shared library as the other modules.
-UBS_LIB_CHECKSUM="c8d0c1c1857a80dfad7c2871d1fe5b00c837bffa222e357df4312da151e328da"
+UBS_LIB_CHECKSUM="72c3d159582a46553e613a127625ba85c0449275cdea2e8ed68473b484715ed9"
 UBS_MODULE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -n "${UBS_VERIFIED_ASSET_DIR:-}" ]]; then
   if [[ -f "${UBS_VERIFIED_ASSET_DIR}/lib/ubs-common.sh" ]]; then

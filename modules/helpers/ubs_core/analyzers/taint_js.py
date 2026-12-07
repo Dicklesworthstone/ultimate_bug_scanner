@@ -49,6 +49,7 @@ _OPAQUE_CALLABLE = ('builtin', 'opaque-callable')
 _ARRAY_FROM = ('builtin', 'Array.from')
 _ARRAY_AT = ('builtin', 'Array.prototype.at')
 _ARRAY_FILL = ('builtin', 'Array.prototype.fill')
+_REFLECT_SET = ('builtin', 'Reflect.set')
 _OBJECT_PROJECTION_NAMES = ('keys', 'values', 'entries', 'fromEntries', 'groupBy')
 _OBJECT_CALLABLES = {('builtin', 'Object.' + name): name
                      for name in (*_OBJECT_PROJECTION_NAMES, 'assign')}
@@ -1672,6 +1673,11 @@ class _Flow:
                     state.heap.setdefault(native, {})
                     selected.append(_Fact(refs=(native,)))
                     continue
+            if ref == ('builtin', 'Reflect') and key == 'set' and not any(
+                    name in slots for name in ('set', None, '__proto__', *_HEAP_METADATA)):
+                state.heap.setdefault(_REFLECT_SET, {})
+                selected.append(_Fact(refs=(_REFLECT_SET,)))
+                continue
             if key in {'at', 'fill'} and (ref in state.array_lengths or ref == ('builtin', 'Array.prototype')):
                 prototype = state.heap.get(('builtin', 'Array.prototype'), {})
                 if not any(name in slots or name in prototype for name in (
@@ -2570,6 +2576,72 @@ class _Flow:
         return not any(any(key in state.heap.get(ref, {})
                            for key in (_ARRAY_WRITE_CONTRACT, '__proto__', None))
                        for ref in prototypes)
+
+    def reflective_set(self, prepared, state, location, *, certain=True):
+        """Apply native [[Set]] to a proven ordinary receiver, returning a Boolean.
+
+        The target chooses the property descriptor; an explicit fourth operand
+        chooses the object that receives the data write. Accessors, proxies and
+        coercion protocols remain incomplete instead of certifying an overwrite.
+        """
+        actual, uncertain, _missing, kinds = prepared
+        values = [value for value, _absent in actual]
+        boolean = _Fact(non_array=True)
+        if ((uncertain is None and not values)
+                or kinds.get(0) in {'null', 'undefined', 'noniterable'}
+                or location is not None and re.match(r'new\s+', self.engine.text[location:])):
+            self.throws.append((frozenset(), state.copy()))
+            if certain:
+                raise _NoNormalCompletion
+            return boolean
+        if uncertain is not None:
+            self.incomplete.add('Reflect.set requires known argument positions')
+            self.mark_array_write_contracts(_join(*values), state, recursive=True, objects=True)
+            self.throws.append((frozenset(), state.copy()))
+            return boolean
+        target = values[0]
+        if getattr(target, 'non_array', False) and not _refs(target):
+            # Reflect.set rejects primitives, unlike Object.assign's boxing.
+            self.throws.append((frozenset(), state.copy()))
+            if certain:
+                raise _NoNormalCompletion
+            return boolean
+        key_fact = values[1] if len(values) > 1 else _Fact(non_array=True, key_value='undefined')
+        key = getattr(key_fact, 'key_value', None)
+        value = values[2] if len(values) > 2 else _ABSENT
+        receiver = values[3] if len(values) > 3 else target
+
+        def ordinary(fact):
+            return (self.ordinary_heap_object(fact, state)
+                    and not getattr(fact, 'absent', False)
+                    and not getattr(fact, 'scalar_alternative', False)
+                    and self.object_assign_target_contract(fact, state)
+                    and all(not any(marker in state.heap[ref] for marker in (
+                        None, '__proto__', *_HEAP_METADATA)) for ref in _refs(fact)))
+
+        target_plain = ordinary(target)
+        key_plain = (key is not None and not frozenset(key_fact) and not _refs(key_fact)
+                     and not getattr(key_fact, 'absent', False) and key != '__proto__')
+        # Without a setter on the target/prototype, a primitive receiver merely
+        # returns false. The already-evaluated value operand has no write effect.
+        if target_plain and key_plain and len(values) > 3 and (
+                kinds.get(3) in {'null', 'undefined', 'noniterable'}
+                or getattr(receiver, 'non_array', False) and not _refs(receiver)):
+            return boolean
+        receiver_plain = ordinary(receiver)
+        length_write = key == 'length' and any(ref in state.array_lengths for ref in _refs(receiver))
+        proven = certain and target_plain and receiver_plain and key_plain and not length_write
+        if not proven:
+            self.incomplete.add('Reflect.set requires ordinary writable data properties and a primitive property key')
+            self.throws.append((frozenset(), state.copy()))
+        # An uncertain key or descriptor can leave the old slot untouched. Use
+        # the common weak-write path so aliases, summaries and sibling fields
+        # retain their existing evidence; only a proven exact write can kill it.
+        self.write_property(receiver, key, value, state, optional=not proven)
+        if not proven:
+            self.mark_array_write_contracts(_join(target, receiver, key_fact), state, objects=True)
+            self.throws.append((frozenset(), state.copy()))
+        return boolean
 
     def descriptor_preserves_enumeration(self, method, arguments, prepared, state):
         """Prove a literal data descriptor retains enumerable own properties.
@@ -4506,6 +4578,11 @@ class _Flow:
         receiver_name, dot, method = name.rpartition('.')
         if not dot:
             target = self.reference(name, state)
+            if _REFLECT_SET in _refs(target):
+                proven = (_refs(target) == {_REFLECT_SET} and not frozenset(target)
+                          and not getattr(target, 'absent', False)
+                          and not getattr(target, 'scalar_alternative', False))
+                return 'reflect-set' if proven else 'reflect-set-unknown', target, 'set'
             projection = self.object_projection_target(target)
             if projection is not None:
                 return projection
@@ -4533,6 +4610,14 @@ class _Flow:
         for key in parts[1:]:
             receiver = self.property(receiver, key, state)
         refs = _refs(receiver)
+        if _REFLECT_SET in refs:
+            owners = (_REFLECT_SET, ('builtin', 'Function.prototype'), ('builtin', 'Object.prototype'))
+            proven = (method == 'call' and refs == {_REFLECT_SET} and not frozenset(receiver)
+                      and not getattr(receiver, 'absent', False)
+                      and not getattr(receiver, 'scalar_alternative', False)
+                      and not any(key in state.heap.get(owner, {}) for owner in owners
+                                  for key in (method, None, '__proto__', *_HEAP_METADATA)))
+            return 'reflect-set-call' if proven else 'reflect-set-unknown', receiver, method
         projection = self.object_projection_target(receiver)
         if projection is not None:
             if projection[0] == 'object-projection' and method in {'call', 'apply'}:
@@ -4551,6 +4636,14 @@ class _Flow:
             # need a separate proof; the captured native must not vanish.
             return 'array-from-unknown', receiver, method
         target = self.property(receiver, method, state)
+        if _REFLECT_SET in _refs(target):
+            proven = (_refs(target) == {_REFLECT_SET} and not frozenset(target)
+                      and not getattr(target, 'absent', False)
+                      and not getattr(target, 'scalar_alternative', False))
+            return 'reflect-set' if proven else 'reflect-set-unknown', target, 'set'
+        if (method == 'set' and ('builtin', 'Reflect') in refs
+                and not any(_function_scope(ref) is not None for ref in _refs(target))):
+            return 'reflect-set-unknown', target, method
         projection = self.object_projection_target(target)
         if projection is not None:
             return projection
@@ -4616,6 +4709,25 @@ class _Flow:
         kind, receiver, method = native
         actual, uncertain, missing, kinds = prepared
         values = [value for value, _missing in actual]
+        if kind == 'reflect-set':
+            return self.reflective_set(prepared, state, location)
+        if kind == 'reflect-set-call':
+            if uncertain == 0:
+                self.incomplete.add('Reflect.set.call requires known argument positions')
+                self.mark_array_write_contracts(_join(*values), state, recursive=True, objects=True)
+                return _Fact(non_array=True)
+            shifted = (actual[1:], None if uncertain is None else uncertain - 1,
+                       {index - 1 for index in missing if index > 0},
+                       {index - 1: item_kind for index, item_kind in kinds.items() if index > 0})
+            return self.reflective_set(shifted, state, location)
+        if kind == 'reflect-set-unknown':
+            self.incomplete.add('Reflect.set requires a proven native callable and invocation')
+            self.escape_callbacks(values, state)
+            if method == 'set':
+                self.reflective_set(prepared, state, location, certain=False)
+            else:
+                self.mark_array_write_contracts(_join(*values), state, recursive=True, objects=True)
+            return self.materialize(_join(*values), state)
         if kind == 'array' and (getattr(receiver, 'absent', False)
                                 or getattr(receiver, 'scalar_alternative', False)):
             # The selected value need not be the modeled array. A primitive
@@ -4682,6 +4794,11 @@ class _Flow:
             return self.array_fill(target, arguments[1:], shifted_prepared, state)
         if kind in {'reflect', 'reflect-unknown'} and method == 'apply':
             targets = values if uncertain == 0 else values[:1]
+            if any(_REFLECT_SET in _refs(target) for target in targets):
+                self.incomplete.add('Reflect.set requires a supported reflective invocation')
+                self.escape_callbacks(values, state)
+                self.mark_array_write_contracts(_join(*values), state, recursive=True, objects=True)
+                return self.materialize(_join(*values), state)
             projection = self.object_projection_target(_alternatives(*targets)) if targets else None
             if projection is not None:
                 if kind == 'reflect' and projection[0] == 'object-projection' and uncertain != 0:
@@ -5263,7 +5380,8 @@ class _Flow:
             self.throws.append((frozenset(), state.copy()))
         # Integer-bound transfers read source literals at *actual* argument
         # positions. One spread at the call site can supply zero or many slots.
-        bounds = native and (native[0] in {'array-fill-call', 'array-fill-apply', 'projection-call', 'projection-apply'} or (
+        bounds = native and (native[0] in {'array-fill-call', 'array-fill-apply', 'projection-call', 'projection-apply',
+                                         'reflect-set', 'reflect-set-call', 'reflect-set-unknown'} or (
             native[0] == 'object-projection' and native[2] in {'groupBy', 'assign'}) or (
             native[0] == 'reflect' and native[2] == 'apply') or (
             native[0] == 'array' and native[2] in {
@@ -5709,8 +5827,9 @@ class _Flow:
                         # Their deletion must not make lookup recreate them.
                         for member in (('at', 'fill') if key is None else (key,)):
                             slots[member] = _ABSENT
-                    if ref == ('builtin', 'Reflect') and key in {None, 'apply'}:
-                        slots['apply'] = _ABSENT
+                    if ref == ('builtin', 'Reflect') and key in {None, 'apply', 'set'}:
+                        for member in (('apply', 'set') if key is None else (key,)):
+                            slots[member] = _ABSENT
                     if ref == ('builtin', 'Function.prototype') and key in {None, 'call', 'apply', 'bind'}:
                         for member in (('call', 'apply', 'bind') if key is None else (key,)):
                             slots[member] = _ABSENT
@@ -5971,6 +6090,8 @@ class _Flow:
                 if method_receiver is not None:
                     escaped.append(method_receiver)
                 self.escape_callbacks(escaped, state)
+                if not sink and any(_REFLECT_SET in _refs(value) for value in escaped):
+                    self.incomplete.add('Reflect.set callable escaped to an unsupported call')
             proof_role, proof_value = 'other', None
             if isinstance(callee, _Scope) and callee.generator:
                 # A generator call creates an iterator; it does not execute
@@ -6190,12 +6311,20 @@ class _Flow:
             if '.' in name and name in state and not _refs(self.reference(name.split('.')[0], state)):
                 facts.append(state[name])
         result = _join(*facts)
+        reflect_writer = _REFLECT_SET in _refs(result)
         opaque_calls = ([match for match in re.finditer(
             r'(?:[)\]>]\s*(?:\?\.\s*)?|\?\.\s*|[\w$)\]>]\s*!\s*)\(', code[start:end])
             if text[start + match.end() - 1] in '(`'
             and (not match.group().startswith('>') or self.generic_arguments_before(start, start + match.start()))]
-            if self.rule == 'js.taint.sql' and self.engine.drizzle_imports else [])
-        if opaque_calls:
+            if reflect_writer or self.rule == 'js.taint.sql' and self.engine.drizzle_imports else [])
+        if reflect_writer and any(remainder[match.end() - 1] == '('
+                                  and text[start + match.end() - 1] == '(' for match in opaque_calls):
+            # Grouped and returned calls bypass ordinary dispatch. A captured
+            # writer in an unconsumed call cannot certify the receiver clean.
+            self.incomplete.add('Reflect.set requires supported callable syntax')
+            self.mark_array_write_contracts(result, state, recursive=True, objects=True)
+            self.throws.append((self.materialize(result, state), state.copy()))
+        if opaque_calls and self.rule == 'js.taint.sql' and self.engine.drizzle_imports:
             # Computed/grouped calls and calls of returned functions are not
             # local summaries in this frontend. Their results can be raw SQL
             # wrappers even when the argument is an ordinary request scalar.
@@ -6791,8 +6920,11 @@ class _Engine:
         self.text, self.code = text, code
         self.has_object_projections = any(name in text for name in _OBJECT_PROJECTION_NAMES)
         key_constructors = [name for name in ('fromEntries', 'groupBy') if name in text]
-        self.tracks_property_keys = bool(key_constructors)
-        self.key_construction_label = ' / '.join('Object.' + name for name in key_constructors)
+        key_operations = ['Object.' + name for name in key_constructors]
+        if 'Reflect' in text:
+            key_operations.append('Reflect.set')
+        self.tracks_property_keys = bool(key_operations)
+        self.key_construction_label = ' / '.join(key_operations)
         self.has_property_key_updates = self.tracks_property_keys and _KEY_UPDATE.search(code) is not None
         # Allocation-site contexts are finite but their heap shapes can grow
         # exponentially through a small chain of binary factories. Count the

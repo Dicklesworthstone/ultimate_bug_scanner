@@ -70,6 +70,193 @@ class HeapTaintTests(unittest.TestCase):
     def test_write_through_alias_reaches_original(self):
         self.scan('const box = {}; const alias = box; alias.html = req.query.html; res.send(box.html);', 'xss')
 
+    def test_reflect_set_native_identity_aliases_and_helpers(self):
+        cases = (
+            ('', 'Reflect.set(box,"html",req.query.html)'),
+            ('const put=Reflect.set;', 'put(box,"html",req.query.html)'),
+            ('const {set:put}=Reflect;', 'put(box,"html",req.query.html)'),
+            ('const api={put:Reflect.set};', 'api.put(box,"html",req.query.html)'),
+            ('function put(box,value){Reflect.set(box,"html",value);}', 'put(box,req.query.html)'),
+            ('function put(fn,box,value){fn(box,"html",value);}', 'put(Reflect.set,box,req.query.html)'),
+            ('function get(){return Reflect.set;} const put=get();', 'put(box,"html",req.query.html)'),
+            ('function put(box,value,fn=Reflect.set){fn(box,"html",value);}', 'put(box,req.query.html)'),
+            ('', 'Reflect["set"](box,"html",req.query.html)'),
+            ('', 'Reflect.set.call(null,box,"html",req.query.html)'),
+        )
+        for setup, call in cases:
+            source = 'const box={html:"safe"}; const alias=box; ' + setup + call + '; res.send(alias.html);'
+            with self.subTest(setup=setup, call=call):
+                self.assert_runtime_sends(source, ['review-input'])
+                self.scan_sort(source, 'xss')
+
+    def test_reflect_set_clean_overwrites_boolean_results_and_field_precision(self):
+        for call, sent in (
+            ('Reflect.set(box,"html","safe")', 'box.html'),
+            ('Reflect.set(box,"other",req.query.html)', 'box.safe'),
+            ('Reflect.set(box,"html",req.query.html)', 'result'),
+            ('Reflect.set(box,"html",req.query.html,null)', 'result'),
+        ):
+            source = ('const box={html:req.query.html,safe:"safe"}; const result=' + call
+                      + '; res.send(' + sent + ');')
+            with self.subTest(call=call, sent=sent):
+                self.assert_runtime_sends(source, [False if ',null)' in call else True] if sent == 'result' else ['safe'])
+                self.scan_sort(source)
+        source = ('const box={html:"safe"}; Reflect.set(box,"html",req.query.html,null); res.send(box.html);')
+        self.assert_runtime_sends(source, ['safe'])
+        self.scan_sort(source)
+
+    def test_reflect_set_optional_receiver_and_stored_object_identity(self):
+        source = ('const target={html:"safe"}; const receiver={}; const value={html:"safe"}; '
+                  'Reflect.set(target,"child",value,receiver); value.html=req.query.html; '
+                  'res.send(receiver.child.html); res.send(target.html); res.send(target.child);')
+        self.assert_runtime_sends(source, ['review-input', 'safe', None])
+        self.scan_sort(source, 'xss')
+        source = ('const values=["safe"]; Reflect.set(values,0,req.query.html); res.send(values[0]);')
+        self.assert_runtime_sends(source, ['review-input'])
+        self.scan_sort(source, 'xss')
+
+    def test_reflect_set_preserves_captured_key_and_callee_before_arguments(self):
+        cases = (
+            ('let key="html"; function value(){key="other";return req.query.html;}',
+             'Reflect.set(box,key,value())'),
+            ('function value(){Reflect.set=(object,key,input)=>false;return req.query.html;}',
+             'Reflect.set(box,"html",value())'),
+            ('const put=Reflect.set; Reflect.set=(object,key,input)=>false;',
+             'put(box,"html",req.query.html)'),
+        )
+        for setup, call in cases:
+            source = 'const box={html:"safe"}; ' + setup + call + '; res.send(box.html);'
+            with self.subTest(setup=setup):
+                self.assert_runtime_sends(source, ['review-input'])
+                self.scan_sort(source, 'xss')
+
+    def test_reflect_set_known_keys_spreads_and_selected_overrides(self):
+        for setup, call in (
+            ('const key="html";', 'Reflect.set(box,key,req.query.html)'),
+            ('function key(){return "html";}', 'Reflect.set(box,key(),req.query.html)'),
+            ('const args=[box,"html",req.query.html];', 'Reflect.set(...args)'),
+            ('', 'Reflect.set(...[box,"html"],req.query.html)'),
+            ('const Reflect={set(target,key,value){target.html=value;return true;}};',
+             'Reflect.set(box,"html",req.query.html)'),
+        ):
+            source = 'const box={}; ' + setup + call + '; res.send(box.html);'
+            with self.subTest(setup=setup, call=call):
+                self.assert_runtime_sends(source, ['review-input'])
+                self.scan_sort(source, 'xss')
+        source = ('const Reflect={set(target,key,value){return true;}}; const box={html:"safe"}; '
+                  'Reflect.set(box,"html",req.query.html); res.send(box.html);')
+        self.assert_runtime_sends(source, ['safe'])
+        self.scan_sort(source)
+
+    def test_reflect_set_shared_sink_domains_and_specific_sanitizers(self):
+        findings = self.scan_sort('const box={};\nReflect.set(box,"value",req.query.html);\n'
+                                 'res.send(box.value);\neval(box.value);\nshell.exec(box.value);\n'
+                                 'db.query(box.value);', 'xss', 'eval', 'command', 'sql')
+        self.assertEqual([(row['rule'].rsplit('.', 1)[-1], row['line']) for row in findings],
+                         [('xss', 3), ('eval', 4), ('command', 5), ('sql', 6)])
+        self.scan_sort('const box={}; Reflect.set(box,"html",DOMPurify.sanitize(req.query.html)); '
+                       'res.send(box.html); eval(box.html);', 'eval')
+
+    def test_reflect_set_opaque_protocols_preserve_independent_findings(self):
+        for setup, call in (
+            ('Object.freeze(box);', 'Reflect.set(box,"html",req.query.html)'),
+            ('Object.defineProperty(box,"html",{set(value){void value;}});',
+             'Reflect.set(box,"html",req.query.html)'),
+            ('const key={toString(){return "html";}};', 'Reflect.set(box,key,req.query.html)'),
+            ('', 'Reflect.set(box,req.query.html,"safe")'),
+            ('', 'Reflect.set(box,"__proto__",req.query.html)'),
+            ('const put=Reflect.set;', 'put.apply(null,[box,"html",req.query.html])'),
+        ):
+            source = 'const box={}; ' + setup + call + '; res.send(req.query.html);'
+            with self.subTest(setup=setup, call=call):
+                self.scan_sort(source, 'xss', partial='Reflect.set')
+        self.scan_sort('const box={html:req.query.html}; Object.freeze(box); '
+                       'Reflect.set(box,"html","safe"); res.send(box.html);', 'xss', partial='Reflect.set')
+
+    def test_reflect_set_primitive_target_has_no_normal_completion(self):
+        for target in ('null', 'undefined', '0', 'false', '"text"'):
+            source = ('try { Reflect.set(' + target + ',"html",req.query.html); '
+                      'res.send(req.query.html); } catch(error) { res.send("caught"); }')
+            with self.subTest(target=target):
+                self.assert_runtime_sends(source, ['caught'])
+                self.scan_sort(source)
+
+    def test_reflect_set_unproven_callable_keeps_normal_continuation(self):
+        for call in ('Reflect.set(null,"html","safe")', 'Reflect.set()',
+                     'new Reflect.set(null,"html","safe")'):
+            source = 'Reflect.set=externalSetter; ' + call + '; res.send(req.query.html);'
+            with self.subTest(call=call):
+                self.assert_runtime_sends('function externalSetter(){return true;} ' + source,
+                                          ['review-input'])
+                self.scan_sort(source, 'xss', partial='Reflect.set')
+
+    def test_reflect_set_unmodeled_invocations_preserve_findings_and_report_partial(self):
+        for setup, operation in (
+            ('const put=Reflect.set;', 'Reflect.apply(put,null,[box,"html",req.query.html])'),
+            ('const put=Reflect.set;', '(put)(box,"html",req.query.html)'),
+            ('function get(){return Reflect.set;}', 'get()(box,"html",req.query.html)'),
+            ('const put=Reflect.set;', 'invoke(put,box,"html","safe")'),
+        ):
+            source = ('const box={html:"safe"};\n' + setup + '\nres.send(req.query.html);\n'
+                      + operation + ';\nres.send(box.html);\nres.send(req.query.html);')
+            with self.subTest(operation=operation):
+                findings = self.scan_sort(source, 'xss', 'xss', partial='Reflect.set')
+                self.assertEqual([(row['rule'], row['line']) for row in findings],
+                                 [('javascript.taint.xss', 3), ('javascript.taint.xss', 6)])
+        # Selected helpers retain the supported native transfer. Merely
+        # observing the function at a known sink does not invoke the writer.
+        self.scan_sort('function invoke(fn,box){fn(box,"html","safe");} '
+                       'const box={html:req.query.html}; invoke(Reflect.set,box); res.send(box.html);')
+        self.scan_sort('const put=Reflect.set; res.send(put);')
+
+    @unittest.skipUnless(shutil.which('ast-grep') or os.environ.get('UBS_AST_GREP_BIN'),
+                         'real module and meta-runner integration requires ast-grep')
+    def test_reflect_set_public_formats_selection_and_partial_status(self):
+        cases = (
+            ('unsafe', 'const box={};\nReflect.set(box,"html",req.query.html);\nres.send(box.html);\n',
+             [('javascript.taint.xss', 3, 1)], False),
+            ('clean', 'const box={html:req.query.html};\nReflect.set(box,"html","safe");\nres.send(box.html);\n',
+             [], False),
+            ('partial', 'const box={html:req.query.html};\nObject.freeze(box);\n'
+             'Reflect.set(box,"html","safe");\nres.send(box.html);\n',
+             [('javascript.taint.xss', 4, 1)], True),
+        )
+        artifacts = ROOT / 'test-suite/artifacts/javascript-reflect-set-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='formats-', dir=artifacts))
+        for name, source, expected, partial in cases:
+            project = scratch / name
+            project.mkdir()
+            target = project / 'handler.js'
+            target.write_text(source, encoding='utf-8')
+            (project / 'unselected.js').write_text('res.send(req.query.html);\n', encoding='utf-8')
+            for meta, fmt in itertools.product((False, True), ('json', 'sarif')):
+                with self.subTest(case=name, meta=meta, format=fmt):
+                    self.sort_public_report(target, project / f'{meta}-{fmt}', meta=meta, fmt=fmt,
+                                            expected=expected, partial=partial, partial_reason='Reflect.set')
+
+    @unittest.skipUnless(shutil.which('ast-grep') or os.environ.get('UBS_AST_GREP_BIN'),
+                         'real meta-runner cache integration requires ast-grep')
+    def test_reflect_set_public_cache_edit_and_suppression(self):
+        artifacts = ROOT / 'test-suite/artifacts/javascript-reflect-set-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='cache-', dir=artifacts))
+        target = scratch / 'handler.js'
+        unsafe = 'const box={};\nReflect.set(box,"html",req.query.html);\nres.send(box.html);\n'
+        clean = unsafe.replace('req.query.html', '"safe"')
+        suppressed = unsafe.replace('res.send(box.html);',
+                                    'res.send(box.html); // ubs:ignore[javascript.taint.xss]')
+        for index, (source, expected, hits) in enumerate((
+            (unsafe, [('javascript.taint.xss', 3, 1)], 0),
+            (unsafe, [('javascript.taint.xss', 3, 1)], 1),
+            (clean, [], 0), (suppressed, [], 0),
+        )):
+            with self.subTest(index=index):
+                target.write_text(source, encoding='utf-8')
+                report = self.sort_public_report(target, scratch / f'cache-{index}', meta=True,
+                                                fmt='json', expected=expected, cache=True)
+                self.assertEqual(report['profile']['cache_hits'], hits, report)
+
     def test_nested_factory_captures_unassigned_parameter(self):
         factory = ('function simulate(label) { function get() { return { note: label }; } '
                    'return get(); }\n')

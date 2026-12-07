@@ -381,14 +381,16 @@ class _HeaderFlow(flow._Flow):
                 fact = _prove(state.value(name), frozenset({_CR if text == '\r' else _LF}))
                 self.write_name(state, name, fact, state.bindings.get(name), flow.NO_REFERENCES)
 
-    def invoke(self, node, state, callee, inputs, *, resumed=None, native_callback=False):
+    def invoke(self, node, state, callee, inputs, *, resumed=None, native_callback=False,
+               native_callback_exceptions=False):
         if resumed is not None:
             # Resuming a local coroutine can use an Await node, which has no
             # Call.func/args. Its body already owns header sinks and encoder
             # operations; project that summary at the resume site without
             # reclassifying or re-evaluating its original call syntax.
             return super().invoke(node, state, callee, inputs, resumed=resumed,
-                                  native_callback=native_callback)
+                                  native_callback=native_callback,
+                                  native_callback_exceptions=native_callback_exceptions)
         target = callee.binding
         name = target.name if isinstance(target, flow._BoundCallable) else target if isinstance(target, str) else callee.fallback_name
         name = name or ''
@@ -412,7 +414,8 @@ class _HeaderFlow(flow._Flow):
                 if _module_refs(self.expression_bindings.get(expression)):
                     self.mutate(self.expression_references.get(expression, flow.NO_REFERENCES), flow.CLEAN, state)
         result = super().invoke(node, state, callee, inputs, resumed=resumed,
-                                native_callback=native_callback)
+                                native_callback=native_callback,
+                                native_callback_exceptions=native_callback_exceptions)
         if local:
             return result
         if name in RESPONSE_FACTORIES or short in RESPONSE_FACTORIES:

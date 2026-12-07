@@ -2247,6 +2247,49 @@ class LDAPFlowTests(unittest.TestCase):
                 )
         self.check_cases(cases)
 
+    def test_zip_longest_callbacks_preserve_ldap_domains_and_columns(self):
+        cases = {}
+        for domain, operand, unsafe in (
+                ('raw', 'value', True),
+                ('filter-escaped', 'escape_filter_chars(value)', False),
+                ('dn-escaped', 'escape_dn_chars(value)', True)):
+            marker = '  # ldap-finding' if unsafe else ''
+            cases[f'zip-longest-map-{domain}'] = (
+                'import itertools\n'
+                'from ldap3 import Connection\n'
+                'from ldap3.utils.conv import escape_filter_chars\n'
+                'from ldap3.utils.dn import escape_rdn as escape_dn_chars\n'
+                "directory = Connection('directory.invalid')\n"
+                'def selected(value): return value\n'
+                "rows = itertools.zip_longest(map(selected, (input(),)), ('fixed', 'tail'), fillvalue='fixed')\n"
+                'for value, fixed in rows:\n'
+                f"    directory.search('dc=example', {operand}){marker}\n"
+                "    directory.search('dc=example', fixed)\n"
+            )
+        self.check_cases(cases)
+
+    def test_zip_longest_callback_exception_keeps_ldap_cursor_provenance(self):
+        self.check_cases({'zip-longest-exception': '''
+            import itertools
+            from ldap3 import Connection
+            directory = Connection('directory.invalid')
+            def fail(value):
+                raise ValueError
+            left = itertools.chain(('consumed', input()))
+            right = map(fail, ('error', 'never'))
+            rows = itertools.zip_longest(left, right, fillvalue='fixed')
+            try:
+                next(rows)
+                directory.search('dc=example', input())
+            except ValueError:
+                pass
+            empty = next(rows, ('fixed', 'fixed'))
+            remaining = next(left)
+            directory.search('dc=example', empty[0])
+            directory.search('dc=example', empty[1])
+            directory.search('dc=example', remaining)  # ldap-finding
+        '''})
+
     def test_native_callback_lifetime_boundaries_retain_ldap_findings(self):
         for name, definition, iterator in (
                 ('map', 'def selected(value):\n    owned = opaque_factory()\n    return value\n',
@@ -2256,7 +2299,9 @@ class LDAPFlowTests(unittest.TestCase):
                 ('starmap', 'def selected(value):\n    owned = opaque_factory()\n    return value\n',
                  'itertools.starmap(selected, ((input(),),))'),
                 ('starmap-concatenation', 'def selected(prefix, value):\n    return prefix + value\n',
-                 "itertools.starmap(selected, (('uid=', input()),))")):
+                 "itertools.starmap(selected, (('uid=', input()),))"),
+                ('zip-longest-nested-compress', 'def selected(value):\n    raise ValueError\n',
+                 "itertools.zip_longest(itertools.compress(map(selected, (input(),)), (True,)), ('fixed',))")):
             with self.subTest(iterator=name):
                 source = (
                     'import itertools\n'
@@ -3829,6 +3874,44 @@ class HeaderInjectionFlowTests(unittest.TestCase):
                 )
         self.check_cases(cases)
 
+    def test_zip_longest_callbacks_preserve_header_proofs_and_columns(self):
+        cases = {}
+        for encoding, operand, unsafe in (
+                ('raw', 'value', True),
+                ('escaped', "quote(value, safe='')", False),
+                ('decoded', "unquote(quote(value, safe=''))", True)):
+            marker = '  # header-finding' if unsafe else ''
+            cases[f'zip-longest-map-{encoding}'] = (
+                'import itertools\n'
+                'from urllib.parse import quote, unquote\n'
+                'def selected(value): return value\n'
+                "rows = itertools.zip_longest(map(selected, (input(),)), ('fixed', 'tail'), fillvalue='fixed')\n"
+                'for value, fixed in rows:\n'
+                f"    response.headers['X-Selected'] = {operand}{marker}\n"
+                "    response.headers['X-Fixed'] = fixed\n"
+            )
+        self.check_cases(cases)
+
+    def test_zip_longest_callback_exception_keeps_header_cursor_provenance(self):
+        self.check_cases({'zip-longest-exception': '''
+            import itertools
+            def fail(value):
+                raise ValueError
+            left = itertools.chain(('consumed', input()))
+            right = map(fail, ('error', 'never'))
+            rows = itertools.zip_longest(left, right, fillvalue='fixed')
+            try:
+                next(rows)
+                response.headers['X-Unreached'] = input()
+            except ValueError:
+                pass
+            empty = next(rows, ('fixed', 'fixed'))
+            remaining = next(left)
+            response.headers['X-Empty-Left'] = empty[0]
+            response.headers['X-Empty-Right'] = empty[1]
+            response.headers['X-Remaining'] = remaining  # header-finding
+        '''})
+
     def test_native_callback_lifetime_boundaries_retain_header_findings(self):
         for name, definition, iterator in (
                 ('map', 'def selected(value):\n    owned = opaque_factory()\n    return value\n',
@@ -3838,7 +3921,9 @@ class HeaderInjectionFlowTests(unittest.TestCase):
                 ('starmap', 'def selected(value):\n    owned = opaque_factory()\n    return value\n',
                  'itertools.starmap(selected, ((input(),),))'),
                 ('starmap-concatenation', 'def selected(prefix, value):\n    return prefix + value\n',
-                 "itertools.starmap(selected, (('name=', input()),))")):
+                 "itertools.starmap(selected, (('name=', input()),))"),
+                ('zip-longest-nested-compress', 'def selected(value):\n    raise ValueError\n',
+                 "itertools.zip_longest(itertools.compress(map(selected, (input(),)), (True,)), ('fixed',))")):
             with self.subTest(iterator=name):
                 source = (
                     'import itertools\n'

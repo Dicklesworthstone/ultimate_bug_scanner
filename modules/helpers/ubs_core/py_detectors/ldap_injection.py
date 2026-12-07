@@ -899,10 +899,12 @@ class _LDAPFlow(flow._Flow):
             self.effect('ldap-dn', node, 'LDAPSearch base', self._operands(
                 node, inputs, state, (0,), {'base_dn'}))
 
-    def invoke(self, node, state, callee, inputs, *, resumed=None, native_callback=False):
+    def invoke(self, node, state, callee, inputs, *, resumed=None, native_callback=False,
+               native_callback_exceptions=False):
         if resumed is not None:
             return super().invoke(node, state, callee, inputs, resumed=resumed,
-                                  native_callback=native_callback)
+                                  native_callback=native_callback,
+                                  native_callback_exceptions=native_callback_exceptions)
         target = callee.binding
         name = (target.name if isinstance(target, flow._BoundCallable)
                 else target if isinstance(target, str) else callee.fallback_name) or ''
@@ -940,7 +942,8 @@ class _LDAPFlow(flow._Flow):
                 if _module_refs(self.expression_bindings.get(expression)):
                     self.mutate(self.expression_references.get(expression, flow.NO_REFERENCES), flow.CLEAN, state)
         result = super().invoke(node, state, callee, inputs, resumed=resumed,
-                                native_callback=native_callback)
+                                native_callback=native_callback,
+                                native_callback_exceptions=native_callback_exceptions)
         if local:
             return result
         imported = _import_name(target)

@@ -85,7 +85,7 @@ _STDIN_CSV_PARSERS = frozenset({'csv.reader', 'csv.DictReader'})
 _ITERTOOLS_ADAPTERS = frozenset({'itertools.chain', 'itertools.chain.from_iterable',
                                'itertools.islice', 'itertools.starmap', 'itertools.compress',
                                'itertools.takewhile', 'itertools.dropwhile', 'itertools.pairwise',
-                               'itertools.batched'})
+                               'itertools.batched', 'itertools.zip_longest'})
 _STDIN_PARSER_CARRIERS = (_STDIN_EAGER_PARSERS | _STDIN_CSV_PARSERS | _STDIN_STREAMS
                           | _ITERTOOLS_ADAPTERS | {'itertools'}
                           | frozenset(_STDIN_READERS)
@@ -118,7 +118,7 @@ _SOURCE_MEMBERS = {'os': frozenset({'getenv', 'getenvb', 'environ', 'environb', 
                    'json': frozenset({'load', 'loads', 'JSONDecoder', '_default_decoder'}),
                    'tomllib': frozenset({'load', 'loads'}),
                    'itertools': frozenset({'chain', 'islice', 'starmap', 'compress', 'takewhile', 'dropwhile',
-                                          'pairwise', 'batched'}),
+                                          'pairwise', 'batched', 'zip_longest'}),
                    'itertools.chain': frozenset({'from_iterable'}),
                    **{stream: methods | {'__iter__', 'buffer', 'raw', 'readinto', 'readinto1'}
                       for stream, methods in _STDIN_METHODS.items()}}
@@ -152,6 +152,10 @@ def _distinct_components(components):
 
 class _ScopeIncomplete(AnalysisLimit):
     """A function cannot finish; independent scopes can still be analyzed."""
+
+
+class _NativeCallbackLifetimeIncomplete(AnalysisLimit):
+    """A module-owned callback stopped at an authoritative effect prefix."""
 
 
 class _ScopeLimit(_ScopeIncomplete):
@@ -706,6 +710,16 @@ class _ZipCursor:
 
 
 @dataclass(frozen=True)
+class _ZipBranches(_ZipCursor):
+    """One native pull's correlated masks and primitive child positions.
+
+    Positions follow the iterator graph, not cell references, so ordinary
+    cell remapping and helper substitution preserve this value unchanged.
+    """
+    branches: tuple = ()
+
+
+@dataclass(frozen=True)
 class _ZipIterator:
     """Captured native input rows, separate from the inert iterator handle.
 
@@ -737,6 +751,8 @@ class _ZipIterator:
     previous: object = None
     batch_size: int = 0
     batch_strict: bool = False
+    # zip_longest retains its evaluated fill value independently of inputs.
+    fill_value: object = None
 
 
 def _literal_choices(binding):
@@ -1077,7 +1093,7 @@ def _readonly_builtin_modules(nodes, parents):
     return frozenset(result)
 
 
-def _native_text_source_escapes(nodes, parents):
+def _native_text_source_escapes(nodes, parents, *, borrowed_streams=frozenset()):
     """Find exposed stdlib source namespaces before granting result types.
 
     A saved getter still depends on the live environ/stream implementation.
@@ -1178,6 +1194,10 @@ def _native_text_source_escapes(nodes, parents):
             targets = parent.targets if isinstance(parent, ast.Assign) else (parent.target,)
             if all(isinstance(target, ast.Name) for target in targets):
                 continue
+        if expression in borrowed_streams and names <= _STDIN_STREAMS:
+            # A proved native constructor has not received these evaluated
+            # arguments while its eager fill expression is still running.
+            continue
         escaped.update(name.split('.', 1)[0] for name in protected)
     return frozenset(escaped)
 
@@ -1343,6 +1363,7 @@ def _analysis_comparison_steps(a, b, evidence):
                 and a.native_streams == b.native_streams and a.mapper_call is b.mapper_call
                 and a.slice_bounds == b.slice_bounds and a.previous == b.previous
                 and a.batch_size == b.batch_size and a.batch_strict == b.batch_strict
+                and (yield (a.fill_value, b.fill_value, evidence))
                 and (yield (a.inputs, b.inputs, evidence))
                 and (yield (a.mapper, b.mapper, evidence))
                 and (yield (a.rows, b.rows, evidence)))
@@ -2485,6 +2506,7 @@ class _Flow:
         # Ownership belongs to this transfer's current constructor bindings,
         # never to a provisional earlier summary iteration.
         self.native_lazy_callbacks = set()
+        self.zip_longest_callback_owner = None
         self.mutations = {}
         self.returned_references = set()
         # Return completions may be replaced by finally or discarded while a
@@ -4479,7 +4501,8 @@ class _Flow:
                 and self.materialized_generator_binding(self.expression_bindings.get(node),
                     self.expression_references.get(node, NO_REFERENCES), state))
 
-    def materialized_generator_call(self, node, target, state, *, discarded=False, native_callback=False):
+    def materialized_generator_call(self, node, target, state, *, discarded=False, native_callback=False,
+                                    interrupted_calls=None, native_callback_exceptions=False):
         """Prove calls cannot hide owned finalizers, including exceptional exits.
 
         A primitive return alone says nothing about released locals/defaults.
@@ -4726,10 +4749,17 @@ class _Flow:
         def raised(expression):
             if isinstance(expression, ast.Name):
                 # Native filter/map catches this exact exception and may
-                # resume its input later. Other bare exception classes can
-                # require constructor arguments, so keep their old boundary.
-                return (lookup(expression.id) == 'builtins.StopIteration'
-                        and self.generator_builtins_stable())
+                # resume its input later. The selected native zero-argument
+                # exception classes also own no user values when Python
+                # instantiates a bare raise. Other classes keep their boundary.
+                identity = lookup(expression.id)
+                return (self.generator_builtins_stable()
+                        and (identity == 'builtins.StopIteration'
+                             or native_callback and native_callback_exceptions and identity in {
+                                 'builtins.Exception', 'builtins.ValueError',
+                                 'builtins.TypeError', 'builtins.RuntimeError'}
+                             and self.stdin_parser_stable(node, members={
+                                 identity.rsplit('.', 1)[-1], '__new__', '__init__'})))
             if isinstance(expression, ast.Call) and isinstance(expression.func, ast.Name):
                 identity = lookup(expression.func.id)
                 if (not expression.keywords and all(primitive(argument) for argument in expression.args)
@@ -4768,6 +4798,19 @@ class _Flow:
                     continue
                 if isinstance(statement, ast.Expr) and primitive(statement.value):
                     continue
+                if (interrupted_calls is not None and isinstance(statement, ast.Expr)
+                        and isinstance(statement.value, ast.Call)):
+                    call = statement.value
+                    if ((isinstance(call.func, ast.Name)
+                            or isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name))
+                            and not any(isinstance(argument, ast.Starred) for argument in call.args)
+                            and not any(keyword.arg is None for keyword in call.keywords)
+                            and all(primitive(argument) for argument in
+                                    (*call.args, *(keyword.value for keyword in call.keywords)))):
+                        # Retain the reached call site, never an ownership
+                        # proof for its callable, result, or following code.
+                        interrupted_calls.append(call)
+                    return False
                 if (native_callback and isinstance(statement, ast.If) and not statement.orelse
                         and len(statement.body) == 1 and isinstance(statement.body[0], ast.Raise)
                         and statement.body[0].cause is None and raised(statement.body[0].exc)
@@ -5388,6 +5431,7 @@ class _Flow:
                     cursor=map_ref(value.cursor),
                     previous=map_ref(value.previous) if value.previous is not None else None,
                     mapper=self.map_cell_bindings(value.mapper, map_ref, memo, map_objects=map_objects),
+                    fill_value=self.map_cell_bindings(value.fill_value, map_ref, memo, map_objects=map_objects),
                     references=map_objects(value.references) if map_objects else value.references)
             elif isinstance(value, (_FunctionValue, _DeferredCall)):
                 self.engine.budget.spend(1 + len(value.values))
@@ -6568,7 +6612,8 @@ class _Flow:
         self.expression_references.pop(call, None)
         try:
             fact = self.invoke(call, state, _CallTarget(mapper), _CallInputs(arguments, {}, {}),
-                               native_callback=True)
+                               native_callback=True,
+                               native_callback_exceptions=self.zip_longest_callback_owner is iterator)
         finally:
             callback_pending, self.pending = self.pending, outer_pending
         stopped = []
@@ -7166,6 +7211,232 @@ class _Flow:
                     pending.append((branch, 0, accumulated))
         return yielded, _join_states(*exhausted)
 
+    def zip_longest_later_stream_uses(self, node):
+        """Find later raw-stream uses after one direct module constructor."""
+        if self.scope is not self.engine.tree:
+            return frozenset()
+        deferred = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda,
+                    ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)
+        statement = node
+        while statement in self.engine.parents and self.engine.parents[statement] is not self.engine.tree:
+            statement = self.engine.parents[statement]
+            if isinstance(statement, deferred):
+                return frozenset()
+        if not isinstance(statement, (ast.Assign, ast.AnnAssign, ast.Expr)):
+            return frozenset()
+        body = self.engine.tree.body
+        if statement not in body:
+            return frozenset()
+        self.engine.budget.spend(len(body))
+        pending, uses = list(body[body.index(statement) + 1:]), set()
+        while pending:
+            expression = pending.pop()
+            self.engine.budget.spend()
+            if (isinstance(expression, deferred)
+                    or hasattr(ast, 'TypeAlias') and isinstance(expression, ast.TypeAlias)):
+                continue
+            if isinstance(expression, (ast.Name, ast.Attribute)) and isinstance(expression.ctx, ast.Load):
+                uses.add(expression)
+            pending.extend(ast.iter_child_nodes(expression))
+        return frozenset(uses)
+
+    def zip_longest_value(self, node, state, target, inputs):
+        """Capture lazy inputs and an inert fill value without pulling rows."""
+        if (isinstance(target, _BoundCallable) and target.producer_unproved
+                or not self.stdin_parser_stable(node, members={'zip_longest', '__iter__', '__next__'})):
+            raise AnalysisLimit('native zip_longest callable identity is unresolved; analysis is incomplete')
+        positions = self.call_positions(node, inputs.arguments, state)
+        if (inputs.keywords.keys() - {'fillvalue'} or len(positions) > _MAX_VECTOR_CONTEXT
+                or any(isinstance(expression, (ast.Starred, _ArgumentExpansion))
+                       for expression, _fact, _binding, _refs in positions)):
+            raise AnalysisLimit('native zip_longest call shape is unresolved; analysis is incomplete')
+        fill_expression = inputs.keyword_nodes.get('fillvalue')
+        if fill_expression is None:
+            key = (node, 'zip-longest-default')
+            default = self.engine.generator_literal_elements.get(key)
+            if default is None:
+                default = (ast.copy_location(ast.Constant(value=None), node),)
+                self.engine.generator_literal_elements[key] = default
+            fill_binding, fill_fact, fill_refs = default[0], CLEAN, NO_REFERENCES
+        else:
+            fill_binding = self.expression_bindings.get(fill_expression, fill_expression)
+            fill_fact = inputs.keywords['fillvalue']
+            fill_refs = self.expression_references.get(fill_expression, NO_REFERENCES)
+            if (fill_binding is None and isinstance(fill_expression, ast.Call)
+                    and not fill_expression.args and not fill_expression.keywords
+                    and self.expression_bindings.get(fill_expression.func) in {'input', 'builtins.input'}
+                    and self.stdin_parser_stable(fill_expression, members={'input'})):
+                # Argument evaluation precedes zip_longest's first __iter__.
+                # Recheck direct, proved stream arguments before construction.
+                # Earlier exposures and other native namespaces still revoke
+                # the primitive producer proof.
+                borrowed = frozenset(expression for expression, _fact, binding, _refs in positions
+                    if isinstance(expression, (ast.Name, ast.Attribute))
+                    and self.stdin_identity(binding) in _STDIN_STREAMS)
+                # A later root statement cannot change the exact string
+                # already produced here. Keep earlier/current exposures and
+                # deferred bodies; the inventory ignores only raw streams.
+                borrowed |= self.zip_longest_later_stream_uses(node)
+                if borrowed:
+                    nodes = tuple(ast.walk(self.engine.tree))
+                    self.engine.budget.spend(len(nodes))
+                    escaped = _native_text_source_escapes(nodes, self.engine.parents, borrowed_streams=borrowed)
+                    if (not escaped & {'input', 'builtins', 'sys'}
+                            and not any(engine is not self.engine
+                                and engine.native_text_source_escapes & {'input', 'builtins', 'sys'}
+                                for engine in self.engine.generator_peers)):
+                        fill_binding = _GeneratorString()
+        symbolic = set()
+        for _expression, fact, binding, _refs in (*positions, (fill_expression, fill_fact, fill_binding, fill_refs)):
+            self.require_value(binding)
+            choices = _binding_choices(binding)
+            if not choices:
+                return CLEAN
+            symbolic.update(value.parameter for value in choices if isinstance(value, _SymbolicValue))
+            if binding is None:
+                symbolic.update(trace.parameter for trace in fact if trace.parameter in self.zip_parameters)
+        if symbolic:
+            self.zip_parameters.update(symbolic)
+            return join_facts(*inputs.arguments, *inputs.keywords.values())
+        if (fill_refs & state.mutated or not all(
+                isinstance(value, (_LiteralString, _GeneratorString)) and value.format_safe
+                or isinstance(value, ast.Constant) and type(value.value)
+                in {str, bytes, int, float, complex, bool, type(None)}
+                for value in _binding_choices(fill_binding))):
+            raise AnalysisLimit('native zip_longest fillvalue ownership is unresolved; analysis is incomplete')
+        try:
+            children = tuple(self.itertools_input(state, position) for position in positions)
+        except AnalysisLimit as exc:
+            # Keep the original failure kind, observed effects, and component
+            # details while identifying the constructor that requested it.
+            exc.args = ('native zip_longest input protocol is unresolved: ' + str(exc),)
+            raise
+        count = max((len(child.rows) for child in children), default=0)
+        self.engine.budget.spend(count + len(children))
+        return self.install_zip_iterator(node, state, _ZipIterator(
+            (None,) * count, None, fill_refs | frozenset().union(*(child.references for child in children)),
+            repeating=any(child.repeating for child in children),
+            exhaustible=all(child.exhaustible for child in children), native_kind='zip_longest',
+            inputs=children, fill_value=_ArgumentVector(((fill_binding, fill_fact),), (fill_refs,))))
+
+    def zip_longest_cursor_refs(self, iterator):
+        refs, pending = [], list(iterator.inputs)
+        while pending:
+            self.engine.budget.spend()
+            child = pending.pop()
+            if child.previous is not None:
+                raise AnalysisLimit('native zip_longest retained value correlation is unresolved; analysis is incomplete')
+            if child.cursor not in refs:
+                refs.append(child.cursor)
+                pending.extend(child.inputs)
+        return tuple(refs)
+
+    @staticmethod
+    def zip_longest_cursor_binding(state, ref):
+        cells = state.cells
+        contents = cells.contents.get(ref) if cells is not None else None
+        if (contents is None or contents.bound is not True or contents.fact
+                or contents.references or ref in cells.multiple):
+            raise AnalysisLimit('native zip_longest cursor contents are unresolved; analysis is incomplete')
+        return contents.binding
+
+    def zip_longest_pack(self, iterator, states):
+        """Join a native pull only after preserving its cursor relation."""
+        if len(states) < 2:
+            return
+        refs = self.zip_longest_cursor_refs(iterator)
+        snapshots, stripped = [], None
+        for state in states:
+            self.engine.budget.spend(1 + len(refs))
+            mask = self.zip_longest_cursor_binding(state, iterator.cursor)
+            positions = tuple(self.zip_longest_cursor_binding(state, ref) for ref in refs)
+            if type(mask) is not _ZipCursor or any(type(value) is not _ZipCursor for value in positions):
+                raise AnalysisLimit('native zip_longest nested cursor alternatives are unresolved; analysis is incomplete')
+            snapshot = (mask, positions)
+            if snapshot not in snapshots:
+                snapshots.append(snapshot)
+                if len(snapshots) > _MAX_VECTOR_CONTEXT:
+                    raise AnalysisLimit('native zip_longest cursor alternatives exceed the bounded model; analysis is incomplete')
+            comparison = state.copy()
+            for ref in (iterator.cursor, *refs):
+                comparison.put_cell(ref, _CellContents(binding=_ZipCursor(0)), written=True)
+            if stripped is None:
+                stripped = comparison
+            elif stripped != comparison:
+                raise AnalysisLimit('native zip_longest non-cursor branch correlation is unresolved; analysis is incomplete')
+        if len(snapshots) > 1:
+            snapshots.sort(key=lambda item: (item[0].index, tuple(value.index for value in item[1])))
+            fork = _ZipBranches(0, tuple(snapshots))
+            for state in states:
+                state.put_cell(iterator.cursor, _CellContents(binding=fork), written=True)
+
+    def zip_longest_step(self, state, iterator, phases):
+        """Retire exhausted positions without exhausting a shared child alias."""
+        if len(phases) != 1:
+            raise AnalysisLimit('native zip_longest cursor alternatives are unresolved; analysis is incomplete')
+        phase = next(iter(phases))
+        refs = self.zip_longest_cursor_refs(iterator)
+        if isinstance(phase, _ZipBranches):
+            if any(len(positions) != len(refs) for _mask, positions in phase.branches):
+                raise AnalysisLimit('native zip_longest saved cursor graph changed; analysis is incomplete')
+            for index, ref in enumerate(refs):
+                expected = _join_bindings(*(positions[index] for _mask, positions in phase.branches))
+                if self.zip_longest_cursor_binding(state, ref) != expected:
+                    raise AnalysisLimit('native zip_longest saved child cursor changed through an alias; analysis is incomplete')
+            yielded, exhausted = [], []
+            for mask, positions in phase.branches:
+                self.engine.budget.spend(1 + len(refs))
+                branch = state.copy()
+                branch.put_cell(iterator.cursor, _CellContents(binding=mask), written=True)
+                for ref, position in zip(refs, positions):
+                    branch.put_cell(ref, _CellContents(binding=position), written=True)
+                rows, ended = self.zip_longest_step(branch, iterator, (mask,))
+                yielded.extend(rows)
+                exhausted.append(ended)
+            return yielded, _join_states(*exhausted)
+        if any(type(self.zip_longest_cursor_binding(state, ref)) is not _ZipCursor for ref in refs):
+            raise AnalysisLimit('native zip_longest child cursor alternatives are unresolved; analysis is incomplete')
+        closed = (1 << len(iterator.inputs)) - 1
+        fill = iterator.fill_value.operands[0]
+        pending = [(state.copy(), phase.index, 0, ()) for phase in phases]
+        yielded, exhausted = [], []
+        while pending:
+            current, retired, column, values = pending.pop()
+            self.engine.budget.spend(1 + len(values))
+            if retired < 0 or retired == closed:
+                current.put_cell(iterator.cursor, _CellContents(binding=_ZipCursor(-1)), written=True)
+                exhausted.append(current)
+                continue
+            if column == len(iterator.inputs):
+                current.put_cell(iterator.cursor, _CellContents(binding=_ZipCursor(retired)), written=True)
+                yielded.append((current, join_facts(*(fact for _binding, fact in values)),
+                                _ArgumentVector(values)))
+                continue
+            if retired & (1 << column):
+                pending.append((current, retired, column + 1, (*values, fill)))
+                continue
+            # A callback cannot re-enter using the outer row's stale mask.
+            current.put_cell(iterator.cursor, _CellContents(binding=None), written=True)
+            before = len(self.pending)
+            child = iterator.inputs[column]
+            # Only this immediate child's mapper has zip_longest's modeled
+            # exceptional closure. Nested adapters keep their own boundaries.
+            previous_owner, self.zip_longest_callback_owner = self.zip_longest_callback_owner, child
+            try:
+                rows, ended = self.zip_step(current, child)
+            finally:
+                self.zip_longest_callback_owner = previous_owner
+            for completion in self.pending[before:]:
+                completion.state.put_cell(iterator.cursor, _CellContents(binding=_ZipCursor(-1)), written=True)
+            if ended is not None:
+                mask = retired | (1 << column)
+                ended.put_cell(iterator.cursor, _CellContents(binding=_ZipCursor(mask)), written=True)
+                pending.append((ended, mask, column + 1, (*values, fill)))
+            for branch, fact, binding in rows:
+                branch.put_cell(iterator.cursor, _CellContents(binding=_ZipCursor(retired)), written=True)
+                pending.append((branch, retired, column + 1, (*values, (binding, fact))))
+        return yielded, _join_states(*exhausted)
+
     def itertools_value(self, node, state, target, name, inputs):
         """Bounded native chain/islice, preserving lazy input ownership."""
         if (isinstance(target, _BoundCallable) and target.producer_unproved
@@ -7401,6 +7672,8 @@ class _Flow:
             return self.pairwise_step(state, iterator, phases)
         if iterator.native_kind == 'batched':
             return self.batched_step(state, iterator, phases)
+        if iterator.native_kind == 'zip_longest':
+            return self.zip_longest_step(state, iterator, phases)
         if iterator.native_kind == 'compress':
             return self.compress_step(state, iterator)
         if iterator.native_kind in {'takewhile', 'dropwhile'}:
@@ -7467,15 +7740,18 @@ class _Flow:
             bindings.append(self.expression_bindings.get(default))
             facts.append(self.expression_facts.get(default, CLEAN))
             refs = self.expression_references.get(default, NO_REFERENCES)
-        state.replace(_join_states(*(branch for branch, _fact, _row in yielded), *ended))
+        states = [branch for branch, _fact, _row in yielded] + ended
+        if len(iterators) == 1 and next(iter(iterators)).native_kind == 'zip_longest':
+            self.zip_longest_pack(next(iter(iterators)), states)
+        state.replace(_join_states(*states))
         self.expression_bindings[node] = _join_bindings(*bindings)
         self.expression_references[node] = refs
         return join_facts(*facts)
 
     def zip_materialize(self, node, state, iterators):
-        if any(iterator.native_kind in {'map', 'starmap', 'chain', 'islice', 'compress', 'takewhile', 'dropwhile', 'pairwise', 'batched'} or iterator.native_kind == 'filter' and not iterator.repeating
+        if any(iterator.native_kind in {'map', 'starmap', 'chain', 'islice', 'compress', 'takewhile', 'dropwhile', 'pairwise', 'batched', 'zip_longest'} or iterator.native_kind == 'filter' and not iterator.repeating
                for iterator in iterators):
-            if not all(iterator.native_kind in {'map', 'starmap', 'chain', 'islice', 'compress', 'takewhile', 'dropwhile', 'pairwise', 'batched'} or iterator.native_kind == 'filter' and not iterator.repeating
+            if not all(iterator.native_kind in {'map', 'starmap', 'chain', 'islice', 'compress', 'takewhile', 'dropwhile', 'pairwise', 'batched', 'zip_longest'} or iterator.native_kind == 'filter' and not iterator.repeating
                        for iterator in iterators):
                 raise AnalysisLimit('native map materialization alternatives are unresolved; analysis is incomplete')
             return self.map_materialize(node, state, iterators)
@@ -7649,6 +7925,8 @@ class _Flow:
             return self.pairwise_value(node, state, target, inputs)
         if native and name == 'itertools.batched':
             return self.batched_value(node, state, target, inputs)
+        if native and name == 'itertools.zip_longest':
+            return self.zip_longest_value(node, state, target, inputs)
         if native and name in {'itertools.takewhile', 'itertools.dropwhile'}:
             return self.while_value(node, state, target, name, inputs)
         if native and name in _ITERTOOLS_ADAPTERS:
@@ -7737,6 +8015,29 @@ class _Flow:
         """
         if not iterator.exhaustible:
             raise AnalysisLimit('native iterator exhaustion is unproved; analysis is incomplete')
+        if iterator.native_kind == 'zip_longest' and iterator.repeating:
+            # Different progress states must not share their child cursors.
+            # Widen data only at an identical complete cursor graph.
+            refs = (iterator.cursor, *self.zip_longest_cursor_refs(iterator))
+            pending, heads, finished = [state.copy()], {}, []
+            while pending:
+                current = pending.pop()
+                self.engine.budget.spend(1 + len(refs))
+                key = tuple(self.zip_longest_cursor_binding(current, ref) for ref in refs)
+                if any(type(value) is not _ZipCursor for value in key):
+                    raise AnalysisLimit('native zip_longest cursor alternatives are unresolved; analysis is incomplete')
+                previous = heads.get(key)
+                merged = _join_states(previous, current)
+                if previous is not None and merged == previous:
+                    continue
+                heads[key] = merged
+                yielded, exhausted = self.zip_step(merged, iterator)
+                finished.append(exhausted)
+                for branch, fact, row in yielded:
+                    back = iteration(branch, fact, row)
+                    if back is not None and back.reachable:
+                        pending.append(back)
+            return _join_states(*finished)
         head, finished = state.copy(), None
         if iterator.repeating and iterator.native_kind == 'dropwhile':
             # The first yielded item establishes passthrough permanently.
@@ -9422,6 +9723,8 @@ class _Flow:
                                  for child in target.inputs),
                     mapper=self.substitute_binding(target.mapper, bound, references, node, call_name, values,
                                                    substitute=substitute, cells=cells),
+                    fill_value=self.substitute_binding(target.fill_value, bound, references, node, call_name, values,
+                                                       substitute=substitute, cells=cells),
                     references=actual))
             elif isinstance(target, _ArgumentVector):
                 operands = []
@@ -9601,7 +9904,7 @@ class _Flow:
             for index in selected:
                 operand, fact = operands[index]
                 value = (operand if isinstance(operand, (_LiteralString, _GeneratorString, _UnprovedProducer,
-                                                         _SymbolicValue, _ArgumentVector, frozenset))
+                                                         _SymbolicValue, _ArgumentVector, ast.Constant, frozenset))
                          else self.expression_bindings.get(operand))
                 immutable = (isinstance(operand, ast.Constant)
                              or all(isinstance(choice, _LiteralString) for choice in _binding_choices(value)))
@@ -10506,7 +10809,8 @@ class _Flow:
         self.possible_exception(state)
         return CLEAN
 
-    def invoke(self, node, state, callee, inputs, *, resumed=None, native_callback=False):
+    def invoke(self, node, state, callee, inputs, *, resumed=None, native_callback=False,
+               native_callback_exceptions=False):
         target, fallback_name = callee.binding, callee.fallback_name
         receiver, receiver_refs = callee.receiver, callee.references
         arguments, keywords, keyword_nodes = inputs.arguments, inputs.keywords, inputs.keyword_nodes
@@ -10641,10 +10945,13 @@ class _Flow:
             # native callable. Opaque fallback only propagates argument data
             # and would miss a replacement that returns a fresh source.
             raise AnalysisLimit('generator next consumer identity is unresolved; analysis is incomplete')
+        interrupted_calls = [] if native_callback and self.scope is self.engine.tree else None
         if (self.materialized_generator_depth or native_callback) and not self.materialized_generator_call(
-                node, target, state, native_callback=native_callback):
+                node, target, state, native_callback=native_callback, interrupted_calls=interrupted_calls,
+                native_callback_exceptions=native_callback_exceptions):
             description = 'native map callback' if native_callback else 'generator materialization helper'
-            raise AnalysisLimit(description + ' frame lifetime is unresolved; analysis is incomplete')
+            if not interrupted_calls:
+                raise AnalysisLimit(description + ' frame lifetime is unresolved; analysis is incomplete')
         if isinstance(target, _GeneratorNext):
             if node.args or node.keywords:
                 raise AnalysisLimit('generator __next__ argument binding; analysis is incomplete')
@@ -11063,13 +11370,30 @@ class _Flow:
                     receiver_keys = set(receiver_keys) | cell_keys
             self.engine.budget.spend(len(summary.capture_globals))
             self.capture_globals.update(summary.capture_globals)
-            self.instance_errors.update(summary.instance_errors)
             captured_keys = self.bind_function_defaults(bound, references, values, state, receiver_keys,
                                                         function=function, summary=summary)
             vector_keys = (None if summary_keys is None else
                            set(summary_keys) | captured_keys | cell_keys | {
                                f'@global:{name}' for module, name in summary.capture_globals if module is owner.tree})
             self.bind_vector_elements(bound, references, values, state, vector_keys)
+            if interrupted_calls:
+                if summary == FunctionSummary():
+                    # A newly requested context has not run yet. Let the
+                    # ordinary fixed point solve it before projecting facts.
+                    state.reachable = False
+                    return CLEAN
+                boundary = interrupted_calls[0]
+                substitute = _CallSubstitution(self.substitute_trace, bound, call_name, self.engine.budget)
+                for kind, line, column, label, fact in summary.effects:
+                    if (line, column) == (boundary.lineno, boundary.col_offset + 1):
+                        self.effect(kind, boundary, label, substitute(fact))
+                # Unknown call/result cleanup can execute arbitrary code.
+                # Do not apply this summary's suffix, exception, return,
+                # mutation, or cursor effects, even for an empty prefix.
+                raise _NativeCallbackLifetimeIncomplete(
+                    'native map callback frame lifetime is unresolved; analysis is incomplete',
+                    effects=dict(self.effects))
+            self.instance_errors.update(summary.instance_errors)
             for name in summary.value_parameters:
                 for value in _binding_choices(values.get(name)):
                     if isinstance(value, _SymbolicValue):
@@ -12235,7 +12559,7 @@ class _Flow:
                 executed = state.copy()
                 self.expr(comparator, executed)
                 state.replace(_join_states(state, executed))
-            if len(node.ops) == 1 and isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
+            if len(node.ops) == 1 and isinstance(node.ops[0], (ast.Eq, ast.NotEq, ast.Is, ast.IsNot)):
                 # Compare captured exact primitives, never an object's Python
                 # equality protocol or a name's possibly changed initializer.
                 values = []
@@ -12247,12 +12571,22 @@ class _Flow:
                                 str, bytes, int, float, complex, bool, type(None)} for value in choices):
                         values.append(choices)
                 if len(values) == 2:
+                    identity = isinstance(node.ops[0], (ast.Is, ast.IsNot))
+                    if identity and not any(all(isinstance(value, ast.Constant) and value.value is None
+                                                for value in choices) for choices in values):
+                        # Primitive equality does not prove object identity:
+                        # only None's singleton is needed for a default fill.
+                        return CLEAN
                     outcomes = set()
                     for left in values[0]:
                         for right in values[1]:
                             self.engine.budget.spend(1 + sum(len(value.value) for value in (left, right)
                                                           if isinstance(value, _LiteralString)))
-                            if isinstance(left, _GeneratorString) or isinstance(right, _GeneratorString):
+                            if identity:
+                                same = (isinstance(left, ast.Constant) and left.value is None
+                                        and isinstance(right, ast.Constant) and right.value is None)
+                                outcomes.add(same != isinstance(node.ops[0], ast.IsNot))
+                            elif isinstance(left, _GeneratorString) or isinstance(right, _GeneratorString):
                                 outcomes.update((False, True))
                             else:
                                 outcomes.add((left.value == right.value) != isinstance(node.ops[0], ast.NotEq))
@@ -12560,7 +12894,7 @@ class _Flow:
                 and isinstance(first.target, ast.Name) and isinstance(node.elt, ast.Name)
                 and node.elt.id == first.target.id and choices
                 and all(isinstance(value, _ZipIterator)
-                        and value.native_kind in {'filter', 'takewhile', 'dropwhile', 'pairwise', 'batched'}
+                        and value.native_kind in {'filter', 'takewhile', 'dropwhile', 'pairwise', 'batched', 'zip_longest'}
                         and not value.repeating for value in choices)):
             # Preserve the native elements' individual positions, including
             # pair tuples. The iteration target never escapes the local scope.
@@ -15162,7 +15496,7 @@ class _Analysis:
             # Rendering already observed concrete facts is linear in retained
             # work. Do not expand symbolic summaries after a total cutoff or
             # present these incomplete results as reusable function contracts.
-            if not exc.effects:
+            if not exc.effects and not isinstance(exc, _NativeCallbackLifetimeIncomplete):
                 effects = {}
                 for scope_effects in self.observed_effects.values():
                     for kind, line, column, label, fact in scope_effects:

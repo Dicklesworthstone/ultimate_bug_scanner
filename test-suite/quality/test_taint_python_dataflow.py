@@ -3216,6 +3216,543 @@ print(json.dumps([first,skipped,second,partial,resumed,seen]))
                           ['fixed', 'source', 'skip', 'tail', 'end', 'error']])
 
 
+class ZipLongestIteratorTests(SourceTest):
+    def test_stdin_columns_reach_each_sink_domain(self):
+        for stream in ('sys.stdin', 'sys.__stdin__', 'sys.stdin.buffer', 'sys.stdin.buffer.raw'):
+            for index, inputs in ((0, f'{stream},("fixed",)'), (1, f'("fixed",),{stream}')):
+                for sink, rule in (('eval(value)', 'eval'), ('os.system(value)', 'command'),
+                                   ('cursor.execute(value)', 'sql'), ('HttpResponse(value)', 'xss'),
+                                   ('requests.get(value)', 'ssrf')):
+                    with self.subTest(stream=stream, index=index, rule=rule):
+                        findings = self.assert_rules('import itertools,sys,os,requests\n'
+                            f'value=next(itertools.zip_longest({inputs}))[{index}]\n{sink}\n', rule)
+                        self.assertEqual([(row['line'], row['col']) for row in findings], [(3, 1)])
+
+    def test_longer_input_preserves_columns_instead_of_tainting_the_row(self):
+        findings = self.assert_rules('''
+            import itertools
+            rows=itertools.zip_longest(('fixed',),('fixed',input()),fillvalue='fixed')
+            first=next(rows)
+            second=next(rows)
+            empty=next(rows,('fixed','fixed'))
+            cursor.execute(first[0])
+            cursor.execute(first[1])
+            cursor.execute(second[0])
+            cursor.execute(second[1])
+            cursor.execute(empty[0])
+            cursor.execute(empty[1])
+        ''', 'sql')
+        self.assertEqual([row['line'] for row in findings], [9])
+
+    def test_fill_value_taints_only_exhausted_columns(self):
+        for index, inputs in ((0, '(),("fixed",)'), (1, '("fixed",),()')):
+            with self.subTest(index=index):
+                findings = self.assert_rules('import itertools\n'
+                    f'row=next(itertools.zip_longest({inputs},fillvalue=input()))\n'
+                    'cursor.execute(row[0])\ncursor.execute(row[1])\n', 'sql')
+                self.assertEqual([row['line'] for row in findings], [3 + index])
+        self.assert_rules('import itertools\nfill=input()\n'
+            'rows=itertools.zip_longest((),("fixed",),fillvalue=fill)\nfill="fixed"\n'
+            'cursor.execute(next(rows)[0])\n', 'sql')
+
+    def test_unused_fill_and_iterator_metadata_are_clean(self):
+        self.assert_rules('import itertools\n'
+            'row=next(itertools.zip_longest(("SELECT 1",),("SELECT 2",),fillvalue=input()))\n'
+            'cursor.execute(row[0])\ncursor.execute(row[1])\ncursor.execute(len(row))\n')
+        self.assert_rules('import itertools,sys\n'
+            'rows=itertools.zip_longest(sys.stdin,(),fillvalue=input())\ncursor.execute("SELECT 1")\n')
+        self.assert_rules('import itertools,sys\n'
+            'cursor.execute("SELECT ?",(next(itertools.zip_longest(sys.stdin))[0],))\n')
+        # The later stream consumer cannot retroactively revoke the exact
+        # string captured by the earlier constructor's eager input() fill.
+        self.assert_rules('import itertools,sys\n'
+            'row=next(itertools.zip_longest(("SELECT 1",),("SELECT 2",),fillvalue=input()))\n'
+            'cursor.execute(row[0])\ncursor.execute(row[1])\n'
+            'cursor.execute("SELECT ?",(next(itertools.zip_longest(sys.stdin))[0],))\n')
+
+    def test_eager_input_fill_borrows_only_this_constructors_native_streams(self):
+        self.assert_rules('import itertools,sys\nstream=sys.stdin\n'
+            'row=next(itertools.zip_longest((),stream,fillvalue=input()))\n'
+            'cursor.execute(row[0])\ncursor.execute(row[1])\n', 'sql', 'sql')
+        for exposure in ('opaque(sys.stdin)', 'stream=sys.stdin\nopaque(stream)', 'opaque(sys)'):
+            with self.subTest(exposure=exposure), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan('import itertools,sys\n' + exposure + '\n'
+                    'rows=itertools.zip_longest(sys.stdin,(),fillvalue=input())\n')
+        constructor = 'itertools.zip_longest(("fixed",),("fixed",),fillvalue=input())'
+        for definition, consumer in (
+                ('def make():\n return ' + constructor + '\n', 'next(make())\n'),
+                ('make=lambda: ' + constructor + '\n', 'next(make())\n'),
+                ('rows=(' + constructor + ' for _ in ("once",))\n', 'next(rows)\n')):
+            with self.subTest(definition=definition), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan('import itertools,sys\n' + definition + 'opaque(sys.stdin)\n' + consumer)
+        for source in (
+                'def expose():\n opaque(sys.stdin)\nexpose()\nrow=' + constructor + '\n',
+                'for _ in ("once",):\n row=' + constructor + '\nopaque(sys.stdin)\n',
+                'row=' + constructor + '\nopaque(sys)\n'):
+            with self.subTest(source=source), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan('import itertools,sys\n' + source)
+
+    def test_zero_empty_and_all_empty_inputs_never_yield_a_fill_only_row(self):
+        for call in ('itertools.zip_longest()', 'itertools.zip_longest(fillvalue=input())',
+                     'itertools.zip_longest((),fillvalue=input())',
+                     'itertools.zip_longest((),(),fillvalue=input())'):
+            with self.subTest(call=call):
+                self.assert_rules('import itertools\nrows=' + call + '\n'
+                    'first=next(rows,("fixed","fixed"))\nsecond=next(rows,("fixed","fixed"))\n'
+                    'cursor.execute(first[0])\ncursor.execute(first[1])\n'
+                    'cursor.execute(second[0])\ncursor.execute(second[1])\n')
+        self.assert_rules('import itertools\nrows=itertools.zip_longest((input(),))\n'
+            'first=next(rows)\nempty=next(rows,("fixed",))\n'
+            'cursor.execute(first[0])\ncursor.execute(empty[0])\n', 'sql')
+
+    def test_default_fill_keeps_none_identity(self):
+        findings = self.assert_rules('import itertools\n'
+            'row=next(itertools.zip_longest((),(input(),)))\n'
+            'if row[0] is None:\n cursor.execute(row[1])\nelse:\n cursor.execute(input())\n', 'sql')
+        self.assertEqual([row['line'] for row in findings], [4])
+
+    def test_none_fill_identity_is_symmetric_and_does_not_guess_string_identity(self):
+        for condition in ('row[0] is not None', 'None is not row[0]'):
+            with self.subTest(condition=condition):
+                self.assert_rules('import itertools\n'
+                    'row=next(itertools.zip_longest((),("fixed",)))\n'
+                    f'if {condition}:\n cursor.execute(input())\n')
+        self.assert_rules('import itertools\n'
+            'row=next(itertools.zip_longest((input(),),("fixed",)))\n'
+            'if row[0] is None:\n cursor.execute(input())\n')
+        # Neither string content nor an allocator's interning behavior is an
+        # identity proof, even when both operands are exact primitive strings.
+        self.assert_rules('import itertools\n'
+            'row=next(itertools.zip_longest((input(),),("fixed",)))\n'
+            'if row[0] is row[1]:\n cursor.execute(row[0])\n', 'sql')
+
+    def test_saved_constructor_and_bound_next_keep_captured_identity(self):
+        self.assert_rules('import sys\nfrom itertools import zip_longest as longest\n'
+            'saved=longest\nlongest=None\nrows=saved(sys.stdin,("fixed",))\n'
+            'read=rows.__next__\nrows=None\ncursor.execute(read()[0])\n', 'sql')
+        self.assert_rules('import itertools,sys\nconstructor=itertools.zip_longest\n'
+            'itertools=None\ncursor.execute(next(constructor(sys.stdin))[0])\n', 'sql')
+
+    def test_selected_helpers_preserve_input_fill_and_constructor(self):
+        for body in (
+            'def longest(values,fill="fixed"):\n return itertools.zip_longest(values,("fixed",),fillvalue=fill)\n'
+            'cursor.execute(next(longest(sys.stdin))[0])\n',
+            'def longest(values,fill):\n return itertools.zip_longest(values,("fixed",),fillvalue=fill)\n'
+            'cursor.execute(next(longest((),input()))[0])\n',
+            'def constructor():\n return itertools.zip_longest\n'
+            'cursor.execute(next(constructor()(sys.stdin))[0])\n',
+        ):
+            with self.subTest(body=body):
+                self.assert_rules('import itertools,sys\n' + body, 'sql')
+
+    def test_shared_factory_keeps_distinct_fill_contexts(self):
+        prefix = ('import itertools\ndef longest(fill="fixed"):\n'
+                  ' return itertools.zip_longest((),("fixed",),fillvalue=fill)\n')
+        constructors = ('safe=longest()\n', 'tainted=longest(input())\n')
+        for setup in (constructors, tuple(reversed(constructors))):
+            with self.subTest(setup=setup):
+                findings = self.assert_rules(prefix + ''.join(setup)
+                    + 'clean=next(safe)\nsource=next(tainted)\n'
+                    'cursor.execute(clean[0])\ncursor.execute(clean[1])\n'
+                    'cursor.execute(source[0])\ncursor.execute(source[1])\n', 'sql')
+                self.assertEqual([row['line'] for row in findings], [10])
+
+    def test_same_child_in_two_columns_shares_caller_advancement(self):
+        findings = self.assert_rules('''
+            import itertools
+            child=itertools.chain(('fixed',input(),'skip','tail',input()))
+            rows=itertools.zip_longest(child,child,fillvalue='fixed')
+            alias=rows
+            first=next(alias)
+            next(child)
+            second=next(rows)
+            empty=next(alias,('fixed','fixed'))
+            cursor.execute(first[0])
+            cursor.execute(first[1])
+            cursor.execute(second[0])
+            cursor.execute(second[1])
+            cursor.execute(empty[0])
+            cursor.execute(empty[1])
+        ''', 'sql', 'sql')
+        self.assertEqual([row['line'] for row in findings], [10, 12])
+
+    def test_stop_iteration_retires_a_position_without_retiring_its_child_alias(self):
+        findings = self.assert_rules('''
+            import itertools
+            def read(value):
+                if value=='stop':
+                    raise StopIteration
+                return value
+            child=map(read,('stop',input(),'tail'))
+            rows=itertools.zip_longest(child,child,fillvalue='fixed')
+            first=next(rows,('fixed','fixed'))
+            second=next(rows,('fixed','fixed'))
+            empty=next(rows,('fixed','fixed'))
+            cursor.execute(first[0])
+            cursor.execute(first[1])
+            cursor.execute(second[0])
+            cursor.execute(second[1])
+            cursor.execute(empty[0])
+            cursor.execute(empty[1])
+        ''', 'sql')
+        self.assertEqual([row['line'] for row in findings], [12])
+
+    def test_retired_column_stays_fill_after_caller_resumes_child(self):
+        findings = self.assert_rules('''
+            import itertools
+            def read(value):
+                if value=='stop':
+                    raise StopIteration
+                return value
+            child=map(read,('stop',input(),'tail'))
+            rows=itertools.zip_longest(child,('fixed','fixed'),fillvalue='fixed')
+            first=next(rows)
+            resumed=next(child,'fixed')
+            second=next(rows)
+            cursor.execute(first[0])
+            cursor.execute(first[1])
+            cursor.execute(resumed)
+            cursor.execute(second[0])
+            cursor.execute(second[1])
+        ''', 'sql')
+        self.assertEqual([row['line'] for row in findings], [13])
+
+    def test_later_exception_preserves_earlier_pulls_and_permanently_stops_outer(self):
+        findings = self.assert_rules('''
+            import itertools
+            def fail(value):
+                raise ValueError
+            left=itertools.chain(('consumed',input()))
+            right=map(fail,('error','never'))
+            rows=itertools.zip_longest(left,right,fillvalue='fixed')
+            try:
+                next(rows)
+                cursor.execute(input())
+            except ValueError:
+                pass
+            empty=next(rows,('fixed','fixed'))
+            remaining=next(left)
+            cursor.execute(empty[0])
+            cursor.execute(empty[1])
+            cursor.execute(remaining)
+        ''', 'sql')
+        self.assertEqual([row['line'] for row in findings], [16])
+
+    def test_callback_sink_before_failure_is_retained_once(self):
+        source = textwrap.dedent('''
+            import itertools
+            def fail(value):
+                cursor.execute(value)
+                raise ValueError
+            rows=itertools.zip_longest(('fixed',),map(fail,(input(),)),fillvalue='fixed')
+            try:
+                next(rows)
+            except ValueError:
+                pass
+            empty=next(rows,('fixed','fixed'))
+            cursor.execute(empty[0])
+            cursor.execute(empty[1])
+        ''').lstrip('\n')
+        engine = taint_py._Analysis(ast.parse(source))
+        # The archived candidate expected a complete callback here. Its
+        # unknown execute() result can run cleanup when discarded, so only
+        # the reached sink prefix is proved; neither the raise nor the
+        # adapter's subsequent exhaustion may be applied.
+        with self.assertRaisesRegex(taint_py.AnalysisLimit, 'native map callback frame lifetime') as caught:
+            engine.analyze()
+        self.assertEqual([(key[0], key[1], key[2]) for key in caught.exception.effects], [('sql', 3, 5)])
+
+    def test_direct_child_exception_proof_does_not_leak_to_other_adapters(self):
+        prefix = 'import itertools\ndef fail(value):\n raise ValueError\n'
+        for child in (
+                'itertools.compress(map(fail,[input()]),[True])',
+                'itertools.starmap(str,map(fail,["fixed"]))'):
+            with self.subTest(child=child), self.assertRaisesRegex(taint_py.AnalysisLimit, 'callback frame'):
+                self.scan(prefix + 'rows=itertools.zip_longest(' + child + ',("fixed",))\n'
+                    'try:\n next(rows)\nexcept ValueError:\n pass\n')
+        with self.assertRaisesRegex(taint_py.AnalysisLimit, 'callback frame'):
+            self.scan(prefix
+                + 'rows=itertools.zip_longest(map(fail,["fixed"]),("fixed",))\n'
+                'try:\n next(rows)\nexcept ValueError:\n pass\n'
+                'other=itertools.compress(map(fail,[input()]),[True])\n'
+                'try:\n next(other)\nexcept ValueError:\n pass\n')
+
+    def test_callback_lifetime_boundary_does_not_apply_later_sinks_or_continuations(self):
+        for first, expected in (('cursor.execute(value)', [('sql', 3, 2)]), ('opaque(value)', [])):
+            with self.subTest(first=first):
+                source = ('import itertools\n'
+                    'def fail(value):\n ' + first + '\n cursor.execute(input())\n return "fixed"\n'
+                    'rows=itertools.zip_longest(map(fail,(input(),)),("fixed",))\n'
+                    'next(rows)\ncursor.execute(input())\n')
+                engine = taint_py._Analysis(ast.parse(source))
+                with self.assertRaisesRegex(taint_py.AnalysisLimit, 'native map callback frame lifetime') as caught:
+                    engine.analyze()
+                self.assertEqual([(key[0], key[1], key[2]) for key in caught.exception.effects], expected)
+
+    def test_native_callback_return_cleanup_runs_before_following_statements(self):
+        source = '''
+import itertools,json
+def witness(owned):
+    events=[]
+    class Returned:
+        def __del__(self):
+            events.append(('release','owned result'))
+    class Cursor:
+        def execute(self,value):
+            events.append(('sink',value))
+            return Returned() if owned else None
+    cursor=Cursor()
+    def fail(value):
+        cursor.execute(value)
+        events.append(('before-raise',value))
+        raise ValueError
+    rows=itertools.zip_longest(('fixed',),map(fail,('source',)),fillvalue='fixed')
+    try:
+        next(rows)
+    except ValueError:
+        events.append(('caught','ValueError'))
+    return events
+print(json.dumps([witness(False),witness(True)]))
+'''
+        result = subprocess.run([sys.executable, '-B', '-c', source],
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        self.assertEqual(json.loads(result.stdout), [
+            [['sink', 'source'], ['before-raise', 'source'], ['caught', 'ValueError']],
+            [['sink', 'source'], ['release', 'owned result'],
+             ['before-raise', 'source'], ['caught', 'ValueError']],
+        ])
+
+    def test_empty_callback_prefix_does_not_recover_unreached_standalone_effects(self):
+        for prefix, expected in (('', []), ('cursor.execute(input())\n', [('sql', 2, 1)])):
+            with self.subTest(prefix=prefix):
+                engine = taint_py._Analysis(ast.parse('import itertools\n' + prefix
+                    + 'def fail():\n opaque()\n cursor.execute(input())\n'
+                    'rows=itertools.zip_longest(itertools.starmap(fail,((),)),("fixed",))\nnext(rows)\n'))
+                with self.assertRaisesRegex(taint_py.AnalysisLimit, 'native map callback frame lifetime') as caught:
+                    engine.analyze()
+                self.assertEqual([(key[0], key[1], key[2]) for key in caught.exception.effects], expected)
+
+    def test_callback_effects_are_lazy_and_follow_column_order(self):
+        self.assert_rules('import itertools\ndef observe(value):\n cursor.execute(value)\n return value\n'
+            'rows=itertools.zip_longest(map(observe,(input(),)),("fixed",))\ncursor.execute("fixed")\n')
+        findings = self.assert_rules('''
+            import itertools
+            value='fixed'
+            def remember(row):
+                global value
+                value=row
+                return row
+            rows=itertools.zip_longest(map(remember,('fixed',)),map(remember,(input(),)))
+            before=value
+            next(rows)
+            after=value
+            cursor.execute(before)
+            cursor.execute(after)
+        ''', 'sql')
+        self.assertEqual([row['line'] for row in findings], [12])
+
+    def test_materialization_and_comprehensions_keep_longer_side_and_fill_slots(self):
+        for consumer in ('list(rows)', 'tuple(rows)', '[row for row in rows]'):
+            with self.subTest(consumer=consumer):
+                findings = self.assert_rules('import itertools\n'
+                    'rows=itertools.zip_longest(("fixed",),("fixed",input()),fillvalue="fixed")\n'
+                    f'values={consumer}\n'
+                    'cursor.execute(values[0][0])\ncursor.execute(values[0][1])\n'
+                    'cursor.execute(values[1][0])\ncursor.execute(values[1][1])\n', 'sql')
+                self.assertEqual([row['line'] for row in findings], [7])
+                self.assert_rules('import itertools\n'
+                    'rows=itertools.zip_longest((),("fixed","fixed"),fillvalue=input())\n'
+                    f'values={consumer}\n'
+                    'cursor.execute(values[0][0])\ncursor.execute(values[0][1])\n'
+                    'cursor.execute(values[1][0])\ncursor.execute(values[1][1])\n', 'sql', 'sql')
+
+    def test_loop_unpacking_keeps_fixed_column_clean(self):
+        findings = self.assert_rules('import itertools,sys\n'
+            'for fixed,value in itertools.zip_longest(("fixed",),sys.stdin,fillvalue="fixed"):\n'
+            ' cursor.execute(fixed)\n cursor.execute(value)\n', 'sql')
+        self.assertEqual([(row['line'], row['col']) for row in findings], [(4, 2)])
+
+    def test_sanitized_children_and_fill_keep_distinct_sink_domains(self):
+        for inputs, fill, slot in (('(html.escape(input()),),("fixed",)', '"fixed"', 0),
+                                   ('(),("fixed",)', 'html.escape(input())', 0)):
+            with self.subTest(inputs=inputs, fill=fill):
+                self.assert_rules('import itertools,html\n'
+                    f'row=next(itertools.zip_longest({inputs},fillvalue={fill}))\n'
+                    f'HttpResponse(row[{slot}])\ncursor.execute(row[{slot}])\n', 'sql')
+        self.assert_rules('import itertools,shlex,os\n'
+            'row=next(itertools.zip_longest(("fixed",),(),fillvalue=shlex.quote(input())))\n'
+            'os.system("echo "+row[1])\ncursor.execute(row[1])\n', 'sql')
+
+    def test_local_shadows_and_relative_imports_do_not_borrow_native_identity(self):
+        for imported in ('from application.itertools import zip_longest',
+                         'from .itertools import zip_longest'):
+            with self.subTest(imported=imported):
+                self.assert_rules(imported + '\nimport sys\n'
+                    'cursor.execute(next(zip_longest(sys.stdin))[0])\n')
+        self.assert_rules('import sys\nfrom itertools import zip_longest\n'
+            'def zip_longest(values):\n return (("fixed",),)\n'
+            'cursor.execute(zip_longest(sys.stdin)[0][0])\n')
+
+    def test_unknown_protocols_mutable_fill_mutation_and_escape_stay_explicit(self):
+        for body in (
+            'rows=itertools.zip_longest(unknown())\nnext(rows)',
+            'rows=itertools.zip_longest((),("fixed",),fillvalue=unknown())\nnext(rows)',
+            'fill=["fixed"]\nrows=itertools.zip_longest((),("fixed",),fillvalue=fill)\n'
+            'fill[0]=input()\nnext(rows)',
+            'items=["fixed"]\nrows=itertools.zip_longest(items,("fixed",))\nitems[0]=input()\nnext(rows)',
+            'itertools.zip_longest=other\nnext(itertools.zip_longest(sys.stdin))',
+            'rows=itertools.zip_longest(sys.stdin)\nopaque(rows)\nnext(rows)',
+            'rows=itertools.zip_longest(iterables=sys.stdin)\nnext(rows)',
+            'rows=itertools.zip_longest(' + ','.join(['()'] * 17) + ')\nnext(rows)',
+            'def longest(values,owned=unknown()):\n return itertools.zip_longest(values)\n'
+            'next(longest(sys.stdin))',
+        ):
+            with self.subTest(body=body), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan('import itertools,sys\n' + body + '\n')
+        engine = taint_py._Analysis(ast.parse('import itertools\ncursor.execute(input())\n'
+            'rows=itertools.zip_longest((),("fixed",),fillvalue=unknown())\n'))
+        with self.assertRaises(taint_py.AnalysisLimit) as caught:
+            engine.analyze()
+        self.assertEqual([(key[0], key[1], key[2]) for key in caught.exception.effects], [('sql', 2, 1)])
+
+    def test_joined_retirement_states_preserve_findings_as_incomplete(self):
+        engine = taint_py._Analysis(ast.parse(
+            'import itertools\ncursor.execute(input())\n'
+            'rows=itertools.zip_longest(("fixed",),("fixed",input()),fillvalue="fixed")\n'
+            'if flag:\n next(rows)\n next(rows)\nnext(rows,("fixed","fixed"))\n'))
+        with self.assertRaisesRegex(taint_py.AnalysisLimit, 'zip_longest cursor alternatives') as caught:
+            engine.analyze()
+        self.assertEqual([(key[0], key[1], key[2]) for key in caught.exception.effects], [('sql', 2, 1)])
+
+    def test_native_retirement_alternatives_do_not_replay_a_later_tainted_item(self):
+        source = '''
+            import itertools
+            def read(value, stop):
+                if stop=='stop':
+                    raise StopIteration
+                return value
+            child=map(read,('first',input(),input()),('stop',input(),'keep'))
+            rows=itertools.zip_longest(child,child,fillvalue='fixed')
+            first=next(rows,('fixed','fixed'))
+            second=next(rows,('fixed','fixed'))
+            third=next(rows,('fixed','fixed'))
+            cursor.execute(first[1])
+            cursor.execute(second[1])
+            cursor.execute(third[1])
+        '''
+        findings = self.assert_rules(source, 'sql', 'sql')
+        self.assertEqual([row['line'] for row in findings], [11, 12])
+        # Execute only this inert native witness with a recording sink. Both
+        # branch outcomes use CPython's real map and zip_longest cursors.
+        for stop, expected in (('keep', ['A', 'B', 'fixed']), ('stop', ['fixed'] * 3)):
+            seen = []
+            class Cursor:
+                def execute(self, value):
+                    seen.append(value)
+            values = iter(('A', 'B', stop))
+            exec(textwrap.dedent(source), {'cursor': Cursor(), 'input': lambda: next(values)})
+            self.assertEqual(seen, expected)
+
+    def test_user_branch_and_external_child_advancement_do_not_erase_correlation(self):
+        with self.assertRaisesRegex(taint_py.AnalysisLimit, 'zip_longest.*alternatives'):
+            self.scan('import itertools\n'
+                'rows=itertools.zip_longest(("first",input()),("first","second"))\n'
+                'if flag:\n next(rows)\nnext(rows)\n')
+        with self.assertRaisesRegex(taint_py.AnalysisLimit, 'saved child cursor changed'):
+            self.scan('import itertools\n'
+                'def read(value):\n if value=="stop":\n  raise StopIteration\n return value\n'
+                'child=map(read,("stop",input(),"tail"))\n'
+                'rows=itertools.zip_longest(child,child,fillvalue="fixed")\n'
+                'next(rows,("fixed","fixed"))\nnext(child,"fixed")\nnext(rows,("fixed","fixed"))\n')
+
+    def test_native_zip_longest_witnesses_for_retirement_order_laziness_and_aliases(self):
+        source = '''
+import io,itertools,json,sys
+acquisitions=[]
+class Input:
+    def __init__(self,label,values):
+        self.label,self.values=label,values
+    def __iter__(self):
+        acquisitions.append(self.label)
+        return iter(self.values)
+def fill():
+    acquisitions.append('fill')
+    return 'fill'
+ordered=itertools.zip_longest(Input('left',('left',)),Input('right',('right',)),fillvalue=fill())
+assert acquisitions == ['fill','left','right']
+ordered_row=next(ordered)
+assert next(ordered,None) is None
+seen=[]
+def read(value):
+    seen.append(value)
+    if value=='stop':
+        raise StopIteration
+    if value=='error':
+        raise ValueError
+    return value
+child=map(read,('stop','source','tail'))
+rows=itertools.zip_longest(child,child,fillvalue='fill')
+assert seen == []
+shared=[next(rows),next(rows),next(rows,None)]
+assert shared == [('fill','source'),('fill','tail'),None]
+assert seen == ['stop','source','tail']
+left=map(read,('consumed','after'))
+right=map(read,('error','right-after'))
+failed=itertools.zip_longest(left,right,fillvalue='fill')
+try:
+    next(failed)
+except ValueError:
+    pass
+else:
+    raise AssertionError('callback ValueError must escape')
+assert next(failed,None) is None
+after_error=[next(left),next(right)]
+assert after_error == ['after','right-after']
+reads=[]
+def source():
+    reads.append('source')
+    return 'source'
+empty=itertools.zip_longest(fillvalue=source())
+assert reads == ['source']
+assert next(empty,('fixed',)) == ('fixed',)
+assert list(itertools.zip_longest((),(),fillvalue='source')) == []
+assert list(itertools.zip_longest(('single',))) == [('single',)]
+stream=io.StringIO('source\\n')
+retired=itertools.zip_longest(stream,('right','tail'),fillvalue='fill')
+assert next(retired) == ('source\\n','right')
+assert next(retired) == ('fill','tail')
+stream.seek(0)
+assert next(retired,None) is None
+assert next(stream) == 'source\\n'
+mutable=['fixed']
+aliased=itertools.zip_longest((),(0,1),fillvalue=mutable)
+first=next(aliased)
+mutable[0]='source'
+second=next(aliased)
+assert first[0] is second[0] is mutable
+assert first[0] == ['source']
+original_stdin=sys.stdin
+try:
+    sys.stdin=io.StringIO('fill\\nfirst\\nsecond\\n')
+    filled=itertools.zip_longest((),sys.stdin,fillvalue=input())
+    assert list(filled) == [('fill','first\\n'),('fill','second\\n')]
+    sys.stdin=io.StringIO('fill\\nline\\n')
+    clean=next(itertools.zip_longest(('SELECT 1',),('SELECT 2',),fillvalue=input()))
+    assert clean == ('SELECT 1','SELECT 2')
+    assert next(itertools.zip_longest(sys.stdin)) == ('line\\n',)
+finally:
+    sys.stdin=original_stdin
+print(json.dumps([ordered_row,shared,after_error,acquisitions,seen,reads]))
+'''
+        result = subprocess.run([sys.executable, '-c', source], capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        self.assertEqual(json.loads(result.stdout),
+            [['left', 'right'], [['fill', 'source'], ['fill', 'tail'], None],
+             ['after', 'right-after'], ['fill', 'left', 'right'],
+             ['stop', 'source', 'tail', 'consumed', 'error', 'after', 'right-after'], ['source']])
+
+
 class StarMappedIteratorTests(SourceTest):
     def test_unpacked_stdin_rows_reach_each_sink_domain(self):
         for sink, rule in (('eval(value)', 'eval'), ('os.system(value)', 'command'),
@@ -5076,6 +5613,77 @@ class RunnerIntegrationTests(unittest.TestCase):
                     expected=[(2, 1)], partial=True, cache=True, partial_label='batched')
                 self.assertEqual(set((scratch / 'cache').glob('*/files/**/*.json')), entries,
                                  'An incomplete batched scan must not enter the completed cache')
+
+    def test_zip_longest_module_and_runner_keep_sites_selection_and_partial_findings(self):
+        cases = (
+            ('unsafe', 'import itertools,sys\n'
+             'row=next(itertools.zip_longest(sys.stdin,("fixed",)))\n'
+             'cursor.execute(row[0])\ncursor.execute(row[1])\n', [(3, 1)], False),
+            ('longer', 'import itertools\n'
+             'rows=itertools.zip_longest(("fixed",),("fixed",input()),fillvalue="fixed")\n'
+             'next(rows)\nrow=next(rows)\ncursor.execute(row[0])\ncursor.execute(row[1])\n',
+             [(6, 1)], False),
+            ('fill', 'import itertools\n'
+             'row=next(itertools.zip_longest((),("fixed",),fillvalue=input()))\n'
+             'cursor.execute(row[0])\ncursor.execute(row[1])\n', [(3, 1)], False),
+            ('clean', 'import itertools,sys\n'
+             'row=next(itertools.zip_longest(("SELECT 1",),("SELECT 2",),fillvalue=input()))\n'
+             'cursor.execute(row[0])\ncursor.execute(row[1])\n'
+             'cursor.execute("SELECT ?",(next(itertools.zip_longest(sys.stdin))[0],))\n', [], False),
+            ('helper', 'import itertools\ndef longest(values,fill="fixed"):\n'
+             ' return itertools.zip_longest(values,("fixed",),fillvalue=fill)\n'
+             'cursor.execute(next(longest((),input()))[0])\n', [(4, 1)], False),
+            ('partial', 'import itertools\ncursor.execute(input())\n'
+             'rows=itertools.zip_longest(opaque)\n', [(2, 1)], True),
+            ('callback', 'import itertools\n'
+             'def mapper(value):\n cursor.execute(value)\n cursor.execute(input())\n return "fixed"\n'
+             'rows=itertools.zip_longest(map(mapper,(input(),)),("fixed",))\n'
+             'next(rows)\ncursor.execute(input())\n', [(3, 2)], True),
+        )
+        artifacts = ROOT / 'test-suite/artifacts/python-zip-longest-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='formats-', dir=artifacts))
+        for name, source, expected, partial in cases:
+            project = scratch / name
+            project.mkdir()
+            target = project / 'view.py'
+            target.write_text(source, encoding='utf-8')
+            (project / 'unselected.py').write_text('cursor.execute(input())\n', encoding='utf-8')
+            for meta in (False, True):
+                for output in ('json', 'sarif'):
+                    with self.subTest(case=name, meta=meta, output=output):
+                        self.zip_public_report(target, project / f'{meta}-{output}', meta=meta,
+                            output=output, expected=expected, partial=partial,
+                            partial_label='callback frame lifetime' if name == 'callback' else 'zip_longest')
+
+    def test_zip_longest_cache_edits_suppression_and_partial_nonreuse(self):
+        artifacts = ROOT / 'test-suite/artifacts/python-zip-longest-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='cache-', dir=artifacts))
+        target = scratch / 'view.py'
+        prefix = 'import itertools,sys\nrows=itertools.zip_longest(sys.stdin,("fixed",))\n'
+        unsafe = prefix + 'cursor.execute(next(rows)[0])\n'
+        clean = ('import itertools\nrows=itertools.zip_longest(("SELECT 1",),("SELECT 2",))\n'
+                 'cursor.execute(next(rows)[0])\n')
+        suppressed = prefix + 'cursor.execute(next(rows)[0])  # ubs:ignore[python.taint.sql]\n'
+        for index, (source, expected, hits) in enumerate((
+                (unsafe, [(3, 1)], 0), (unsafe, [(3, 1)], 1),
+                (clean, [], 0), (suppressed, [], 0))):
+            with self.subTest(index=index):
+                target.write_text(source, encoding='utf-8')
+                report = self.zip_public_report(target, scratch / f'cache-{index}', meta=True,
+                    output='json', expected=expected, cache=True, partial_label='zip_longest')
+                self.assertEqual(report['profile']['cache_hits'], hits, report)
+        entries = set((scratch / 'cache').glob('*/files/**/*.json'))
+        self.assertTrue(entries, 'Completed native zip_longest scans must create reusable cache entries')
+        target.write_text('import itertools\ncursor.execute(input())\nrows=itertools.zip_longest(opaque)\n',
+                          encoding='utf-8')
+        for index in range(2):
+            with self.subTest(partial=index):
+                self.zip_public_report(target, scratch / f'partial-{index}', meta=True, output='json',
+                    expected=[(2, 1)], partial=True, cache=True, partial_label='zip_longest')
+                self.assertEqual(set((scratch / 'cache').glob('*/files/**/*.json')), entries,
+                                 'An incomplete zip_longest scan must not enter the completed cache')
 
     def test_starmap_module_and_runner_keep_sites_selection_and_partial_findings(self):
         cases = (

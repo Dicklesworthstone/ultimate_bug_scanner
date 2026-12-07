@@ -1,0 +1,545 @@
+*** Begin Patch
+*** Update File: modules/helpers/ubs_core/analyzers/taint_py.py
+@@
+ _ITERTOOLS_ADAPTERS = frozenset({'itertools.chain', 'itertools.chain.from_iterable',
+                                'itertools.islice', 'itertools.starmap', 'itertools.compress',
+-                               'itertools.takewhile', 'itertools.dropwhile', 'itertools.pairwise'})
++                               'itertools.takewhile', 'itertools.dropwhile', 'itertools.pairwise',
++                               'itertools.batched'})
+@@
+-                   'itertools': frozenset({'chain', 'islice', 'starmap', 'compress', 'takewhile', 'dropwhile', 'pairwise'}),
++                   'itertools': frozenset({'chain', 'islice', 'starmap', 'compress', 'takewhile', 'dropwhile',
++                                          'pairwise', 'batched'}),
+@@
+     # A normal cell keeps its facts/aliases in the existing summary transport.
+     previous: object = None
++    batch_size: int = 0
++    batch_strict: bool = False
+@@
+                 and a.native_streams == b.native_streams and a.mapper_call is b.mapper_call
+                 and a.slice_bounds == b.slice_bounds and a.previous == b.previous
++                and a.batch_size == b.batch_size and a.batch_strict == b.batch_strict
+                 and (yield (a.inputs, b.inputs, evidence))
+@@
+-    def itertools_value(self, node, state, target, name, inputs):
++    def batched_value(self, node, state, target, inputs):
++        """Capture a bounded size and the actual lazy child cursor."""
++        if (isinstance(target, _BoundCallable) and target.producer_unproved
++                or not self.stdin_parser_stable(node, members={
++                    'batched', '__iter__', '__next__', '__index__', '__bool__', '__len__'})):
++            raise AnalysisLimit('native batched callable identity is unresolved; analysis is incomplete')
++        positions = self.call_positions(node, inputs.arguments, state)
++        names = ('iterable', 'n')
++        if (None in inputs.keywords or len(positions) > 2
++                or inputs.keywords.keys() - {'iterable', 'n', 'strict'}
++                or any(name in inputs.keywords for name in names[:len(positions)])
++                or any(isinstance(expression, (ast.Starred, _ArgumentExpansion))
++                       for expression, _fact, _binding, _refs in positions)):
++            raise AnalysisLimit('native batched call shape is unresolved; analysis is incomplete')
++        arguments = dict(zip(names, positions))
++        arguments.update((name, (expression, inputs.keywords[name],
++                                self.expression_bindings.get(expression, expression),
++                                self.expression_references.get(expression, NO_REFERENCES)))
++                         for name, expression in inputs.keyword_nodes.items())
++        if not {'iterable', 'n'} <= arguments.keys():
++            raise AnalysisLimit('native batched call shape is unresolved; analysis is incomplete')
++        symbolic = set()
++        for _expression, fact, binding, _references in arguments.values():
++            self.require_value(binding)
++            choices = _binding_choices(binding)
++            if not choices:
++                return CLEAN
++            symbolic.update(value.parameter for value in choices if isinstance(value, _SymbolicValue))
++            if binding is None:
++                symbolic.update(trace.parameter for trace in fact if trace.parameter in self.zip_parameters)
++        if symbolic:
++            self.zip_parameters.update(symbolic)
++            return join_facts(*inputs.arguments, *inputs.keywords.values())
++
++        expression, _fact, size_binding, references = arguments['n']
++        size_error = None
++        if references & state.mutated:
++            raise AnalysisLimit('native batched size identity is unresolved; analysis is incomplete')
++        if (isinstance(expression, ast.UnaryOp) and isinstance(expression.op, (ast.UAdd, ast.USub))
++                and isinstance(expression.operand, ast.Constant)
++                and type(expression.operand.value) in {int, bool}):
++            size = int(expression.operand.value)
++            size = -size if isinstance(expression.op, ast.USub) else size
++        elif isinstance(size_binding, ast.Constant) and type(size_binding.value) in {int, bool}:
++            size = int(size_binding.value)
++        elif self.materialized_generator_binding(size_binding, references, state):
++            size_error, size = 'TypeError', 0
++        else:
++            raise AnalysisLimit('native batched size protocol is unresolved; analysis is incomplete')
++        strict = False
++        if 'strict' in arguments:
++            _expression, _fact, strict_binding, references = arguments['strict']
++            if references & state.mutated:
++                raise AnalysisLimit('native batched strictness identity is unresolved; analysis is incomplete')
++            if isinstance(strict_binding, _LiteralString) and strict_binding.format_safe:
++                strict = bool(strict_binding.value)
++            elif (isinstance(strict_binding, ast.Constant) and type(strict_binding.value)
++                  in {str, bytes, int, float, complex, bool, type(None)}):
++                strict = bool(strict_binding.value)
++            else:
++                raise AnalysisLimit('native batched strictness protocol is unresolved; analysis is incomplete')
++        # Even an invalid bound must not discard an unknown owned producer:
++        # all arguments were evaluated before native argument validation.
++        child = self.itertools_input(state, arguments['iterable'])
++        if size_error is None:
++            size_error = ('OverflowError' if size > sys.maxsize or size < -sys.maxsize - 1
++                          else 'ValueError' if size < 1 else None)
++        if size_error is not None:
++            self.pending.append(_Completion('raise', state.copy(), exception_type=size_error))
++            state.reachable = False
++            return CLEAN
++        if size > min(_MAX_VECTOR_CONTEXT, self.comprehension_budget):
++            raise AnalysisLimit('native batched size exceeds the bounded model; analysis is incomplete')
++        # A short nonstrict batch does not exhaust batched itself. A raw
++        # stream can resume, so retrying its observed EOF needs fresh proof.
++        # Fixed native child cursors retain their own exact EOF contracts.
++        if child.native_kind == 'items' and child.repeating:
++            child = replace(child, native_kind='batched-input')
++        # Callback-backed children may raise StopIteration after a partial
++        # batch and then resume. Their output bound therefore cannot be
++        # divided by n: every later child value may start another short batch.
++        count = 1 if child.repeating else len(child.rows)
++        self.engine.budget.spend(count)
++        return self.install_zip_iterator(node, state, _ZipIterator(
++            (None,) * count, None, child.references, repeating=child.repeating,
++            exhaustible=child.exhaustible, native_kind='batched', inputs=(child,),
++            batch_size=size, batch_strict=strict))
++
++    def batched_step(self, state, iterator, phases):
++        """Pull up to n values, retaining short-batch and exception effects."""
++        pending = [(state.copy(), phase.index, ()) for phase in phases]
++        yielded, exhausted = [], []
++        while pending:
++            current, phase, values = pending.pop()
++            self.engine.budget.spend(1 + len(values))
++            if phase < 0:
++                exhausted.append(current)
++                continue
++            # Reentrant callbacks must not use the outer batch's stale state.
++            current.put_cell(iterator.cursor, _CellContents(binding=None), written=True)
++            before = len(self.pending)
++            rows, ended = self.zip_step(current, iterator.inputs[0])
++            for completion in self.pending[before:]:
++                completion.state.put_cell(iterator.cursor, _CellContents(binding=_ZipCursor(-1)), written=True)
++            if ended is not None:
++                if not values or iterator.batch_strict:
++                    ended.put_cell(iterator.cursor, _CellContents(binding=_ZipCursor(-1)), written=True)
++                    if values:
++                        self.pending.append(_Completion('raise', ended, exception_type='ValueError'))
++                    else:
++                        exhausted.append(ended)
++                else:
++                    ended.put_cell(iterator.cursor, _CellContents(binding=_ZipCursor(0)), written=True)
++                    yielded.append((ended, join_facts(*(fact for _binding, fact in values)),
++                                    _ArgumentVector(values)))
++            for branch, fact, binding in rows:
++                accumulated = (*values, (binding, fact))
++                branch.put_cell(iterator.cursor, _CellContents(binding=_ZipCursor(0)), written=True)
++                if len(accumulated) == iterator.batch_size:
++                    yielded.append((branch, join_facts(*(fact for _binding, fact in accumulated)),
++                                    _ArgumentVector(accumulated)))
++                else:
++                    pending.append((branch, 0, accumulated))
++        return yielded, _join_states(*exhausted)
++
++    def itertools_value(self, node, state, target, name, inputs):
+@@
+         if iterator.native_kind == 'pairwise':
+             return self.pairwise_step(state, iterator, phases)
++        if iterator.native_kind == 'batched':
++            return self.batched_step(state, iterator, phases)
+@@
+-            value = row.operands[0][0] if iterator.native_kind in {'filter', 'items', 'compress-input', 'while-input'} else row
++            value = row.operands[0][0] if iterator.native_kind in {
++                'filter', 'items', 'compress-input', 'while-input', 'batched-input'} else row
+@@
+-        if any(iterator.native_kind in {'map', 'starmap', 'chain', 'islice', 'compress', 'takewhile', 'dropwhile', 'pairwise'} or iterator.native_kind == 'filter' and not iterator.repeating
++        if any(iterator.native_kind in {'map', 'starmap', 'chain', 'islice', 'compress', 'takewhile', 'dropwhile', 'pairwise', 'batched'} or iterator.native_kind == 'filter' and not iterator.repeating
+                for iterator in iterators):
+-            if not all(iterator.native_kind in {'map', 'starmap', 'chain', 'islice', 'compress', 'takewhile', 'dropwhile', 'pairwise'} or iterator.native_kind == 'filter' and not iterator.repeating
++            if not all(iterator.native_kind in {'map', 'starmap', 'chain', 'islice', 'compress', 'takewhile', 'dropwhile', 'pairwise', 'batched'} or iterator.native_kind == 'filter' and not iterator.repeating
+@@
+         if native and name == 'itertools.pairwise':
+             return self.pairwise_value(node, state, target, inputs)
++        if native and name == 'itertools.batched':
++            return self.batched_value(node, state, target, inputs)
+@@
+     def csv_parser_factory(self, node, target, state):
+@@
+-        function = target.function if isinstance(target, _FunctionValue) else target
++        captured_defaults = target if isinstance(target, _FunctionValue) else None
++        function = captured_defaults.function if captured_defaults is not None else target
+@@
+-        if (signature.vararg or signature.kwarg or signature.defaults
+-                or any(value is not None for value in signature.kw_defaults)
++        defaults = (*signature.defaults, *(value for value in signature.kw_defaults if value is not None))
++        if (signature.vararg or signature.kwarg
++                or any(not isinstance(value, ast.Constant) or type(value.value)
++                       not in {str, bytes, int, float, complex, bool, type(None)} for value in defaults)
+                 or any(argument.annotation is not None for argument in (*positional, *signature.kwonlyargs))
+@@
+         for keyword in node.keywords:
+@@
+             values[keyword.arg] = self.expression_bindings.get(keyword.value, keyword.value)
++        default_values = (dict(captured_defaults.values) if captured_defaults is not None
++                          else self.definition_table('default_bindings', function))
++        default_refs = (dict(captured_defaults.references) if captured_defaults is not None
++                        else self.definition_table('default_references', function))
++        # Literal defaults cannot own teardown callbacks. Still use this
++        # function creation's evaluated bindings and verify every default,
++        # including ones overridden by the caller, before proving its frame.
++        for name, value in default_values.items():
++            if not self.materialized_generator_binding(value, default_refs.get(name, NO_REFERENCES), state):
++                return False
++            values.setdefault(name, value)
+         if set(values) != {argument.arg for argument in (*positional, *signature.kwonlyargs)}:
+@@
+-                    format_frame_inert = self.csv_parser_factory(node, target, state)
++                    format_frame_inert = self.csv_parser_factory(node, captured_defaults or target, state)
+@@
+-                        and value.native_kind in {'filter', 'takewhile', 'dropwhile', 'pairwise'}
++                        and value.native_kind in {'filter', 'takewhile', 'dropwhile', 'pairwise', 'batched'}
+*** Update File: test-suite/quality/test_taint_python_dataflow.py
+@@
+-class StarMappedIteratorTests(SourceTest):
++class BatchedIteratorTests(SourceTest):
++    def test_stdin_batch_slots_reach_each_sink_domain(self):
++        for stream in ('sys.stdin', 'sys.__stdin__', 'sys.stdin.buffer', 'sys.stdin.buffer.raw'):
++            for index in (0, 1):
++                for sink, rule in (('eval(value)', 'eval'), ('os.system(value)', 'command'),
++                                   ('cursor.execute(value)', 'sql'), ('HttpResponse(value)', 'xss'),
++                                   ('requests.get(value)', 'ssrf')):
++                    with self.subTest(stream=stream, index=index, rule=rule):
++                        findings = self.assert_rules('import itertools,sys,os,requests\n'
++                            f'value=next(itertools.batched({stream},2))[{index}]\n{sink}\n', rule)
++                        self.assertEqual([(row['line'], row['col']) for row in findings], [(3, 1)])
++
++    def test_positions_short_batches_and_shared_child_aliases(self):
++        findings = self.assert_rules('''
++            import itertools
++            child=itertools.chain(('fixed',input(),'skipped','tail','end',input()))
++            rows=itertools.batched(child,2)
++            alias=rows
++            first=next(alias)
++            next(child)
++            second=next(rows)
++            last=next(alias)
++            empty=next(rows,('fixed',))
++            cursor.execute(first[0])
++            cursor.execute(first[1])
++            cursor.execute(second[0])
++            cursor.execute(second[1])
++            cursor.execute(last[0])
++            cursor.execute(empty[0])
++        ''', 'sql', 'sql')
++        self.assertEqual([row['line'] for row in findings], [11, 14])
++
++    def test_empty_fixed_unused_and_bound_parameter_controls(self):
++        for values in ('()', '("fixed","tail")', '"abc"', 'b"abc"'):
++            with self.subTest(values=values):
++                self.assert_rules(f'import itertools\nrows=itertools.batched({values},2)\n'
++                                  'batch=next(rows,("fixed",))\ncursor.execute(batch[0])\n')
++        self.assert_rules('import itertools,sys\nrows=itertools.batched(sys.stdin,2)\n'
++                          'cursor.execute("fixed")\n')
++        self.assert_rules('import itertools,sys\n'
++                          'cursor.execute("SELECT ?",(next(itertools.batched(sys.stdin,2))[0],))\n')
++
++    def test_size_and_strictness_preserve_native_errors(self):
++        for size, exception in (('0', 'ValueError'), ('-1', 'ValueError'), ('False', 'ValueError'),
++                                ('1.5', 'TypeError'), ('None', 'TypeError'), ('"2"', 'TypeError'),
++                                ('100000000000000000000000000000', 'OverflowError')):
++            with self.subTest(size=size):
++                self.assert_rules('import itertools\ntry:\n'
++                    f' rows=itertools.batched((input(),),{size})\n cursor.execute(input())\n'
++                    f'except {exception}:\n pass\n')
++        self.assert_rules('import itertools\nrows=itertools.batched((input(),),True)\n'
++                          'cursor.execute(next(rows)[0])\n', 'sql')
++
++    def test_keyword_arguments_and_captured_native_identities(self):
++        for call in ('itertools.batched(iterable=sys.stdin,n=2)',
++                     'itertools.batched(sys.stdin,n=2)',
++                     'itertools.batched(sys.stdin,2,strict=False)',
++                     'itertools.batched(sys.stdin,2,strict="yes")'):
++            with self.subTest(call=call):
++                self.assert_rules('import itertools,sys\ncursor.execute(next(' + call + ')[0])\n', 'sql')
++        self.assert_rules('import sys\nfrom itertools import batched as groups\n'
++            'saved=groups\ngroups=None\nrows=saved(sys.stdin,2)\n'
++            'read=rows.__next__\nrows=None\ncursor.execute(read()[0])\n', 'sql')
++
++    def test_selected_helpers_keep_sizes_input_identity_and_progress(self):
++        for body in (
++            'def groups(values):\n return itertools.batched(values,2)\n'
++            'cursor.execute(next(groups(sys.stdin))[1])\n',
++            'def groups(values,size,strict=False):\n return itertools.batched(values,size,strict=strict)\n'
++            'rows=groups(("fixed","tail",input()),2)\nnext(rows)\ncursor.execute(next(rows)[0])\n',
++            'def constructor():\n return itertools.batched\n'
++            'cursor.execute(next(constructor()(sys.stdin,2))[0])\n',
++        ):
++            with self.subTest(body=body):
++                self.assert_rules('import itertools,sys\n' + body, 'sql')
++
++    def test_shared_factory_keeps_batch_sizes_and_strict_modes_distinct(self):
++        prefix = ('import itertools\ndef groups(size,strict):\n'
++                  ' return itertools.batched(("fixed",input(),"tail"),size,strict=strict)\n')
++        constructors = ('one=groups(1,False)\n', 'two=groups(2,False)\n',
++                        'three=groups(3,True)\n', 'strict=groups(2,True)\n')
++        body = ('first=next(one)\nsecond=next(one)\npair=next(two)\nshort=next(two)\n'
++                'triple=next(three)\nnext(strict)\ntry:\n next(strict)\n'
++                ' cursor.execute(input())\nexcept ValueError:\n pass\n'
++                'cursor.execute(first[0])\ncursor.execute(second[0])\n'
++                'cursor.execute(pair[0])\ncursor.execute(pair[1])\n'
++                'cursor.execute(short[0])\ncursor.execute(triple[0])\n'
++                'cursor.execute(triple[1])\ncursor.execute(triple[2])\n'
++                'cursor.execute(next(strict,("fixed",))[0])\n')
++        for setup in (constructors, tuple(reversed(constructors))):
++            with self.subTest(setup=setup):
++                self.assert_rules(prefix + ''.join(setup) + body, 'sql', 'sql', 'sql')
++
++    def test_strict_short_batch_raises_without_yielding_its_payload(self):
++        findings = self.assert_rules('''
++            import itertools
++            rows=itertools.batched(('fixed',input(),'tail'),2,strict=True)
++            first=next(rows)
++            try:
++                next(rows)
++                cursor.execute(input())
++            except ValueError:
++                pass
++            cursor.execute(first[0])
++            cursor.execute(first[1])
++            cursor.execute(next(rows,('fixed',))[0])
++        ''', 'sql')
++        self.assertEqual([row['line'] for row in findings], [10])
++        self.assert_rules('import itertools\ntry:\n'
++            ' rows=itertools.batched((input(),),2,strict=True)\n next(rows)\n'
++            ' cursor.execute(input())\nexcept ValueError:\n pass\n')
++
++    def test_callbacks_are_lazy_and_short_batches_keep_consumed_effects(self):
++        findings = self.assert_rules('''
++            import itertools
++            value='fixed'
++            def remember(row):
++                global value
++                value=row
++                return row
++            rows=itertools.batched(map(remember,('fixed',input(),'tail')),2)
++            before=value
++            first=next(rows)
++            middle=value
++            second=next(rows)
++            after=value
++            cursor.execute(before)
++            cursor.execute(middle)
++            cursor.execute(after)
++        ''', 'sql')
++        self.assertEqual([row['line'] for row in findings], [14])
++
++    def test_short_stop_iteration_retries_child_but_empty_and_other_errors_stop(self):
++        prefix = ('import itertools\nvalue="fixed"\ndef read(row):\n'
++                  ' global value\n value=row\n if row=="stop":\n  raise StopIteration\n return row\n')
++        self.assert_rules(prefix + 'rows=itertools.batched(map(read,(input(),"stop",input())),2)\n'
++                          'first=next(rows)\nsecond=next(rows)\n'
++                          'cursor.execute(first[0])\ncursor.execute(second[0])\n', 'sql', 'sql')
++        self.assert_rules(prefix + 'rows=itertools.batched(map(read,("stop",input())),2)\n'
++                          'next(rows,("fixed",))\ncursor.execute(next(rows,("fixed",))[0])\n')
++        for exception, raised in (('ValueError', 'ValueError()'), ('StopIteration', 'StopIteration')):
++            with self.subTest(exception=exception):
++                self.assert_rules('import itertools\nvalue="fixed"\ndef stop(row):\n'
++                    f' global value\n value=row\n raise {raised}\n'
++                    'rows=itertools.batched(map(stop,(input(),"tail")),2)\n'
++                    f'try:\n next(rows)\nexcept {exception}:\n pass\n'
++                    'first=value\nvalue="fixed"\nnext(rows,("fixed",))\n'
++                    'cursor.execute(first)\ncursor.execute(value)\n', 'sql')
++
++    def test_repeated_short_callback_batches_do_not_exhaust_the_row_bound(self):
++        for consumer in ('list(rows)', 'tuple(rows)', '[batch for batch in rows]'):
++            with self.subTest(consumer=consumer):
++                self.assert_rules('import itertools\ndef read(row):\n'
++                    ' if row=="stop":\n  raise StopIteration\n return row\n'
++                    'rows=itertools.batched(map(read,(input(),"stop",input(),"stop",input())),3)\n'
++                    f'batches={consumer}\ncursor.execute(batches[0][0])\n'
++                    'cursor.execute(batches[1][0])\ncursor.execute(batches[2][0])\n', 'sql', 'sql', 'sql')
++
++    def test_materialization_comprehensions_and_loop_unpacking_keep_values(self):
++        for consumer in ('list(rows)', 'tuple(rows)', '[batch for batch in rows]'):
++            with self.subTest(consumer=consumer):
++                self.assert_rules('import itertools\nrows=itertools.batched(("fixed",input(),"tail"),2)\n'
++                    f'batches={consumer}\ncursor.execute(batches[0][0])\n'
++                    'cursor.execute(batches[0][1])\ncursor.execute(batches[1][0])\n', 'sql')
++        self.assert_rules('import itertools,sys\nfor left,right in itertools.batched(sys.stdin,2,strict=True):\n'
++                          ' cursor.execute(left)\n cursor.execute(right)\n', 'sql', 'sql')
++
++    def test_sanitizers_keep_distinct_sink_domains(self):
++        self.assert_rules('import itertools,html\n'
++            'batch=next(itertools.batched((html.escape(input()),"fixed"),2))\n'
++            'HttpResponse(batch[0])\ncursor.execute(batch[0])\n', 'sql')
++        self.assert_rules('import itertools,shlex,os\n'
++            'batch=next(itertools.batched(("fixed",shlex.quote(input())),2))\n'
++            'os.system("echo "+batch[1])\ncursor.execute(batch[1])\n', 'sql')
++
++    def test_shadowed_and_relative_constructors_do_not_acquire_native_identity(self):
++        for imported in ('from application.itertools import batched', 'from .itertools import batched'):
++            with self.subTest(imported=imported):
++                self.assert_rules(imported + '\nimport sys\ncursor.execute(next(batched(sys.stdin,2))[0])\n')
++        self.assert_rules('import sys\nfrom itertools import batched\n'
++            'def batched(stream,size):\n return (("fixed",),)\n'
++            'cursor.execute(batched(sys.stdin,2)[0][0])\n')
++
++    def test_unknown_protocols_mutation_and_escape_remain_explicit(self):
++        for body in (
++            'rows=itertools.batched(unknown(),2)\nnext(rows)',
++            'rows=itertools.batched(sys.stdin,unknown())\nnext(rows)',
++            'rows=itertools.batched(sys.stdin,2,strict=unknown())\nnext(rows)',
++            'items=["fixed","tail"]\nrows=itertools.batched(items,2)\nitems[0]=input()\nnext(rows)',
++            'itertools.batched=other\nnext(itertools.batched(sys.stdin,2))',
++            'rows=itertools.batched(sys.stdin,2)\nopaque(rows)\nnext(rows)',
++            'rows=itertools.batched(sys.stdin,1000000)\nnext(rows)',
++            'def groups(values,owned=unknown()):\n return itertools.batched(values,2)\n'
++            'rows=groups(sys.stdin)\nnext(rows)',
++        ):
++            with self.subTest(body=body), self.assertRaises(taint_py.AnalysisLimit):
++                self.scan('import itertools,sys\n' + body + '\n')
++        engine = taint_py._Analysis(ast.parse('import itertools\ncursor.execute(input())\n'
++                                            'rows=itertools.batched(unknown(),2)\n'))
++        with self.assertRaises(taint_py.AnalysisLimit) as caught:
++            engine.analyze()
++        self.assertEqual([(key[0], key[1], key[2]) for key in caught.exception.effects], [('sql', 2, 1)])
++
++    def test_native_batched_witness_keeps_laziness_short_retry_and_error_eof(self):
++        source = '''
++import io,itertools,json
++seen=[]
++order=[]
++class Input:
++    def __iter__(self):
++        order.append('iter')
++        return iter(())
++class Size:
++    def __index__(self):
++        order.append('index')
++        return 0
++class Strict:
++    def __bool__(self):
++        order.append('bool')
++        return False
++try:
++    itertools.batched(Input(),Size(),strict=Strict())
++except ValueError:
++    pass
++else:
++    raise AssertionError('zero batch size must raise')
++assert order == ['index','bool']
++def remember(value):
++    seen.append(value)
++    return value
++child=map(remember,('fixed','source','skip','tail','end'))
++rows=itertools.batched(child,2)
++assert seen == []
++first=next(rows)
++skipped=next(child)
++second=next(rows)
++assert next(rows,None) is None
++stream=io.StringIO('source\\n')
++short=itertools.batched(stream,2)
++partial=next(short)
++stream.seek(0)
++resumed=next(short)
++assert next(short,None) is None
++stream.seek(0)
++assert next(short,None) is None
++strict=itertools.batched(('short',),2,strict=True)
++try:
++    next(strict)
++except ValueError:
++    pass
++else:
++    raise AssertionError('strict short batch must raise')
++assert next(strict,None) is None
++def stop(value):
++    seen.append(value)
++    raise ValueError
++failed=itertools.batched(map(stop,('error','never')),2)
++try:
++    next(failed)
++except ValueError:
++    pass
++assert next(failed,None) is None
++print(json.dumps([first,skipped,second,partial,resumed,seen]))
++'''
++        result = subprocess.run([sys.executable, '-c', source], capture_output=True, text=True, timeout=20)
++        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
++        self.assertEqual(json.loads(result.stdout),
++                         [['fixed', 'source'], 'skip', ['tail', 'end'], ['source\n'], ['source\n'],
++                          ['fixed', 'source', 'skip', 'tail', 'end', 'error']])
++
++
++class StarMappedIteratorTests(SourceTest):
+@@
+-    def test_starmap_module_and_runner_keep_sites_selection_and_partial_findings(self):
++    def test_batched_module_and_runner_keep_sites_selection_and_partial_findings(self):
++        cases = (
++            ('unsafe', 'import itertools,sys\nrows=itertools.batched(sys.stdin,2)\n'
++             'batch=next(rows)\ncursor.execute(batch[0])\ncursor.execute(batch[1])\n',
++             [(4, 1), (5, 1)], False),
++            ('clean', 'import itertools,sys\n'
++             'cursor.execute(next(itertools.batched(("SELECT 1","SELECT 2"),2))[0])\n'
++             'cursor.execute("SELECT ?",(next(itertools.batched(sys.stdin,2))[1],))\n', [], False),
++            ('helper', 'import itertools\ndef groups(values):\n'
++             ' return itertools.batched(values,2)\nrows=groups(("fixed","tail",input()))\n'
++             'next(rows)\ncursor.execute(next(rows)[0])\n', [(6, 1)], False),
++            ('strict', 'import itertools\nrows=itertools.batched((input(),),2,strict=True)\n'
++             'try:\n next(rows)\n cursor.execute(input())\nexcept ValueError:\n pass\n', [], False),
++            ('partial', 'import itertools\ncursor.execute(input())\n'
++             'rows=itertools.batched(opaque,2)\n', [(2, 1)], True),
++        )
++        artifacts = ROOT / 'test-suite/artifacts/python-batched-public'
++        artifacts.mkdir(parents=True, exist_ok=True)
++        scratch = Path(tempfile.mkdtemp(prefix='formats-', dir=artifacts))
++        for name, source, expected, partial in cases:
++            project = scratch / name
++            project.mkdir()
++            target = project / 'view.py'
++            target.write_text(source, encoding='utf-8')
++            (project / 'unselected.py').write_text('cursor.execute(input())\n', encoding='utf-8')
++            for meta in (False, True):
++                for output in ('json', 'sarif'):
++                    with self.subTest(case=name, meta=meta, output=output):
++                        self.zip_public_report(target, project / f'{meta}-{output}', meta=meta,
++                            output=output, expected=expected, partial=partial, partial_label='batched')
++
++    def test_batched_cache_edits_suppression_and_partial_nonreuse(self):
++        artifacts = ROOT / 'test-suite/artifacts/python-batched-public'
++        artifacts.mkdir(parents=True, exist_ok=True)
++        scratch = Path(tempfile.mkdtemp(prefix='cache-', dir=artifacts))
++        target = scratch / 'view.py'
++        prefix = 'import itertools,sys\nrows=itertools.batched(sys.stdin,2)\n'
++        unsafe = prefix + 'cursor.execute(next(rows)[1])\n'
++        clean = ('import itertools\nrows=itertools.batched(("SELECT 1","SELECT 2"),2)\n'
++                 'cursor.execute(next(rows)[1])\n')
++        suppressed = prefix + 'cursor.execute(next(rows)[1])  # ubs:ignore[python.taint.sql]\n'
++        for index, (source, expected, hits) in enumerate((
++                (unsafe, [(3, 1)], 0), (unsafe, [(3, 1)], 1),
++                (clean, [], 0), (suppressed, [], 0))):
++            with self.subTest(index=index):
++                target.write_text(source, encoding='utf-8')
++                report = self.zip_public_report(target, scratch / f'cache-{index}', meta=True,
++                    output='json', expected=expected, cache=True, partial_label='batched')
++                self.assertEqual(report['profile']['cache_hits'], hits, report)
++        entries = set((scratch / 'cache').glob('*/files/**/*.json'))
++        self.assertTrue(entries, 'Completed native batched scans must create reusable cache entries')
++        target.write_text('import itertools\ncursor.execute(input())\nrows=itertools.batched(opaque,2)\n',
++                          encoding='utf-8')
++        for index in range(2):
++            with self.subTest(partial=index):
++                self.zip_public_report(target, scratch / f'partial-{index}', meta=True, output='json',
++                    expected=[(2, 1)], partial=True, cache=True, partial_label='batched')
++                self.assertEqual(set((scratch / 'cache').glob('*/files/**/*.json')), entries,
++                                 'An incomplete batched scan must not enter the completed cache')
++
++    def test_starmap_module_and_runner_keep_sites_selection_and_partial_findings(self):
+*** End Patch

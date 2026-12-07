@@ -921,12 +921,8 @@ class GoCommandIdentityTests(packages.PackageTestCase):
                         print('GO_COMMAND_PUBLIC_PASS', name, 'runner' if meta else 'module', output, flush=True)
 
 
-class GoEnvironmentSourceTests(unittest.TestCase):
-    """Environment values are sources; function identities and presence are not.
-
-    Native import identity, not an identifier spelling, selects the contract.
-    Fixtures are retained for baseline/candidate and public scanner replay.
-    """
+class _NativeSourceCase(unittest.TestCase):
+    """Retain native-source fixtures and assert exact finding locations."""
 
     def setUp(self):
         self.started = time.monotonic()
@@ -935,7 +931,7 @@ class GoEnvironmentSourceTests(unittest.TestCase):
         print(f"[{self.id()}] RUN", flush=True)
         artifacts = ROOT / 'test-suite' / 'artifacts'
         artifacts.mkdir(parents=True, exist_ok=True)
-        self.root = Path(tempfile.mkdtemp(prefix='go-environment-', dir=artifacts))
+        self.root = Path(tempfile.mkdtemp(prefix='go-native-source-', dir=artifacts))
 
     def tearDown(self):
         result = self._outcome.result
@@ -960,6 +956,10 @@ class GoEnvironmentSourceTests(unittest.TestCase):
         (folder / 'findings.json').write_text(json.dumps(findings, indent=2), encoding='utf-8')
         self.assertEqual(sorted(actual), sorted(sites), (source, findings))
         return findings
+
+
+class GoEnvironmentSourceTests(_NativeSourceCase):
+    """Environment values are sources; function identities and presence are not."""
 
     def test_direct_and_aliased_getenv_reach_every_security_domain(self):
         for name in ('os', 'environment'):
@@ -2589,6 +2589,318 @@ class GoHTMLEscaperIdentityTests(unittest.TestCase):
                 if '// raw-fake' in line
             }
             self.assertEqual({(row['line'], row['rule']) for row in findings}, expected, findings)
+
+class GoFileReadSourceTests(_NativeSourceCase):
+    """Native file contents and path-bearing failures have distinct provenance."""
+
+    def test_direct_alias_and_legacy_file_contents_reach_security_sinks(self):
+        for package, name in (('os', 'os'), ('os', 'files'), ('io/ioutil', 'files')):
+            with self.subTest(package=package, name=name):
+                self.check_source('import (' + name + ' "' + package + '"; "os/exec")',
+                    'raw, err := ' + name + '.ReadFile("query.sql")\n'
+                    'db.Query(string(raw)) // query\n'
+                    'fmt.Fprint(w, string(raw)) // output\n'
+                    'exec.Command("sh", "-c", string(raw)) // command\n'
+                    'fmt.Fprint(w, err)\nfmt.Fprint(w, len(raw))',
+                    (('query', 'sql', 'db.Query'), ('output', 'xss', 'fmt.Fprint'),
+                     ('command', 'command', 'exec.Command')))
+
+    def test_saved_grouped_and_dot_imported_readers_preserve_result_slots(self):
+        for expression in ('read("query.sql")', '(read)("query.sql")',
+                           '((files.ReadFile))("query.sql")', '(files.ReadFile("query.sql"))'):
+            with self.subTest(expression=expression):
+                self.check_source('import (files "os"; "fmt")',
+                    'read := files.ReadFile\nraw, err := ' + expression + '\n'
+                    'db.Query(string(raw)) // query\nfmt.Fprint(w, err)\nfmt.Fprint(w, read)',
+                    (('query', 'sql', 'db.Query'),))
+        self.check_source('import . "io/ioutil"',
+            'raw, err := ReadFile("query.sql")\ndb.Query(string(raw)) // query\nfmt.Fprint(w, err)',
+            (('query', 'sql', 'db.Query'),))
+
+    def test_file_path_errors_keep_path_provenance_without_inventing_file_bytes(self):
+        self.check_source('import "os"',
+            '_, fixedError := os.ReadFile("absent.sql")\nfmt.Fprint(w, fixedError)\n'
+            '_, chosenError := os.ReadFile(os.Getenv("NAME"))\n'
+            'db.Query(chosenError.Error()) // query\nfmt.Fprint(w, chosenError) // output',
+            (('query', 'sql', 'db.Query'), ('output', 'xss', 'fmt.Fprint')))
+
+    def test_bound_values_and_domain_specific_sanitizers_remain_precise(self):
+        self.check_source('import ("os"; "html"; "os/exec")',
+            'raw, err := os.ReadFile("query.sql")\n'
+            'db.Query("SELECT $1", string(raw))\nfmt.Fprint(w, err)\n'
+            'escaped := html.EscapeString(string(raw))\nfmt.Fprint(w, escaped)\n'
+            'db.Query(escaped) // query\n'
+            'exec.Command("printf", "%s", string(raw))\n'
+            'exec.Command("sh", "-c", escaped) // command',
+            (('query', 'sql', 'db.Query'), ('command', 'command', 'exec.Command')))
+
+    def test_selected_helpers_and_immediate_closure_results_keep_file_sources(self):
+        self.check_source('import "os"',
+            'load := factory()\nraw, err := invoke(load, "query.sql")\n'
+            'db.Query(string(raw)) // helper\nfmt.Fprint(w, err)\n'
+            'other, otherErr := func() ([]byte, error) { return os.ReadFile("other.sql") }()\n'
+            'db.Query(string(other)) // closure\nfmt.Fprint(w, otherErr)',
+            (('helper', 'sql', 'db.Query'), ('closure', 'sql', 'db.Query')),
+            'func factory() func(string) ([]byte, error) { return os.ReadFile }\n'
+            'func invoke(read func(string) ([]byte, error), path string) ([]byte, error) { return read(path) }')
+
+    def test_immediate_capture_writes_install_readers_without_mutating_saved_copies(self):
+        self.check_source('import "os"',
+            'read := constant\nsaved := read\nfunc() { read = os.ReadFile }()\n'
+            'raw, _ := read("query.sql")\nfixed, _ := saved("query.sql")\n'
+            'db.Query(string(raw)) // query\ndb.Query(string(fixed))',
+            (('query', 'sql', 'db.Query'),),
+            'func constant(path string) ([]byte, error) { return []byte("SELECT 1"), nil }')
+
+    def test_native_alternatives_keep_sources_and_custom_alternatives_stay_partial(self):
+        self.check_source('import ("os"; "io/ioutil")',
+            'read := os.ReadFile\nif choose { read = ioutil.ReadFile }\n'
+            'raw, err := read("query.sql")\ndb.Query(string(raw)) // query\nfmt.Fprint(w, err)',
+            (('query', 'sql', 'db.Query'),))
+        from ubs_core.taint_flow import AnalysisLimit
+        with self.assertRaisesRegex(AnalysisLimit, 'file.*callable.*alternative'):
+            self.check_source('import "os"',
+                'read := os.ReadFile\nif choose { read = custom }\n'
+                'raw, _ := read("query.sql")\ndb.Query(string(raw))')
+
+    def test_shadowed_and_lookalike_readers_do_not_create_native_file_sources(self):
+        for imports, prefix in (('import files "example.test/files"', ''),
+                                ('import files "os"', 'files := custom\n')):
+            with self.subTest(imports=imports, prefix=prefix):
+                self.check_source(imports, prefix + 'raw, _ := files.ReadFile("query.sql")\n'
+                    'db.Query(string(raw))')
+        self.check_source('import "os"', 'raw, _ := read("query.sql")\ndb.Query(string(raw))',
+            helpers='func read(path string) ([]byte, error) { return []byte("SELECT 1"), nil }')
+
+    def test_assignment_overwrites_and_frozen_string_copies_remain_independent(self):
+        self.check_source('import "os"',
+            'raw, _ := os.ReadFile("query.sql")\nsaved := raw\nfrozen := string(raw)\n'
+            'raw = []byte("SELECT 1")\ndb.Query(string(raw))\n'
+            'db.Query(string(saved)) // alias\ndb.Query(frozen) // frozen',
+            (('alias', 'sql', 'db.Query'), ('frozen', 'sql', 'db.Query')))
+
+    def test_fresh_file_buffers_support_alias_writes_and_native_copy(self):
+        self.check_source('import "os"',
+            'raw, _ := os.ReadFile("query.sql")\nalias := raw\n'
+            'copy(alias, "x")\ndb.Query(string(raw)) // retained\n'
+            'destination := make([]byte, 64)\ncount := copy(destination, raw)\n'
+            'db.Query(string(destination)) // copied\nfmt.Fprint(w, count)\n'
+            'other, _ := os.ReadFile("other.sql")\nother[0] = os.Getenv("TEXT")[0]\n'
+            'db.Query(string(other)) // mutated',
+            (('retained', 'sql', 'db.Query'), ('copied', 'sql', 'db.Query'),
+             ('mutated', 'sql', 'db.Query')))
+
+    def test_escaped_file_buffers_and_stored_native_readers_are_explicit_boundaries(self):
+        from ubs_core.taint_flow import AnalysisLimit
+        cases = (
+            'raw, _ := os.ReadFile("query.sql")\nexternal.Mutate(raw)\ncopy(raw, "fixed")',
+            'loaders := []func(string) ([]byte, error){os.ReadFile}\nraw, _ := loaders[0]("query.sql")',
+            'load := os.ReadFile\nexternal.Save(load)\nraw, _ := load("query.sql")',
+        )
+        for body in cases:
+            with self.subTest(body=body), self.assertRaises(AnalysisLimit):
+                self.check_source('import "os"', body)
+
+    def test_computed_native_reader_invocations_and_shadowed_formatters_stay_partial(self):
+        from ubs_core.taint_flow import AnalysisLimit
+        for body, helpers in (
+                ('raw, _ := factory()("query.sql")',
+                 'func factory() func(string) ([]byte, error) { return os.ReadFile }'),
+                ('fmt := other\nfmt.Fprint(w, os.ReadFile)', ''),
+                ('fmt.Fprint(w, os.ReadFile)', 'func fmt(value any) {}')):
+            with self.subTest(body=body), self.assertRaisesRegex(AnalysisLimit, 'file read callable'):
+                self.check_source('import ("os"; "fmt")', body, helpers=helpers)
+        self.check_source('import ("os"; display "fmt")',
+            'display.Fprint(w, os.ReadFile)\n')
+
+    @unittest.skipUnless(os.environ.get('UBS_TAINT_NATIVE_GO') == '1',
+                         'set UBS_TAINT_NATIVE_GO=1 to compile native file-read witnesses')
+    def test_compiled_file_contents_fresh_backing_and_path_errors_match_runtime(self):
+        from test_keep_temp import prevent_child_deletion
+
+        source = textwrap.dedent('''\
+            package main
+            import (
+                "encoding/json"
+                "errors"
+                "io/ioutil"
+                "os"
+            )
+            func factory() func(string) ([]byte, error) { return os.ReadFile }
+            func invoke(read func(string) ([]byte, error), name string) ([]byte, error) { return read(name) }
+            func main() {
+                raw, err := os.ReadFile("query.sql")
+                if err != nil { panic(err) }
+                alias := raw
+                frozen := string(raw)
+                alias[0] = 'X'
+                copied := make([]byte, len(raw))
+                count := copy(copied, raw)
+                legacy, legacyErr := ioutil.ReadFile("query.sql")
+                helper, helperErr := invoke(factory(), "query.sql")
+                closure, closureErr := func() ([]byte, error) { return os.ReadFile("query.sql") }()
+                _, missing := os.ReadFile(os.Getenv("UBS_GO_MISSING_PATH"))
+                var pathError *os.PathError
+                if !errors.As(missing, &pathError) { panic("missing PathError") }
+                observed := map[string]any{
+                    "frozen": frozen, "mutated": string(raw), "copied": string(copied), "count": count,
+                    "legacy": string(legacy), "helper": string(helper), "closure": string(closure),
+                    "metadata": legacyErr == nil && helperErr == nil && closureErr == nil,
+                    "path": pathError.Path, "error": missing.Error(),
+                }
+                if err := json.NewEncoder(os.Stdout).Encode(observed); err != nil { panic(err) }
+            }
+        ''')
+        native = self.root / 'native'
+        native.mkdir()
+        (native / 'main.go').write_text(source)
+        (native / 'query.sql').write_text('<from-file>')
+        executable = native / 'file-reader'
+        go_bin = shutil.which('go')
+        self.assertIsNotNone(go_bin, 'native witness requires the actual Go compiler')
+        environment = dict(os.environ, GO111MODULE='off', GOWORK='off', GOTOOLCHAIN='local')
+        compiled = subprocess.run([go_bin, 'build', '-work', '-o', str(executable), str(native / 'main.go')],
+                                  cwd=native, env=environment, text=True, capture_output=True,
+                                  timeout=180, preexec_fn=prevent_child_deletion)
+        (native / 'build.stdout').write_text(compiled.stdout)
+        (native / 'build.stderr').write_text(compiled.stderr)
+        self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+        result = subprocess.run([str(executable)], cwd=native,
+            env=dict(environment, UBS_GO_MISSING_PATH='absent-<external>'),
+            text=True, capture_output=True, timeout=30, preexec_fn=prevent_child_deletion)
+        (native / 'run.stdout').write_text(result.stdout)
+        (native / 'run.stderr').write_text(result.stderr)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual({key: value for key, value in report.items() if key != 'error'}, {
+            'frozen': '<from-file>', 'mutated': 'Xfrom-file>', 'copied': 'Xfrom-file>', 'count': 11,
+            'legacy': '<from-file>', 'helper': '<from-file>', 'closure': '<from-file>',
+            'metadata': True, 'path': 'absent-<external>',
+        })
+        self.assertIn('absent-<external>', report['error'])
+
+
+@unittest.skipUnless(os.environ.get('UBS_TAINT_E2E') == '1',
+                     'set UBS_TAINT_E2E=1 for actual file-read module and runner reports')
+class GoFileReadModuleTests(unittest.TestCase):
+    """Exercise the real category-9 contract, including selected-file caching."""
+
+    def check_report(self, path, artifact, expected, *, meta, output, partial=False, cache=False):
+        from test_keep_temp import prevent_child_deletion
+
+        skipped = ','.join(str(category) for category in range(1, 23) if category != 9)
+        command = [str(ROOT / ('ubs' if meta else 'modules/ubs-golang.sh')), str(path),
+                   '--ci', '--no-color', '--format=' + output, '--skip=' + skipped]
+        if meta:
+            command.append('--only=golang')
+        result = subprocess.run(command, cwd=path.parent, text=True, capture_output=True,
+            timeout=180, preexec_fn=prevent_child_deletion,
+            env=dict(os.environ, UBS_KEEP_TEMP='1', UBS_NO_AUTO_UPDATE='1', UBS_PROFILE='1',
+                     UBS_NO_CACHE='0' if cache else '1', UBS_CACHE_DIR=str(path.parent / 'cache')))
+        artifact.with_suffix('.stdout').write_text(result.stdout)
+        artifact.with_suffix('.stderr').write_text(result.stderr)
+        self.assertEqual(result.returncode, 2 if partial else 1 if expected else 0,
+                         (command, result.stdout, result.stderr))
+        report = json.loads(result.stdout)
+        if output == 'json':
+            self.assertEqual(report['status'], 'partial' if partial else 'ok', report)
+            totals = report['totals'] if meta else report
+            self.assertEqual([totals[key] for key in ('files', 'critical', 'warning', 'info')],
+                             [1, len(expected), 0, 0], report)
+            actual = [(row['line'], row['col'], row['rule_id' if meta else 'rule'])
+                      for row in report.get('findings', [])]
+            for row in report.get('findings', []):
+                self.assertEqual(Path(row['file' if meta else 'path']).name, path.name, row)
+                self.assertEqual(row['severity'], 'critical', row)
+                self.assertFalse(row.get('suppressed', False), row)
+            if partial:
+                self.assertIn('file read callable', result.stdout + result.stderr)
+                if meta:
+                    self.assertEqual(report['profile']['cache_hits'], 0, report)
+        else:
+            self.assertEqual(report['version'], '2.1.0', report)
+            actual = []
+            for run in report['runs']:
+                for row in run.get('results', []):
+                    location = row['locations'][0]['physicalLocation']
+                    region = location['region']
+                    actual.append((region['startLine'], region['startColumn'], row['ruleId']))
+                    self.assertEqual(Path(location['artifactLocation']['uri']).name, path.name, row)
+                    self.assertEqual(row['level'], 'error', row)
+            failed = [invocation for run in report['runs'] for invocation in run.get('invocations', [])
+                      if invocation.get('executionSuccessful') is False]
+            self.assertEqual(bool(failed), partial, report)
+            for invocation in failed:
+                self.assertEqual(invocation['exitCode'], 2, invocation)
+                self.assertIn('file read callable', json.dumps(invocation))
+        self.assertEqual(sorted(actual), sorted(expected), report)
+        return report
+
+    def test_module_runner_formats_selection_and_partial_findings(self):
+        cases = (
+            ('contents', 'import "os"',
+             'raw, err := os.ReadFile("query.sql")\ndb.Query(string(raw)) // query\nfmt.Fprint(w, err)', False),
+            ('legacy', 'import files "io/ioutil"',
+             'read := files.ReadFile\nraw, _ := read("query.sql")\n'
+             'copy := raw\ndb.Query(string(copy)) // query', False),
+            ('bound-clean', 'import ("os"; "html")',
+             'raw, err := os.ReadFile("query.sql")\ndb.Query("SELECT $1", string(raw))\n'
+             'fmt.Fprint(w, html.EscapeString(string(raw)))\nfmt.Fprint(w, err)', False),
+            ('path-error', 'import "os"',
+             '_, err := os.ReadFile(os.Getenv("NAME"))\ndb.Query(err.Error()) // query', False),
+            ('lookalike', 'import os "example.test/files"',
+             'raw, _ := os.ReadFile("query.sql")\ndb.Query(string(raw))', False),
+            ('partial', 'import "os"',
+             'raw, _ := os.ReadFile("query.sql")\ndb.Query(string(raw)) // query\n'
+             'read := os.ReadFile\nopaque(read)', True),
+            ('suppressed', 'import "os"',
+             'raw, _ := os.ReadFile("query.sql")\ndb.Query(string(raw)) // ubs:ignore[go.taint.sql]', False),
+        )
+        artifacts = ROOT / 'test-suite/artifacts'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='go-file-public-', dir=artifacts))
+        for name, imports, body, partial in cases:
+            project = scratch / name
+            project.mkdir()
+            source = 'package app\n' + imports + '\nfunc h() {\n' + body + '\n}\n'
+            target = project / 'handler.go'
+            target.write_text(source)
+            (project / 'unselected.go').write_text('package app\nfunc other() { db.Query(r.FormValue("q")) }\n')
+            expected = [(number, line.index('db.Query') + 1, 'go.taint.sql')
+                        for number, line in enumerate(source.splitlines(), 1) if '// query' in line]
+            for meta in (False, True):
+                for output in ('json', 'sarif'):
+                    with self.subTest(case=name, meta=meta, output=output):
+                        self.check_report(target, project / f'{meta}-{output}', expected,
+                                          meta=meta, output=output, partial=partial)
+
+    def test_cache_edits_suppression_and_incomplete_nonreuse(self):
+        artifacts = ROOT / 'test-suite/artifacts'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='go-file-cache-', dir=artifacts))
+        target = scratch / 'handler.go'
+        prefix = 'package app\nimport "os"\nfunc h() {\nraw, _ := os.ReadFile("query.sql")\n'
+        unsafe = prefix + 'db.Query(string(raw))\n}\n'
+        clean = prefix + 'db.Query("SELECT $1", string(raw))\n}\n'
+        suppressed = prefix + 'db.Query(string(raw)) // ubs:ignore[go.taint.sql]\n}\n'
+        for index, (source, expected, hits) in enumerate((
+                (unsafe, [(5, 1, 'go.taint.sql')], 0), (unsafe, [(5, 1, 'go.taint.sql')], 1),
+                (clean, [], 0), (suppressed, [], 0))):
+            with self.subTest(index=index):
+                target.write_text(source)
+                report = self.check_report(target, scratch / f'cache-{index}', expected,
+                                           meta=True, output='json', cache=True)
+                self.assertEqual(report['profile']['cache_hits'], hits, report)
+        entries = set((scratch / 'cache').glob('*/files/**/*.json'))
+        self.assertTrue(entries, 'Completed native file scans must produce reusable cache entries')
+        target.write_text(prefix + 'db.Query(string(raw))\nread := os.ReadFile\nopaque(read)\n}\n')
+        for index in range(2):
+            with self.subTest(partial=index):
+                self.check_report(target, scratch / f'partial-{index}', [(5, 1, 'go.taint.sql')],
+                                  meta=True, output='json', cache=True, partial=True)
+                self.assertEqual(set((scratch / 'cache').glob('*/files/**/*.json')), entries,
+                                 'An incomplete native file scan must not enter the completed cache')
+
 
 if __name__ == "__main__":
     unittest.main()

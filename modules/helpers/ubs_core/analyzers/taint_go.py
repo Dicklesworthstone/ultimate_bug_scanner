@@ -6,7 +6,7 @@ loops and package call summaries to convergence. Sanitizers are specific to the
 interpreter receiving a value. This is a conservative source analyzer, not a
 Go type checker; arbitrary imported-package calls and dynamically invoked
 closures are not resolved. File-local imports identify standard JSON/XML,
-reader, environment, command and HTML escape operations, including captured function aliases.
+reader, file, environment, command and HTML escape operations, including captured function aliases.
 Bound JSON/XML decoder methods preserve the selected receiver and result shape.
 Selected package helpers transport callable and decoder identities through
 parameters and result slots, with a finite context worklist independent of
@@ -44,9 +44,9 @@ _NATIVE_PACKAGES = {'encoding/json': 'json', 'encoding/xml': 'xml',
                     'html/template': 'template', 'text/template': 'template', 'os': 'os', 'os/exec': 'exec',
                     'fmt': 'fmt', 'strings': 'strings', 'bytes': 'bytes', 'bufio': 'bufio'}
 _NATIVE_MEMBERS = {'json': {'NewDecoder', 'Unmarshal'}, 'xml': {'NewDecoder', 'Unmarshal'},
-                   'io': {'ReadAll', 'ReadFull', 'ReadAtLeast'}, 'ioutil': {'ReadAll'},
+                   'io': {'ReadAll', 'ReadFull', 'ReadAtLeast'}, 'ioutil': {'ReadAll', 'ReadFile'},
                    'html': {'EscapeString'}, 'template': {'HTMLEscapeString', 'HTMLEscaper'},
-                   'os': {'Getenv', 'LookupEnv', 'Environ', 'ExpandEnv', 'Stdin'},
+                   'os': {'Getenv', 'LookupEnv', 'Environ', 'ExpandEnv', 'Stdin', 'ReadFile'},
                    'exec': {'Command', 'CommandContext'},
                    'fmt': {'Scan', 'Scanln', 'Scanf', 'Fscan', 'Fscanln', 'Fscanf',
                            'Sscan', 'Sscanln', 'Sscanf'},
@@ -59,6 +59,7 @@ _ENVIRONMENT_OPERATIONS = frozenset({('os', 'Getenv'), ('os', 'LookupEnv'),
 _ENVIRONMENT_REFERENCE = re.compile(r'\$(?:\{[^}]+\}|[A-Za-z0-9_*#$@!?-])')
 _COMMAND_OPERATIONS = frozenset({('exec', 'Command'), ('exec', 'CommandContext')})
 _READ_INTO_OPERATIONS = frozenset({('io', 'ReadFull'), ('io', 'ReadAtLeast')})
+_FILE_READ_OPERATIONS = frozenset({('os', 'ReadFile'), ('ioutil', 'ReadFile')})
 _SCAN_OPERATIONS = frozenset(('fmt', member) for member in _NATIVE_MEMBERS['fmt'])
 _READER_CONSTRUCTORS = {
     ('strings', 'NewReader'): 'strings-reader', ('bytes', 'NewReader'): 'bytes-reader',
@@ -68,6 +69,7 @@ _READER_CONSTRUCTORS = {
 }
 _BUFFER_SPLITTERS = frozenset(('bufio', member) for member in ('ScanLines', 'ScanWords', 'ScanBytes', 'ScanRunes'))
 _CALLABLE_OPERATIONS = (_ENVIRONMENT_OPERATIONS | _SCAN_OPERATIONS | _COMMAND_OPERATIONS | _READ_INTO_OPERATIONS
+                        | _FILE_READ_OPERATIONS
                         | _READER_CONSTRUCTORS.keys())
 _DECODER_METHODS = frozenset({'Decode', 'DecodeElement', 'Token', 'RawToken', 'More', 'InputOffset',
                               'UseNumber', 'DisallowUnknownFields', 'Buffered'})
@@ -76,6 +78,7 @@ _DECODER_METHODS = frozenset({'Decode', 'DecodeElement', 'Token', 'RawToken', 'M
 def _callable_boundary(operations, action):
     family = ('command' if operations & _COMMAND_OPERATIONS else
               'formatted input' if operations & _SCAN_OPERATIONS else
+              'file read' if operations & _FILE_READ_OPERATIONS else
               'reader' if operations & (_READER_CONSTRUCTORS.keys() | _READ_INTO_OPERATIONS) else 'environment')
     return AnalysisLimit(f'Go {family} callable {action} is unsupported; analysis is incomplete')
 
@@ -730,6 +733,14 @@ class _ImportContexts:
         index = bisect_right(self.starts, offset) - 1
         return index >= 0 and root in self.files[index].names
 
+    def package(self, root: str, member: str | None, offset: int):
+        """Resolve a namespace without granting a callable's return contract."""
+        index = bisect_right(self.starts, offset) - 1
+        if index < 0:
+            return None
+        imports = self.files[index]
+        return imports.names.get(root) if member else imports.dots.get(root)
+
 
 def _file_imports(source: str, code: str, parser: _Parser) -> _FileImports:
     """Read only actual import declarations, before the file's other code.
@@ -1124,6 +1135,17 @@ class _Analysis:
             return int(number, base or (10 if unsigned.isdigit() else 0))
         except ValueError:
             return None
+
+    def owned_read_buffer(self, result_offset, payload, state, family):
+        """Native whole reads return fresh bytes, including partial results.
+
+        Slice assignments share the allocated backing; string conversions do
+        not. Repeated calls at one bounded site retain older live aliases.
+        """
+        target = _Target(f'@byte-buffer:{family}:{result_offset}')
+        state[target.cell] = _join(state.get(target.cell, _CLEAN), payload)
+        self.buffer_writes[target] = _join(self.buffer_writes.get(target, _CLEAN), payload)
+        return _ValueInfo(pointers=frozenset({target}), buffer=_BufferInfo())
 
     def buffer_source_proven(self, expression, origin, info, state, scope):
         """Prove current byte/string contents before granting a copy capability."""
@@ -1886,6 +1908,7 @@ class _Analysis:
         environment = operations & _ENVIRONMENT_OPERATIONS
         scanning = operations & _SCAN_OPERATIONS
         reading_into = operations & _READ_INTO_OPERATIONS
+        file_reads = operations & _FILE_READ_OPERATIONS
         copying = (root == 'copy' and member is None and root not in scope.bindings
                    and root not in self.summaries)
         commands = operations & _COMMAND_OPERATIONS
@@ -1912,7 +1935,7 @@ class _Analysis:
                 outer_end = pairs.get(end + chain.end())
                 if outer_end is None:
                     return None
-        if not (constructor or unmarshal or readall or sanitizer or environment or scanning or reading_into or copying or commands
+        if not (constructor or unmarshal or readall or sanitizer or environment or scanning or reading_into or file_reads or copying or commands
                 or unbound_command or method
                 or reader_constructor or reader_method):
             return None
@@ -1986,6 +2009,7 @@ class _Analysis:
         environment = operations & _ENVIRONMENT_OPERATIONS
         scanning = operations & _SCAN_OPERATIONS
         reading_into = operations & _READ_INTO_OPERATIONS
+        file_reads = operations & _FILE_READ_OPERATIONS
         commands = operations & _COMMAND_OPERATIONS
         if commands:
             # Constructor identity belongs to its file-local import or saved
@@ -2052,6 +2076,19 @@ class _Analysis:
                 raise AnalysisLimit('Go reader destination callable alternative is unsupported; analysis is incomplete')
             self.read_into(reading_into, raw_arguments, values, state, scope)
             return finish(end, (_CLEAN, _CLEAN))
+        if file_reads:
+            if native.unknown or operations != file_reads:
+                raise _callable_boundary(file_reads, 'alternative')
+            if len(values) != 1:
+                raise AnalysisLimit('Go file read argument shape is unsupported; analysis is incomplete')
+            # File contents are an independent external source, even for a
+            # literal path. A PathError instead retains the supplied path;
+            # it does not contain the bytes successfully read from the file.
+            payload = frozenset(_Trace(package + '.' + operation,
+                                       path=(package + '.' + operation,))
+                                for package, operation in file_reads)
+            info = self.owned_read_buffer(result_offset, payload, state, 'readfile')
+            return finish(end, (payload, values[0]), first_info=info)
         if environment:
             applicable = {operation for operation in environment
                           if len(values) == (0 if operation == ('os', 'Environ') else 1)}
@@ -2105,10 +2142,7 @@ class _Analysis:
             if (not native.unknown and operations
                     and operations <= {('io', 'ReadAll'), ('ioutil', 'ReadAll')}
                     and len(values) == 1):
-                target = _Target(f'@byte-buffer:readall:{result_offset}')
-                state[target.cell] = _join(state.get(target.cell, _CLEAN), payload)
-                self.buffer_writes[target] = _join(self.buffer_writes.get(target, _CLEAN), payload)
-                info = _ValueInfo(pointers=frozenset({target}), buffer=_BufferInfo())
+                info = self.owned_read_buffer(result_offset, payload, state, 'readall')
             return finish(end, (_join(payload, callable_source),
                                 _join(payload, fallback) if native.unknown else _CLEAN), first_info=info)
         if sanitizer:
@@ -2719,7 +2753,7 @@ class _Analysis:
                         result_infos = tuple(
                             replace(info, pointers=frozenset(), buffer=replace(info.buffer, definite=False))
                             if (info is not None and info.buffer is not None and info.pointers
-                                and all(target.cell.startswith('@byte-buffer:readall:')
+                                and all(target.cell.startswith(('@byte-buffer:readall:', '@byte-buffer:readfile:'))
                                         and target.cell not in state for target in info.pointers))
                             else info for info in nested.value_returns)
                         if any(info is not None and any(target.cell not in state for target in info.pointers)
@@ -2791,6 +2825,19 @@ class _Analysis:
                             if info is not None and (info.decoder is not None or any(
                                     state.get(_DecoderKey(target.cell)) is not None for target in info.pointers)):
                                 raise AnalysisLimit('Go decoder opaque-call transport is unsupported; analysis is incomplete')
+                            if info is not None and info.native is not None and info.native.operations & _FILE_READ_OPERATIONS:
+                                # Native fmt displays a function value; it
+                                # cannot invoke that function to read a file.
+                                # Unknown consumers can retain or call it.
+                                operation = match.group(2) or match.group(1)
+                                formatted = (match.group(1) not in scope.bindings
+                                    and match.group(1) not in self.summaries
+                                    and self.imports.package(match.group(1), match.group(2),
+                                                            offset + match.start()) == 'fmt'
+                                    and operation in {'Fprint', 'Fprintf', 'Fprintln', 'Print', 'Printf',
+                                                      'Println', 'Sprint', 'Sprintf', 'Sprintln'})
+                                if not formatted:
+                                    raise _callable_boundary(info.native.operations, 'opaque-call transport')
                         self.invalidate_native_targets(
                             self.pointers(argument, state, scope), state)
                         self.invalidate_address_cell(argument, state, scope)
@@ -2822,7 +2869,7 @@ class _Analysis:
                 # A computed invocation needs a separate argument/callee
                 # evaluation step. Do not silently discard a known returned
                 # command constructor while only evaluating its factory.
-                commands = frozenset().union(*(info.native.operations & _COMMAND_OPERATIONS
+                commands = frozenset().union(*(info.native.operations & (_COMMAND_OPERATIONS | _FILE_READ_OPERATIONS)
                                                 for info in self.call_results.get(call_offset, ())
                                                 if info is not None and info.native is not None))
                 if commands:

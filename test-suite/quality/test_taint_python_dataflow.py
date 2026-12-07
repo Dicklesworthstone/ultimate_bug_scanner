@@ -2746,6 +2746,151 @@ print(json.dumps({"first":first,"rest":rest,"events":events}))
                          {'first': 'first', 'rest': ['second'], 'events': ['first\n', 'second\n']})
 
 
+class PairwiseIteratorTests(SourceTest):
+    def test_stdin_pair_slots_reach_each_sink_domain(self):
+        for stream in ('sys.stdin', 'sys.__stdin__', 'sys.stdin.buffer', 'sys.stdin.buffer.raw'):
+            for index in (0, 1):
+                for sink, rule in (('eval(value)', 'eval'), ('os.system(value)', 'command'),
+                                   ('cursor.execute(value)', 'sql'), ('HttpResponse(value)', 'xss'),
+                                   ('requests.get(value)', 'ssrf')):
+                    with self.subTest(stream=stream, index=index, rule=rule):
+                        findings = self.assert_rules('import itertools,sys,os,requests\n'
+                            f'value=next(itertools.pairwise({stream}))[{index}]\n{sink}\n', rule)
+                        self.assertEqual([(row['line'], row['col']) for row in findings], [(3, 1)])
+
+    def test_shared_child_advancement_preserves_the_retained_previous_value(self):
+        findings = self.assert_rules('''
+            import itertools
+            child=itertools.chain(('fixed',input(),'skipped','tail'))
+            rows=itertools.pairwise(child)
+            alias=rows
+            first=next(rows)
+            next(child)
+            second=next(alias)
+            cursor.execute(first[0])
+            cursor.execute(first[1])
+            cursor.execute(second[0])
+            cursor.execute(second[1])
+        ''', 'sql', 'sql')
+        self.assertEqual([row['line'] for row in findings], [9, 10])
+
+    def test_conditional_progress_keeps_both_possible_source_slots(self):
+        self.assert_rules('import itertools\nrows=itertools.pairwise(("fixed",input(),"tail"))\n'
+                          'if flag:\n next(rows)\npair=next(rows,("fixed","fixed"))\n'
+                          'cursor.execute(pair[0])\ncursor.execute(pair[1])\n', 'sql', 'sql')
+
+    def test_empty_singleton_fixed_and_unused_inputs_are_clean(self):
+        for values in ('()', '(input(),)', '("fixed","tail")', '"abc"', 'b"abc"'):
+            with self.subTest(values=values):
+                self.assert_rules(f'import itertools\nrows=itertools.pairwise({values})\n'
+                                  'pair=next(rows,("fixed","fixed"))\n'
+                                  'cursor.execute(pair[0])\ncursor.execute(pair[1])\n')
+        self.assert_rules('import itertools,sys\nrows=itertools.pairwise(sys.stdin)\n'
+                          'cursor.execute("fixed")\n')
+
+    def test_materialization_comprehensions_and_selected_helpers_keep_positions(self):
+        for consumer in ('list(rows)', 'tuple(rows)', '[pair for pair in rows]'):
+            with self.subTest(consumer=consumer):
+                self.assert_rules('import itertools\nrows=itertools.pairwise(("fixed",input(),"tail"))\n'
+                    f'pairs={consumer}\n'
+                    'cursor.execute(pairs[0][0])\ncursor.execute(pairs[0][1])\n'
+                    'cursor.execute(pairs[1][0])\ncursor.execute(pairs[1][1])\n', 'sql', 'sql')
+        self.assert_rules('import itertools,sys\ndef pairs(values):\n return itertools.pairwise(values)\n'
+                          'cursor.execute(next(pairs(sys.stdin))[1])\n', 'sql')
+        self.assert_rules('import itertools,sys\ndef pairs(values):\n return itertools.pairwise(values)\n'
+                          'rows=pairs(("fixed",input(),"tail"))\nnext(rows)\n'
+                          'cursor.execute(next(rows)[0])\n', 'sql')
+
+    def test_callback_exception_permanently_stops_without_replaying_side_effects(self):
+        for exception, raised in (('StopIteration', 'StopIteration'), ('ValueError', 'ValueError()')):
+            with self.subTest(exception=exception):
+                findings = self.assert_rules('import itertools\nvalue="fixed"\ndef stop(row):\n'
+                    f' global value\n value=row\n raise {raised}\n'
+                    'rows=itertools.pairwise(map(stop,(input(),"tail")))\n'
+                    f'try:\n next(rows)\nexcept {exception}:\n pass\n'
+                    'first=value\nvalue="fixed"\nnext(rows,("fixed","fixed"))\n'
+                    'cursor.execute(first)\ncursor.execute(value)\n', 'sql')
+                self.assertEqual([row['line'] for row in findings], [15])
+
+    def test_captured_constructor_next_and_sanitizers_keep_identity(self):
+        self.assert_rules('import sys\nfrom itertools import pairwise as pairs\n'
+                          'saved=pairs\npairs=None\nrows=saved(sys.stdin)\n'
+                          'read=rows.__next__\nrows=None\ncursor.execute(read()[0])\n', 'sql')
+        self.assert_rules('import itertools,html\n'
+                          'pair=next(itertools.pairwise((html.escape(input()),"fixed")))\n'
+                          'HttpResponse(pair[0])\ncursor.execute(pair[0])\n', 'sql')
+        self.assert_rules('import itertools,shlex,os\n'
+                          'pair=next(itertools.pairwise(("fixed",shlex.quote(input()))))\n'
+                          'os.system("echo "+pair[1])\ncursor.execute(pair[1])\n', 'sql')
+
+    def test_unresolved_protocols_and_mutation_stay_incomplete(self):
+        for body in ('rows=itertools.pairwise(unknown())\nnext(rows)',
+                     'items=["fixed","tail"]\nrows=itertools.pairwise(items)\nitems[0]=input()\nnext(rows)',
+                     'itertools.pairwise=other\nnext(itertools.pairwise(sys.stdin))',
+                     'rows=itertools.pairwise(sys.stdin)\nopaque(rows)\nnext(rows)',
+                     'rows=itertools.pairwise(iterable=sys.stdin)\nnext(rows)'):
+            with self.subTest(body=body), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan('import itertools,sys\n' + body + '\n')
+
+    def test_input_proof_does_not_cross_escaped_native_namespaces(self):
+        cases = (
+            ('import builtins\nconfigure(builtins)\n', 'input'),
+            ('import builtins as b\nalias=b\nconfigure(alias)\n', 'input'),
+            ('source=input\nconfigure(source)\n', 'source'),
+            ('from builtins import input as source\nconfigure(source)\n', 'source'),
+            ('configure(sys)\n', 'input'),
+            ('stream=sys.stdin\nconfigure(stream)\n', 'input'),
+        )
+        for setup, source in cases:
+            with self.subTest(setup=setup), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan('import itertools,sys\n' + setup
+                    + 'def make(values):\n return itertools.pairwise(values)\n'
+                    + f'rows=make(("fixed",{source}(),"tail"))\nnext(rows)\n'
+                    + 'cursor.execute(next(rows)[0])\n')
+
+    def test_sanitizer_result_type_requires_unescaped_native_identity(self):
+        for module, member in (('html', 'escape'), ('shlex', 'quote')):
+            for setup in (f'configure({module})\n',
+                          f'saved={module}.{member}\nconfigure(saved)\n',
+                          f'configure({module}.{member}.__globals__)\n'):
+                with self.subTest(module=module, setup=setup), self.assertRaises(taint_py.AnalysisLimit):
+                    self.scan(f'import itertools,{module}\n' + setup
+                        + f'value={module}.{member}(input())\n'
+                        + 'rows=itertools.pairwise((value,"fixed"))\n'
+                        + 'cursor.execute(next(rows)[0])\n')
+
+    def test_native_pairwise_witness_observes_overlap_laziness_and_errors(self):
+        source = '''
+import itertools,json
+seen=[]
+def remember(value):
+    seen.append(value)
+    return value
+child=map(remember,('fixed','source','skip','tail'))
+pairs=itertools.pairwise(child)
+assert seen == []
+first=next(pairs)
+skipped=next(child)
+second=next(pairs)
+assert next(pairs,None) is None
+def stop(value):
+    seen.append(value)
+    raise ValueError
+failed=itertools.pairwise(map(stop,('error','never')))
+try:
+    next(failed)
+except ValueError:
+    pass
+assert next(failed,None) is None
+print(json.dumps([first,skipped,second,seen]))
+'''
+        result = subprocess.run([sys.executable, '-c', source], capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        self.assertEqual(json.loads(result.stdout),
+                         [['fixed', 'source'], 'skip', ['source', 'tail'],
+                          ['fixed', 'source', 'skip', 'tail', 'error']])
+
+
 class StarMappedIteratorTests(SourceTest):
     def test_unpacked_stdin_rows_reach_each_sink_domain(self):
         for sink, rule in (('eval(value)', 'eval'), ('os.system(value)', 'command'),
@@ -4488,6 +4633,64 @@ class RunnerIntegrationTests(unittest.TestCase):
                     expected=[(2, 1)], partial=True, cache=True, partial_label='pathlib', rule='python.taint.xss')
                 self.assertEqual(set((scratch / 'cache').glob('*/files/**/*.json')), entries,
                                  'An incomplete pathlib scan must not enter the completed cache')
+
+    def test_pairwise_module_and_runner_keep_sites_selection_and_partial_findings(self):
+        cases = (
+            ('unsafe', 'import itertools,sys\nrows=itertools.pairwise(sys.stdin)\n'
+             'pair=next(rows)\ncursor.execute(pair[0])\ncursor.execute(pair[1])\n',
+             [(4, 1), (5, 1)], False),
+            ('clean', 'import itertools,sys\n'
+             'cursor.execute(next(itertools.pairwise(("SELECT 1","SELECT 2")))[0])\n'
+             'cursor.execute("SELECT ?",(next(itertools.pairwise(sys.stdin))[1],))\n', [], False),
+            ('helper', 'import itertools,sys\ndef pairs(values):\n'
+             ' return itertools.pairwise(values)\nrows=pairs(("fixed",input(),"tail"))\n'
+             'next(rows)\ncursor.execute(next(rows)[0])\n', [(6, 1)], False),
+            ('partial', 'import itertools\ncursor.execute(input())\n'
+             'rows=itertools.pairwise(opaque)\n', [(2, 1)], True),
+        )
+        artifacts = ROOT / 'test-suite/artifacts/python-pairwise-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='formats-', dir=artifacts))
+        for name, source, expected, partial in cases:
+            project = scratch / name
+            project.mkdir()
+            target = project / 'view.py'
+            target.write_text(source, encoding='utf-8')
+            (project / 'unselected.py').write_text('cursor.execute(input())\n', encoding='utf-8')
+            for meta in (False, True):
+                for output in ('json', 'sarif'):
+                    with self.subTest(case=name, meta=meta, output=output):
+                        self.zip_public_report(target, project / f'{meta}-{output}', meta=meta,
+                            output=output, expected=expected, partial=partial, partial_label='pairwise')
+
+    def test_pairwise_cache_edits_suppression_and_partial_nonreuse(self):
+        artifacts = ROOT / 'test-suite/artifacts/python-pairwise-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='cache-', dir=artifacts))
+        target = scratch / 'view.py'
+        prefix = 'import itertools,sys\nrows=itertools.pairwise(sys.stdin)\n'
+        unsafe = prefix + 'cursor.execute(next(rows)[1])\n'
+        clean = ('import itertools\nrows=itertools.pairwise(("SELECT 1","SELECT 2"))\n'
+                 'cursor.execute(next(rows)[1])\n')
+        suppressed = prefix + 'cursor.execute(next(rows)[1])  # ubs:ignore[python.taint.sql]\n'
+        for index, (source, expected, hits) in enumerate((
+                (unsafe, [(3, 1)], 0), (unsafe, [(3, 1)], 1),
+                (clean, [], 0), (suppressed, [], 0))):
+            with self.subTest(index=index):
+                target.write_text(source, encoding='utf-8')
+                report = self.zip_public_report(target, scratch / f'cache-{index}', meta=True,
+                    output='json', expected=expected, cache=True, partial_label='pairwise')
+                self.assertEqual(report['profile']['cache_hits'], hits, report)
+        entries = set((scratch / 'cache').glob('*/files/**/*.json'))
+        self.assertTrue(entries, 'Completed native pairwise scans must create reusable cache entries')
+        target.write_text('import itertools\ncursor.execute(input())\nrows=itertools.pairwise(opaque)\n',
+                          encoding='utf-8')
+        for index in range(2):
+            with self.subTest(partial=index):
+                self.zip_public_report(target, scratch / f'partial-{index}', meta=True, output='json',
+                    expected=[(2, 1)], partial=True, cache=True, partial_label='pairwise')
+                self.assertEqual(set((scratch / 'cache').glob('*/files/**/*.json')), entries,
+                                 'An incomplete pairwise scan must not enter the completed cache')
 
     def test_starmap_module_and_runner_keep_sites_selection_and_partial_findings(self):
         cases = (

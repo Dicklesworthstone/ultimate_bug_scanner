@@ -82,10 +82,18 @@ API_CONSTANTS = frozenset(tuple(name.split('::')) for name in (
     'Net', 'Net::HTTP', 'Addressable', 'Addressable::URI', 'Rack', 'Rack::Request',
     'ActionDispatch', 'ActionDispatch::Request',
     'Faraday', 'HTTParty', 'RestClient', 'Excon', 'HTTP', 'Typhoeus', 'Curl',
-    'ActiveRecord', 'ActiveRecord::Base', 'Arel', 'CGI', 'ERB', 'ERB::Util', 'Rack::Utils', 'ARGV', 'ENV',
+    'ActiveRecord', 'ActiveRecord::Base', 'Arel', 'CGI', 'ERB', 'ERB::Util', 'Rack::Utils', 'ARGV', 'ENV', 'STDIN', 'ARGF',
 ))
-NATIVE_INPUT_CONSTANTS = {('ARGV',): 'native-argv', ('ENV',): 'native-environment'}
-NATIVE_INPUT_SHAPES = frozenset(NATIVE_INPUT_CONSTANTS.values()) | {'native-argv-copy'}
+NATIVE_INPUT_CONSTANTS = {
+    ('ARGV',): 'native-argv', ('ENV',): 'native-environment',
+    ('STDIN',): 'native-stdin', ('ARGF',): 'native-argf',
+}
+NATIVE_STREAM_SHAPES = frozenset({'native-stdin', 'native-argf', 'native-stdin-enumerator'})
+NATIVE_STREAM_ITERATORS = frozenset({'each', 'each_line', 'each_char', 'each_byte', 'each_codepoint'})
+NATIVE_INPUT_SHAPES = frozenset(NATIVE_INPUT_CONSTANTS.values()) | {'native-argv-copy', 'native-stdin-enumerator'}
+SOURCE_HINT_RE = re.compile(
+    r'\b(?:params|request|req|rack_request|env|cookies|ARGV|ENV|STDIN|stdin|ARGF|'
+    r'Rack::Request|ActionDispatch::Request|original_filename|filename)\b')
 URI_COMPONENT_FIELDS = frozenset({'host', 'scheme'})
 URI_COMPONENT_TAGS = frozenset('uri-field:' + field for field in URI_COMPONENT_FIELDS)
 URI_COMPONENT_KINDS = frozenset('uri-' + field for field in URI_COMPONENT_FIELDS)
@@ -907,6 +915,10 @@ def object_ids(fact, members=False):
 class RubyEngine:
     def __init__(self, path, text, policy='path'):
         self.path, self.text, self.policy = path, text, policy
+        opening = text.splitlines()[:2]
+        magic = opening[1] if len(opening) > 1 and opening[0].startswith('#!') else opening[0] if opening else ''
+        self.frozen_string_literals = bool(re.match(r'^\s*#.*\bfrozen_string_literal:\s*true\b', magic))
+        self.stdin_rebound = False
         self.track_process_vectors = bool(re.search(
             r'\b(?:system|exec|spawn|popen|capture2|capture2e|capture3|popen2|popen2e|popen3)\b', text))
         self.parser = RubyParser(text)
@@ -943,6 +955,11 @@ class RubyEngine:
                 for lhs_group in parts[:-1]:
                     for lhs in split_tokens(lhs_group, {','}):
                         name = token_text(lhs)
+                        if name == '$stdin':
+                            # A global replacement can execute in another
+                            # selected helper. Do not restore the initial IO
+                            # identity in a fresh helper context after it.
+                            self.stdin_rebound = True
                         if not re.fullmatch(r'(?:::)?[A-Z]\w*(?:::[A-Z]\w*)*', name):
                             continue
                         definition = tuple(name[2:].split('::')) if name.startswith('::') else (*function.owner, *name.split('::'))
@@ -1558,10 +1575,13 @@ class RubyEngine:
         value = self.literal(tokens)
         if not value:
             return CLEAN
-        if len(tokens) >= 2 and token_text(tokens[-2:]) == '.freeze':
+        frozen = len(tokens) >= 2 and token_text(tokens[-2:]) == '.freeze'
+        if frozen:
             tokens = tokens[:-2]
         if len(tokens) == 1 and tokens[0].kind == 'literal':
             value = self.fresh(value, 'string', tokens[0].start)
+            if frozen or self.frozen_string_literals:
+                value = retag(value, add=frozenset({'native-frozen-string'}))
             if self.policy == 'header':
                 decoded = self.header_literal(tokens[0])
                 if decoded is not None:
@@ -2715,7 +2735,90 @@ class RubyEngine:
             return False
         return not any(self.native_instance_override(owner, method) for method in methods)
 
-    def native_input_call(self, name, receiver, arguments, token):
+    def native_stream_available(self, receiver, method, token):
+        """Require the original IO dispatch, including aliases and refinements."""
+        owners = {('IO',), ('Object',), ('Kernel',)}
+        methods = (method,)
+        if method in {'map', 'collect'}:
+            owners.add(('Enumerable',))
+            methods += ('each',)
+        valid = (all(trace.kind == 'object' and trace.key[0] == 'native-stdin'
+                     or trace.kind == 'shape' and trace.key[0] == 'native-stdin'
+                     for trace in receiver)
+                 and not owners.intersection(self.process_mixin_scopes)
+                 and not self.candidates('::STDIN.' + method, None)
+                 and all(self.native_guard_available((token,), owner, *methods) for owner in owners))
+        if not valid:
+            self.unresolved_calls.add(
+                f'{self.path}:{self.step(token.start, "call", method).line}: '
+                'Ruby standard-input receiver or native IO dispatch is unresolved; analysis is incomplete')
+        return valid
+
+    def native_stream_call(self, name, receiver, arguments, token, state):
+        """Introduce stdin bytes at reads, never at stream/metadata creation."""
+        method = name.rsplit('.', 1)[-1]
+        if method in {'send', 'public_send', '__send__'} and arguments:
+            if self.dispatch_target(arguments[0]) is not None or tainted(arguments[0]):
+                return None
+
+        def incomplete(reason):
+            self.unresolved_calls.add(
+                f'{self.path}:{self.step(token.start, "call", name).line}: '
+                f'Ruby standard-input {reason}; analysis is incomplete')
+            return self.fresh(join(receiver, *arguments), 'unknown', token.start)
+
+        if not has_shape(receiver, 'native-stdin'):
+            return incomplete('ARGF or deferred enumerator needs a selected consumption contract')
+        if not self.native_stream_available(receiver, method, token):
+            return incomplete('operation needs native IO identity')
+        if any(trace.kind == 'keyword' for value in arguments for trace in value):
+            return incomplete('reader keywords require an explicit IO signature')
+        if not arguments and method in {
+                'closed?', 'eof?', 'eof', 'pos', 'tell', 'lineno', 'fileno', 'to_i',
+                'tty?', 'isatty', 'binmode?', 'autoclose?', 'sync', 'object_id', '__id__',
+                'class', 'frozen?', 'to_s', 'inspect', 'external_encoding', 'internal_encoding'}:
+            return self.fresh(CLEAN, 'input-metadata', token.start)
+        if method in {'respond_to?', 'is_a?', 'kind_of?', 'instance_of?', 'equal?'} and len(arguments) == 1:
+            return self.fresh(CLEAN, 'input-metadata', token.start)
+        if not arguments and method in {'itself', 'to_io', 'binmode'}:
+            return receiver
+        if not arguments and method in NATIVE_STREAM_ITERATORS | {'map', 'collect'}:
+            # A block is bound by the CFG. Without one, IO returns an
+            # Enumerator, not a String or another readable IO object.
+            return self.fresh(shape('native-stdin-enumerator', token.start),
+                              'native-stdin-enumerator', token.start)
+        if not arguments and method in {'gets', 'readline', 'getc', 'readchar', 'getbyte', 'readbyte'}:
+            value = self.source(token.start, name + ' standard-input content')
+            if method in {'gets', 'readline'}:
+                # Ruby's last-read line belongs to the current method frame.
+                # Keep its alias here; selected helpers have their own state.
+                state['$_'] = value
+            return value
+        if not arguments and method in {'readlines', 'to_a'}:
+            return self.collection(self.source(token.start, name + ' standard-input lines'), token.start)
+        sized = method in {'read', 'readpartial', 'sysread', 'read_nonblock'}
+        arity = len(arguments) <= 2 if method == 'read' else 1 <= len(arguments) <= 2
+        if sized and arity:
+            size = arguments[0] if arguments else constant('nil', 'code')
+            full = method == 'read' and size == constant('nil', 'code')
+            integers = [trace.key[1] for trace in size if trace.kind == 'constant'
+                        and trace.key[0] == 'number' and re.fullmatch(r'[0-9]+', trace.key[1])]
+            if not full and (len(size) != 1 or len(integers) != 1):
+                return incomplete('read size requires an exact nonnegative integer or read(nil)')
+            empty = not full and int(integers[0]) == 0
+            value = (self.fresh(constant(''), 'string', token.start) if empty
+                     else self.source(token.start, name + ' standard-input content'))
+            if len(arguments) == 2:
+                buffer = arguments[1]
+                roots = {trace.key[0] for trace in buffer if trace.kind == 'object'}
+                if (not roots or not roots <= STRING_OBJECT_KINDS
+                        or any('native-frozen-string' in trace.tags for trace in buffer)):
+                    return incomplete('output buffer requires a mutable native String')
+                return self.mutate(buffer, value, state, overwrite=True)
+            return value
+        return incomplete(f'operation {method} needs a supported IO contract')
+
+    def native_input_call(self, name, receiver, arguments, token, state):
         """Read contents only from a proved Ruby process input receiver.
 
         ARGV and ENV are handles until a native operation reads their values.
@@ -2726,6 +2829,8 @@ class RubyEngine:
         kinds = {trace.key[0] for trace in receiver if trace.kind == 'shape'} & NATIVE_INPUT_SHAPES
         if not kinds:
             return None
+        if kinds & NATIVE_STREAM_SHAPES:
+            return self.native_stream_call(name, receiver, arguments, token, state)
         method = name.rsplit('.', 1)[-1]
         arrays = kinds <= {'native-argv', 'native-argv-copy'}
         environment = kinds == {'native-environment'}
@@ -3087,7 +3192,7 @@ class RubyEngine:
         sql_result = self.active_record_call(name, receiver, arguments, token, state)
         if sql_result is not None:
             return sql_result
-        input_result = self.native_input_call(name, receiver, arguments, token)
+        input_result = self.native_input_call(name, receiver, arguments, token, state)
         if input_result is not None:
             return input_result
         request_result = self.request_call(name, receiver, arguments, token, state)
@@ -3138,6 +3243,26 @@ class RubyEngine:
         if pathname_result is not None:
             return pathname_result
         kinds = {trace.key[0] for trace in receiver if trace.kind == 'object'}
+        if kinds and kinds <= STRING_OBJECT_KINDS and method == 'freeze' and not arguments:
+            owners = {('String',), ('Object',), ('Kernel',)}
+            if (owners.intersection(self.process_mixin_scopes)
+                    or not all(self.native_guard_available((token,), owner, method) for owner in owners)):
+                self.unresolved_calls.add(
+                    f'{self.path}: Ruby String freezing needs native dispatch; analysis is incomplete')
+                return self.fresh(retag(receiver, remove=VALUE_TAGS), 'unknown', token.start)
+            frozen = retag(receiver, add=frozenset({'native-frozen-string'}))
+            identities = object_ids(receiver)
+            for binding, fact in tuple(state.items()):
+                if identities & object_ids(fact):
+                    state[binding] = retag(fact, add=frozenset({'native-frozen-string'}))
+                elif identities & object_ids(fact, members=True):
+                    mapped = self.hash_member_mutation(fact, identities, frozen, len(identities) == 1)
+                    state[binding] = mapped if mapped is not None else retag(
+                        fact, add=frozenset({'native-frozen-string'}))
+            for index, fact in self.parameter_values.items():
+                if identities & (object_ids(fact) | object_ids(fact, members=True)):
+                    self.mutations[index] = join(self.mutations.get(index, CLEAN), frozen)
+            return frozen
         if kinds and kinds <= STRING_OBJECT_KINDS and method == 'to_i' and len(arguments) <= 1:
             return self.fresh(retag(value, add=frozenset({'sql-integer-value'}),
                                     remove=VALUE_TAGS | frozenset({'sql-raw-fragment'})),
@@ -3438,6 +3563,13 @@ class RubyEngine:
                             'Ruby process input constant rebinding needs ordered value analysis; analysis is incomplete')
                 atom = state.get(name, CLEAN if constant_receiver
                                  else shape('unresolved-value', token.start))
+                if name == '$stdin':
+                    if self.stdin_rebound:
+                        self.unresolved_calls.add(
+                            f'{self.path}:{self.step(token.start, "source", name).line}: '
+                            'Ruby $stdin rebinding needs global-state analysis; analysis is incomplete')
+                    elif name not in state:
+                        atom = self.fresh(shape('native-stdin', token.start), 'native-stdin', 0)
                 if name not in state and re.fullmatch(r'(?:::)?[A-Z]\w*(?:::[A-Z]\w*)*', name):
                     owner = self.constant_owner(name, self.function.owner, self.function.lexical_owners)
                     selected = self.constant_value_owner(owner)
@@ -3641,7 +3773,7 @@ class RubyEngine:
             return None
         member = members[-1]
         method = member[0].value
-        if method not in REQUEST_MAP_ITERATORS | {'map', 'collect', 'tap', 'then', 'yield_self', 'with_connection', 'fetch', 'delete'}:
+        if method not in REQUEST_MAP_ITERATORS | NATIVE_STREAM_ITERATORS | {'map', 'collect', 'tap', 'then', 'yield_self', 'with_connection', 'fetch', 'delete'}:
             return None
         if method not in {'fetch', 'delete'} and len(member) != 1 and token_text(member[1:]) != '()':
             raise ValueError('Ruby block-call arguments need selected iterator binding; analysis is incomplete')
@@ -3743,7 +3875,7 @@ class RubyEngine:
 
                     return_target, raise_target = leave(return_to), leave(exception_to)
                     output = node('block-result', targets=(finish,), extra=(slot, method, tokens[0].start))
-                    repeated = method in REQUEST_MAP_ITERATORS | {'map', 'collect'}
+                    repeated = method in REQUEST_MAP_ITERATORS | NATIVE_STREAM_ITERATORS | {'map', 'collect'}
                     loop = node('branch') if repeated else output
                     collected = node('block-collect', targets=(loop,), extra=(slot, method, tokens[0].start)) if repeated else output
                     body = block(statement.body, collected, finish, collected,
@@ -4095,12 +4227,25 @@ class RubyEngine:
             return state
         if kind == 'bind':
             value = self.expression(tokens, state)
-            for name in extra:
-                state[name] = value
+            stream = any(has_shape(value, shape_) for shape_ in NATIVE_STREAM_SHAPES)
+            if stream:
+                if not self.native_stream_available(value, 'each', tokens[0]):
+                    return state
+                value = self.source(tokens[0].start, 'standard-input each yielded line')
+            for index, name in enumerate(extra):
+                state[name] = constant('nil', 'code') if stream and index else value
             return state
         if kind == 'condition':
-            self.expression(tokens, state)
-            return state
+            tokens = ungroup(tokens)
+            assignments = {'=', '+=', '-=', '||=', '&&='}
+            if len(split_tokens(tokens, assignments)) == 1:
+                if any(token.kind == 'code' and token.value in assignments for token in tokens):
+                    self.unresolved_calls.add(
+                        'Ruby nested conditional assignment needs ordered expression binding; analysis is incomplete')
+                self.expression(tokens, state)
+                return state
+            # A condition can bind a local, as in while (line = STDIN.gets).
+            # Use the same captured-target and RHS ordering as a statement.
         if kind == 'hash-block-enter':
             slot, method = extra
             _, receiver_tokens, expression = self.block_call(tokens)
@@ -4160,6 +4305,10 @@ class RubyEngine:
         if kind == 'block-enter':
             slot, method = extra
             value = self.expression(tokens, state)
+            if (any(has_shape(value, shape_) for shape_ in NATIVE_STREAM_SHAPES)
+                    and method in NATIVE_STREAM_ITERATORS | {'map', 'collect'}
+                    and not self.native_stream_available(value, method, tokens[0])):
+                raise ValueError('Ruby standard-input iteration needs native IO dispatch; analysis is incomplete')
             instances = {trace.key[0] for trace in value if trace.kind == 'instance'}
             input_override = any(
                 has_shape(value, native_kind) and self.candidates('::' + owner[0] + '.' + method, None)
@@ -4193,15 +4342,21 @@ class RubyEngine:
             slot, parameters, locals_, method = extra
             value = state.get(slot + ':receiver', CLEAN)
             body_line = method == 'each' and has_shape(value, 'request-body')
+            stdin_element = (method in NATIVE_STREAM_ITERATORS | {'map', 'collect'}
+                             and has_shape(value, 'native-stdin'))
             input_element = method in {'each', 'map', 'collect'} and has_shape(value, 'native-argv')
             map_entry = (method in REQUEST_MAP_ITERATORS | {'map', 'collect'}
                          and any(has_shape(value, kind) for kind in REQUEST_MAP_SHAPES | {'native-environment'}))
             if '_2' in parameters and not (map_entry and method not in {'each_key', 'each_value'}):
                 raise ValueError('Ruby higher numbered block parameters need arity binding; analysis is incomplete')
-            arity = 1 if method in {'with_connection', 'fetch', 'delete'} or body_line or input_element else None
+            arity = 1 if method in {'with_connection', 'fetch', 'delete'} or body_line or input_element or stdin_element else None
             hash_parameters = None
             if method in {'fetch', 'delete'}:
                 value = state[slot + ':key']
+            elif stdin_element:
+                offset = min(trace.key[1] for trace in value
+                             if trace.kind == 'shape' and trace.key[0] == 'native-stdin')
+                value = self.source(offset, 'standard-input ' + method + ' yielded content')
             elif body_line:
                 offset = min(trace.key[1] for trace in value
                              if trace.kind == 'shape' and trace.key[0] == 'request-body')
@@ -4253,7 +4408,7 @@ class RubyEngine:
             slot, method, offset = extra
             if method in {'map', 'collect'}:
                 value = self.collection(state.get(slot + ':values', CLEAN), offset)
-            elif method in REQUEST_MAP_ITERATORS | {'tap'}:
+            elif method in REQUEST_MAP_ITERATORS | NATIVE_STREAM_ITERATORS | {'tap'}:
                 value = state.get(slot + ':receiver', CLEAN)
             else:
                 value = state.get('@result', CLEAN)
@@ -4374,7 +4529,7 @@ class RubyEngine:
 
 def flow_findings_from_text(path, text, policy):
     # Skip source-free files before parsing unrelated Ruby DSLs.
-    if not re.search(r'\b(?:params|request|req|rack_request|env|cookies|ARGV|ENV|Rack::Request|ActionDispatch::Request|original_filename|filename)\b', text):
+    if not SOURCE_HINT_RE.search(text):
         return
     engine = RubyEngine(path, text, policy)
     lines = text.splitlines()

@@ -3727,6 +3727,205 @@ NATIVE_INPUT_BOUNDARIES = (
 )
 
 
+# These are input-byte contracts, independently of Rails request accessors.
+# A stream handle or its metadata is not the content subsequently read from it.
+STDIN_CASES = (
+    Case('stdin_read_path', PATH, 'File.read(STDIN.read)', (1,)),
+    Case('stdin_global_read_url', URL, 'Net::HTTP.get(URI.parse($stdin.read))', (1,)),
+    Case('stdin_gets_eval', EVAL, 'eval(STDIN.gets)', (1,)),
+    Case('stdin_readline_shell', SHELL_COMMAND, 'system(STDIN.readline)', (1,)),
+    Case('stdin_sysread_sql', SQL, 'ActiveRecord::Base.connection.execute(STDIN.sysread(4096))', (1,)),
+    Case('stdin_readpartial_executable', EXECUTABLE, "spawn(STDIN.readpartial(4096), '--version')", (1,)),
+    Case('stdin_read_nonblock_path', PATH, 'File.read(STDIN.read_nonblock(4096))', (1,)),
+    Case('stdin_read_nil_path', PATH, 'File.read(STDIN.read(nil))', (1,)),
+    Case('stdin_readlines_path', PATH, 'File.read(STDIN.readlines.first)', (1,)),
+    Case('stdin_getc_path', PATH, 'File.read(STDIN.getc)', (1,)),
+    Case('stdin_readchar_path', PATH, 'File.read(STDIN.readchar)', (1,)),
+    Case('stdin_alias_helper', PATH, '''
+        def selected_read(stream)
+          stream.read
+        end
+        input = STDIN
+        File.read(selected_read(input))''', (5,)),
+    Case('stdin_returned_handle', PATH, '''
+        def selected_input
+          STDIN
+        end
+        File.read(selected_input.read)''', (4,)),
+    Case('stdin_constant_alias', PATH, 'Input = STDIN\nFile.read(Input.gets)', (2,)),
+    Case('stdin_root_constant', PATH, '''
+        module Nested
+          class STDIN
+            def self.read
+              'fixed.txt'
+            end
+          end
+          File.read(::STDIN.read)
+        end''', (7,)),
+    Case('stdin_selected_override', PATH, '''
+        def STDIN.read
+          'fixed.txt'
+        end
+        input = STDIN
+        File.read(input.read)''', ()),
+    Case('stdin_selected_reader', PATH, '''
+        def STDIN.input
+          read
+        end
+        input = STDIN
+        File.read(input.input)''', (5,)),
+    Case('stdin_buffer_alias', PATH, '''
+        buffer = 'fixed.txt'
+        other = buffer
+        STDIN.read(nil, buffer)
+        File.read(buffer)
+        File.read(other)''', (4, 5)),
+    Case('stdin_buffer_return_identity', PATH, '''
+        buffer = 'fixed.txt'
+        result = STDIN.readpartial(4096, buffer)
+        File.read(result)
+        File.read(buffer)''', (3, 4)),
+    Case('stdin_buffer_helper', PATH, '''
+        def read_into(stream, buffer)
+          stream.read(nil, buffer)
+        end
+        buffer = 'fixed.txt'
+        read_into(STDIN, buffer)
+        File.read(buffer)''', (6,)),
+    Case('stdin_each_line', PATH, '''
+        STDIN.each_line do |line|
+          File.read(line)
+        end''', (2,)),
+    Case('stdin_each_alias', PATH, '''
+        input = $stdin
+        input.each do |line|
+          File.read(line)
+        end''', (3,)),
+    Case('stdin_each_char', PATH, '''
+        STDIN.each_char do |char|
+          File.read(char)
+        end''', (2,)),
+    Case('stdin_map', PATH, '''
+        lines = STDIN.map do |line|
+          line
+        end
+        File.read(lines.first)''', (4,)),
+    Case('stdin_for_lines', PATH, '''
+        for line in STDIN
+          File.read(line)
+        end''', (2,)),
+    Case('stdin_public_send', PATH, 'File.read(STDIN.public_send(:read))', (1,)),
+    Case('stdin_binmode', PATH, 'File.read(STDIN.binmode.read)', (1,)),
+    Case('stdin_zero_read', PATH, 'File.read(STDIN.read(0))', ()),
+    Case('stdin_zero_partial', PATH, 'File.read(STDIN.readpartial(0))', ()),
+    Case('stdin_zero_sysread', PATH, 'File.read(STDIN.sysread(0))', ()),
+    Case('stdin_zero_nonblock', PATH, 'File.read(STDIN.read_nonblock(0))', ()),
+    Case('stdin_zero_buffer_replacement', PATH, '''
+        buffer = params[:path]
+        other = buffer
+        STDIN.read(0, buffer)
+        File.read(buffer)
+        File.read(other)''', ()),
+    Case('stdin_metadata', PATH, '''
+        File.read(STDIN.fileno.to_s)
+        File.read($stdin.closed?.to_s)
+        File.read(STDIN.inspect)
+        File.read(STDIN.to_s)''', ()),
+    Case('stdin_unused_handle', PATH, 'input = STDIN\nFile.read("fixed.txt")', ()),
+    Case('stdin_unused_enumerator', PATH, 'lines = STDIN.each_line\nFile.read("fixed.txt")', ()),
+    Case('stdin_local_lookalike', PATH, '''
+        class Reader
+          def read
+            'fixed.txt'
+          end
+        end
+        stdin = Reader.new
+        File.read(stdin.read)''', ()),
+    Case('stdin_constant_shadow', PATH, '''
+        STDIN = {path: 'fixed.txt'}
+        File.read(STDIN[:path])''', ()),
+    Case('stdin_output_data', PATH, 'File.write("fixed.txt", STDIN.read)', ()),
+    Case('stdin_bound_sql', SQL, 'ActiveRecord::Base.connection.exec_query("SELECT ?", "query", [STDIN.read])', ()),
+    Case('stdin_path_sanitizer', PATH, 'File.read(File.basename(STDIN.read))', ()),
+)
+STDIN_STATE_CASES = (
+    Case('stdin_gets_lastline', PATH, 'STDIN.gets\nFile.read($_)', (2,)),
+    Case('stdin_readline_lastline', PATH, '$stdin.readline\nFile.read($_)', (2,)),
+    Case('stdin_while_assignment', PATH, '''
+        while line = STDIN.gets
+          File.read(line)
+        end''', (2,)),
+    Case('stdin_while_grouped_assignment', PATH, '''
+        while (line = STDIN.gets)
+          File.read(line)
+        end''', (2,)),
+    Case('stdin_if_assignment', PATH, '''
+        if (line = $stdin.gets)
+          File.read(line)
+        end''', (2,)),
+    Case('stdin_lastline_alias_clear', PATH, '''
+        line = STDIN.gets
+        line.replace('fixed.txt')
+        File.read($_)''', ()),
+    Case('stdin_read_preserves_lastline', PATH, '''
+        $_ = 'fixed.txt'
+        STDIN.read
+        File.read($_)''', ()),
+    Case('stdin_readlines_preserves_lastline', PATH, '''
+        $_ = 'fixed.txt'
+        STDIN.readlines
+        File.read($_)''', ()),
+    Case('stdin_readlines_keeps_source_lastline', PATH, '''
+        STDIN.gets
+        STDIN.readlines
+        File.read($_)''', (3,)),
+    Case('stdin_helper_lastline', PATH, '''
+        def last_input_line
+          STDIN.gets
+          $_
+        end
+        File.read(last_input_line)''', (5,)),
+    Case('stdin_helper_lastline_frame_isolated', PATH, '''
+        def discard_input_line
+          STDIN.gets
+        end
+        $_ = 'fixed.txt'
+        discard_input_line
+        File.read($_)''', ()),
+    Case('stdin_selected_gets_override', PATH, '''
+        def STDIN.gets
+          'other.txt'
+        end
+        $_ = 'fixed.txt'
+        STDIN.gets
+        File.read($_)''', ()),
+    Case('stdin_conditional_zero_read', PATH, '''
+        if path = STDIN.read(0)
+          File.read(path)
+        end''', ()),
+)
+STDIN_BOUNDARIES = (
+    ('unknown_size', 'File.read(STDIN.read(size_from_config()))'),
+    ('unknown_buffer', 'STDIN.read(nil, holder.buffer)\nFile.read(holder.buffer)'),
+    ('unknown_reader', 'File.read(STDIN.read_chunks)'),
+    ('unknown_stream_helper', 'File.read(read_from(STDIN))'),
+    ('reopened_stream', 'STDIN.reopen("fixed.txt")\nFile.read(STDIN.read)'),
+    ('global_rebound', '$stdin = external_stream()\nFile.read($stdin.read)'),
+    ('global_rebound_in_helper', 'def replace_input\n  $stdin = external_stream()\nend\nreplace_input\nFile.read($stdin.read)'),
+    ('native_io_override', 'class IO\n  def read\n    external_input()\n  end\nend\nFile.read(STDIN.read)'),
+    ('native_io_alias', 'class IO\n  def alternative\n    external_input()\n  end\n  alias read alternative\nend\nFile.read(STDIN.read)'),
+    ('saved_singleton_override', 'input = STDIN\ndef input.read\n  external_input()\nend\nFile.read(input.read)'),
+    ('frozen_buffer', 'buffer = "fixed.txt".freeze\nSTDIN.read(0, buffer)\nFile.read(buffer)'),
+    ('frozen_buffer_alias', 'buffer = "fixed.txt"\nother = buffer\nother.freeze\nSTDIN.read(0, buffer)\nFile.read(buffer)'),
+    ('frozen_literal_buffer', '# frozen_string_literal: true\nbuffer = "fixed.txt"\nSTDIN.read(0, buffer)\nFile.read(buffer)'),
+    ('argf_reader', 'File.read(ARGF.read)'),
+    ('enumerator_consumer', 'File.read(STDIN.each_line.next)'),
+    ('iterator_separator', 'STDIN.each_line(separator()) do |line|\n  File.read(line)\nend'),
+    ('iterator_keywords', 'STDIN.each_line(chomp: true) do |line|\n  File.read(line)\nend'),
+    ('nested_condition_assignment', 'while (line = STDIN.gets) && ready?\n  File.read(line)\nend'),
+)
+
+
 class LoggedCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -4170,6 +4369,166 @@ class RubyNativeInputTests(LoggedCase):
             self.assertEqual(payload['extras']['profile']['cache_hits'], 0, payload)
             self.assertEqual([(row['rule'], row['line']) for row in payload['findings'] if row['severity'] == 'critical'],
                              [(SHELL_COMMAND, 1)], payload)
+
+
+class RubyStdinTests(LoggedCase):
+    native_scan = RubyRequestSourceTests.native_scan
+
+    def test_stdin_condition_and_lastline_state(self):
+        for case in STDIN_STATE_CASES:
+            with self.subTest(case=case.name):
+                _target, records = self.observe(case)
+                self.assertEqual(sorted((row['rule'], row['line']) for row in records),
+                                 [(case.rule, line) for line in case.lines], case.source)
+
+    def test_stdin_sources_and_clean_controls(self):
+        for case in STDIN_CASES:
+            with self.subTest(case=case.name):
+                _target, records = self.observe(case)
+                self.assertEqual(sorted((row['rule'], row['line']) for row in records),
+                                 [(case.rule, line) for line in case.lines], case.source)
+
+    def test_stdin_unsupported_protocols_are_incomplete(self):
+        for name, source in STDIN_BOUNDARIES:
+            with self.subTest(case=name), self.assertRaisesRegex(ValueError, 'incomplete'):
+                self.observe(Case('stdin_boundary_' + name, PATH, source, ()))
+
+    def test_stdin_reaches_redirect_and_header_detectors(self):
+        from ubs_core.ruby_detectors import open_redirect, response_header_injection
+
+        cases = (
+            ('redirect', 'redirect_to STDIN.read', 'ruby.redirect.open', (1,)),
+            ('redirect', 'redirect_to STDIN.read(0)', 'ruby.redirect.open', ()),
+            ('header', 'response.set_header("X-Value", $stdin.gets)', 'ruby.header-injection.response', (1,)),
+            ('header', 'response.set_header("X-Value", STDIN.fileno.to_s)', 'ruby.header-injection.response', ()),
+            ('header', 'response.set_header("X-Value", ENV.fetch("VALUE"))', 'ruby.header-injection.response', (1,)),
+            ('redirect', 'redirect_to ARGV.first', 'ruby.redirect.open', (1,)),
+        )
+        for index, (policy, source, rule, lines) in enumerate(cases):
+            with self.subTest(policy=policy, source=source):
+                target = self.artifact / ('stdin-policy-' + str(index) + '.rb')
+                target.write_text(source + '\n')
+                rows = list(taint_ruby_traversal.flow_findings(target, policy))
+                self.assertEqual([(row[0], row[1]) for row in rows], [(rule, line) for line in lines])
+                detector = open_redirect if policy == 'redirect' else response_header_injection
+                self.assertEqual([row[1] for row in detector.find([target])], list(lines), source)
+
+    def test_stdin_native_ruby_read_and_alias_witnesses(self):
+        executable = os.environ.get('UBS_RUBY_BIN') or shutil.which('ruby')
+        if not executable:
+            self.skipTest('native Ruby is required for standard-input value witnesses')
+        # The stream, read, alias and iterator operations are all native Ruby.
+        # Only File.read is replaced, to record its path instead of opening it.
+        driver = r'''require 'json'
+source = File.binread(ARGV[0])
+$observed = []
+def params; {path: 'previous-unsafe-path'}; end
+class File
+  def self.read(value, *_arguments); $observed << value.dup; end
+end
+eval(source, TOPLEVEL_BINDING, ARGV[0])
+STDOUT.write(JSON.generate($observed))
+'''
+        content = 'untrusted/path\n'
+        expected = {
+            'stdin_read_path': [content],
+            'stdin_read_nonblock_path': [content],
+            'stdin_read_nil_path': [content],
+            'stdin_readlines_path': [content],
+            'stdin_getc_path': ['u'],
+            'stdin_readchar_path': ['u'],
+            'stdin_alias_helper': [content],
+            'stdin_returned_handle': [content],
+            'stdin_constant_alias': [content],
+            'stdin_root_constant': [content],
+            'stdin_selected_override': ['fixed.txt'],
+            'stdin_selected_reader': [content],
+            'stdin_buffer_alias': [content, content],
+            'stdin_buffer_return_identity': [content, content],
+            'stdin_buffer_helper': [content],
+            'stdin_each_line': [content],
+            'stdin_each_alias': [content],
+            'stdin_each_char': list(content),
+            'stdin_map': [content],
+            'stdin_for_lines': [content],
+            'stdin_public_send': [content],
+            'stdin_binmode': [content],
+            'stdin_zero_read': [''],
+            'stdin_zero_partial': [''],
+            'stdin_zero_sysread': [''],
+            'stdin_zero_nonblock': [''],
+            'stdin_zero_buffer_replacement': ['', ''],
+            'stdin_unused_handle': ['fixed.txt'],
+            'stdin_unused_enumerator': ['fixed.txt'],
+            'stdin_local_lookalike': ['fixed.txt'],
+            'stdin_constant_shadow': ['fixed.txt'],
+            'stdin_path_sanitizer': ['path\n'],
+            'stdin_gets_lastline': [content],
+            'stdin_readline_lastline': [content],
+            'stdin_while_assignment': [content],
+            'stdin_while_grouped_assignment': [content],
+            'stdin_if_assignment': [content],
+            'stdin_lastline_alias_clear': ['fixed.txt'],
+            'stdin_read_preserves_lastline': ['fixed.txt'],
+            'stdin_readlines_preserves_lastline': ['fixed.txt'],
+            'stdin_readlines_keeps_source_lastline': [content],
+            'stdin_helper_lastline': [content],
+            'stdin_helper_lastline_frame_isolated': ['fixed.txt'],
+            'stdin_selected_gets_override': ['fixed.txt'],
+            'stdin_conditional_zero_read': [''],
+        }
+        for case in (*STDIN_CASES, *STDIN_STATE_CASES):
+            if case.name not in expected:
+                continue
+            with self.subTest(case=case.name):
+                directory = self.artifact / ('native-' + case.name)
+                directory.mkdir()
+                target = directory / 'source.rb'
+                target.write_text(case.source)
+                command = [executable, '--disable-gems', '-e', driver, str(target)]
+                result = subprocess.run(command, input=content, cwd=directory,
+                                        text=True, capture_output=True, timeout=30,
+                                        preexec_fn=prevent_child_deletion)
+                (directory / 'stdout.log').write_text(result.stdout)
+                (directory / 'stderr.log').write_text(result.stderr)
+                (directory / 'identity.json').write_text(json.dumps({
+                    'command': command, 'source_sha256': hashlib.sha256(target.read_bytes()).hexdigest(),
+                    'exit': result.returncode, 'expected': expected[case.name],
+                }, indent=2) + '\n')
+                self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+                self.assertEqual(json.loads(result.stdout), expected[case.name],
+                                 (case.name, result.stdout, result.stderr))
+
+    def test_stdin_scanner_cache_suppression_and_partial(self):
+        directory = self.artifact / 'scanner-stdin-policy'
+        directory.mkdir()
+        target = directory / 'selected.rb'
+        unsafe = 'target = STDIN.read\nFile.read(target)\n'
+        safe = 'target = STDIN.read(0)\nFile.read(target)\n'
+        for attempt, (source, count, hits) in enumerate(((unsafe, 1, 0), (unsafe, 1, 1),
+                                                       (safe, 0, 0), (safe, 0, 1))):
+            target.write_text(source)
+            result, payload, _env = self.native_scan(directory / str(attempt), target)
+            self.assertEqual((result.returncode, payload['status'], payload['critical']),
+                             (int(bool(count)), 'ok', count), (payload, result.stderr))
+            self.assertEqual(payload['extras']['profile']['cache_hits'], hits, payload)
+        for label, source, skip, count in (
+                ('suppressed', 'File.read(STDIN.read) # ubs:ignore[ruby.taint.path_traversal]\n', '', 0),
+                ('unrelated', 'File.read(STDIN.read) # ubs:ignore[ruby.security.eval-family]\n', '', 1),
+                ('disabled', unsafe, '6', 0)):
+            with self.subTest(case=label):
+                target.write_text(source)
+                result, payload, _env = self.native_scan(directory / label, target, skip=skip)
+                self.assertEqual((result.returncode, payload['status'], payload['critical']),
+                                 (int(bool(count)), 'ok', count), (payload, result.stderr))
+        target.write_text('File.read(STDIN.read)\nSTDIN.reopen("fixed.txt")\n')
+        for attempt in range(2):
+            result, payload, _env = self.native_scan(directory / ('partial-' + str(attempt)), target)
+            self.assertEqual((result.returncode, payload['status'], payload['critical'], payload['module_error']),
+                             (2, 'partial', 1, 'ANALYZER_ERROR'), (payload, result.stderr))
+            self.assertEqual(payload['extras']['profile']['cache_hits'], 0, payload)
+            self.assertEqual([(row['rule'], row['line']) for row in payload['findings'] if row['severity'] == 'critical'],
+                             [(PATH, 1)], payload)
 
 
 GUARD_URL_BODY = ("uri = URI.parse(params[:url])\n"
@@ -5495,6 +5854,55 @@ class RubyPublicTests(LoggedCase):
                             self.assertIn('incomplete', json.dumps(payload).lower(), payload)
                         print('RUBY_HASH_STORE_PUBLIC_PASS', case.name,
                               'module' if module else 'runner', fmt, flush=True)
+
+    def test_stdin_reaches_public_json_and_sarif(self):
+        cases = (
+            Case('stdin_public_buffer', PATH,
+                 'buffer = "fixed.txt"\nSTDIN.read(nil, buffer)\nFile.read(buffer)', (3,)),
+            Case('stdin_public_zero', PATH, 'File.read(STDIN.read(0))', ()),
+            Case('stdin_public_redirect', 'ruby.redirect.open', 'redirect_to STDIN.gets', (1,)),
+            Case('stdin_public_header', 'ruby.header-injection.response',
+                 'response.set_header("X-Value", $stdin.read)', (1,)),
+            Case('stdin_public_while', PATH,
+                 'while (line = STDIN.gets)\n  File.read(line)\nend', (2,)),
+            Case('stdin_public_lastline', PATH, 'STDIN.readline\nFile.read($_)', (2,)),
+            Case('stdin_public_partial', PATH,
+                 'File.read(STDIN.read)\nSTDIN.reopen("fixed.txt")', (1,)),
+        )
+        for case in cases:
+            partial = case.name.endswith('_partial')
+            directory = self.artifact / case.name
+            directory.mkdir()
+            target = directory / 'selected source.rb'
+            target.write_text(case.source)
+            (directory / 'unselected.rb').write_text('eval(STDIN.read)\n')
+            for module in (False, True):
+                for fmt in ('json', 'sarif'):
+                    with self.subTest(case=case.name, module=module, format=fmt):
+                        result, payload = self.scan(directory / f'{module}-{fmt}', target, fmt, module=module)
+                        self.assertEqual(result.returncode, 2 if partial else int(bool(case.lines)),
+                                         (result.stdout, result.stderr))
+                        if fmt == 'json':
+                            counts = payload if module else payload['totals']
+                            self.assertEqual((payload['status'], counts['files'], counts['critical']),
+                                             ('partial' if partial else 'ok', 1, len(case.lines)), payload)
+                            rows = [row for row in payload['findings'] if row['severity'] == 'critical']
+                            actual = [(row['rule' if module else 'rule_id'], row['line']) for row in rows]
+                            paths = [row.get('path', row.get('file')) for row in rows]
+                            if not module:
+                                self.assertEqual(bool(payload['failed_modules']), partial, payload)
+                        else:
+                            rows = [row for run in payload['runs'] for row in run.get('results', [])
+                                    if row['level'] == 'error']
+                            actual = [(row['ruleId'], row['locations'][0]['physicalLocation']['region']['startLine'])
+                                      for row in rows]
+                            paths = [row['locations'][0]['physicalLocation']['artifactLocation']['uri'] for row in rows]
+                            invocations = [item for run in payload['runs'] for item in run.get('invocations', [])]
+                            self.assertEqual(any(not item['executionSuccessful'] for item in invocations), partial, payload)
+                        self.assertEqual(sorted(actual), [(case.rule, line) for line in case.lines], payload)
+                        from urllib.parse import unquote
+                        self.assertTrue(all(Path(unquote(path)).name == target.name for path in paths), payload)
+                        print('RUBY_STDIN_PUBLIC_PASS', case.name, 'module' if module else 'runner', fmt, flush=True)
 
     def test_argument_mutation_reaches_public_json_and_sarif(self):
         captured = tuple(CAPTURED_ARGUMENT_BY_NAME[name] for name in (

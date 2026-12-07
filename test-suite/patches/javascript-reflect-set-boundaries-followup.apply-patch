@@ -1,0 +1,66 @@
+*** Begin Patch
+*** Update File: modules/helpers/ubs_core/analyzers/taint_js.py
+@@
+         if kind in {'reflect', 'reflect-unknown'} and method == 'apply':
+             targets = values if uncertain == 0 else values[:1]
++            if any(_REFLECT_SET in _refs(target) for target in targets):
++                self.incomplete.add('Reflect.set requires a supported reflective invocation')
++                self.escape_callbacks(values, state)
++                self.mark_array_write_contracts(_join(*values), state, recursive=True, objects=True)
++                return self.materialize(_join(*values), state)
+             projection = self.object_projection_target(_alternatives(*targets)) if targets else None
+@@
+                 if method_receiver is not None:
+                     escaped.append(method_receiver)
+                 self.escape_callbacks(escaped, state)
++                if not sink and any(_REFLECT_SET in _refs(value) for value in escaped):
++                    self.incomplete.add('Reflect.set callable escaped to an unsupported call')
+@@
+         result = _join(*facts)
++        reflect_writer = _REFLECT_SET in _refs(result)
+         opaque_calls = ([match for match in re.finditer(
+             r'(?:[)\]>]\s*(?:\?\.\s*)?|\?\.\s*|[\w$)\]>]\s*!\s*)\(', code[start:end])
+             if text[start + match.end() - 1] in '(`'
+             and (not match.group().startswith('>') or self.generic_arguments_before(start, start + match.start()))]
+-            if self.rule == 'js.taint.sql' and self.engine.drizzle_imports else [])
+-        if opaque_calls:
++            if reflect_writer or self.rule == 'js.taint.sql' and self.engine.drizzle_imports else [])
++        if reflect_writer and any(remainder[match.end() - 1] == '('
++                                  and text[start + match.end() - 1] == '(' for match in opaque_calls):
++            # Grouped and returned calls bypass ordinary dispatch. A captured
++            # writer in an unconsumed call cannot certify the receiver clean.
++            self.incomplete.add('Reflect.set requires supported callable syntax')
++            self.mark_array_write_contracts(result, state, recursive=True, objects=True)
++            self.throws.append((self.materialize(result, state), state.copy()))
++        if opaque_calls and self.rule == 'js.taint.sql' and self.engine.drizzle_imports:
+*** Update File: test-suite/quality/test_taint_js_heap.py
+@@
+     def test_reflect_set_unproven_callable_keeps_normal_continuation(self):
+         for call in ('Reflect.set(null,"html","safe")', 'Reflect.set()',
+                      'new Reflect.set(null,"html","safe")'):
+             source = 'Reflect.set=externalSetter; ' + call + '; res.send(req.query.html);'
+             with self.subTest(call=call):
+                 self.assert_runtime_sends('function externalSetter(){return true;} ' + source,
+                                           ['review-input'])
+                 self.scan_sort(source, 'xss', partial='Reflect.set')
+ 
++    def test_reflect_set_unmodeled_invocations_preserve_findings_and_report_partial(self):
++        for setup, operation in (
++            ('const put=Reflect.set;', 'Reflect.apply(put,null,[box,"html",req.query.html])'),
++            ('const put=Reflect.set;', '(put)(box,"html",req.query.html)'),
++            ('function get(){return Reflect.set;}', 'get()(box,"html",req.query.html)'),
++            ('const put=Reflect.set;', 'invoke(put,box,"html","safe")'),
++        ):
++            source = ('const box={html:"safe"};\n' + setup + '\nres.send(req.query.html);\n'
++                      + operation + ';\nres.send(box.html);\nres.send(req.query.html);')
++            with self.subTest(operation=operation):
++                findings = self.scan_sort(source, 'xss', 'xss', partial='Reflect.set')
++                self.assertEqual([(row['rule'], row['line']) for row in findings],
++                                 [('javascript.taint.xss', 3), ('javascript.taint.xss', 6)])
++        # Selected helpers retain the supported native transfer. Merely
++        # observing the function at a known sink does not invoke the writer.
++        self.scan_sort('function invoke(fn,box){fn(box,"html","safe");} '
++                       'const box={html:req.query.html}; invoke(Reflect.set,box); res.send(box.html);')
++        self.scan_sort('const put=Reflect.set; res.send(put);')
++
+*** End Patch

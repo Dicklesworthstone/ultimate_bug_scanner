@@ -178,6 +178,7 @@ class SanitizerBindings:
         self._closed_function_cache = {}
         self._closed_function_calls = {}
         self._process_namespace_closed = None
+        self._cache_namespace_closed = None
         self._process_forwarders = set()
         self._instrumentation_lists = {}
         self._instrumentation_forwarders = set()
@@ -343,7 +344,7 @@ class SanitizerBindings:
         """Deferred, unreferenced module helpers cannot affect an in-file sink.
 
         Keep any nested SQL spelling, namespace access, mutation of outer
-        bindings, decorator, alias or callback reference on the full path.
+        bindings, unproved decorator, alias or callback reference on the full path.
         Defaults and annotations belong to the enclosing scope and are still
         evaluated by visit_FunctionDef before this body-only admission test.
         """
@@ -352,7 +353,9 @@ class SanitizerBindings:
             if (not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef))
                     or scope['parent'] is None
                     or not isinstance(scope['parent']['node'], ast.Module)
-                    or function.decorator_list or self.name_loads.get(function.name)
+                    or function.decorator_list and (
+                        not resolve_calls or not self.deferred_cache_decorators(function))
+                    or self.name_loads.get(function.name)
                     or len(scope['parent']['names'].get(function.name, ())) != 1
                     or function in self.local_sql_effects()):
                 continue
@@ -376,6 +379,70 @@ class SanitizerBindings:
             if not relevant:
                 independent.add(function)
         return frozenset(independent)
+
+    def native_cache_decorator(self, decorator):
+        """Recognize deferred functools wrappers with literal configuration.
+
+        lru_cache(callable) is already a callable wrapper. Applying it as a
+        decorator can execute that callable, so it must not borrow the inert
+        factory contract of lru_cache(maxsize=..., typed=...).
+        """
+        expression = decorator.func if isinstance(decorator, ast.Call) else decorator
+        target = self.resolve(expression)
+        if target not in {('import', 'functools.cache'), ('import', 'functools.lru_cache')}:
+            return False
+        if not isinstance(decorator, ast.Call):
+            return True
+        if target[1] != 'functools.lru_cache' or len(decorator.args) > 2:
+            return False
+        supplied = dict(zip(('maxsize', 'typed'), decorator.args))
+        for keyword in decorator.keywords:
+            if keyword.arg not in {'maxsize', 'typed'} or keyword.arg in supplied:
+                return False
+            supplied[keyword.arg] = keyword.value
+        return all(isinstance(value, ast.Constant)
+                   and (type(value.value) in {int, type(None)} if name == 'maxsize'
+                        else value.value is True or value.value is False)
+                   for name, value in supplied.items())
+
+    def deferred_cache_decorators(self, function):
+        """Prove that otherwise independent cached bodies remain deferred.
+
+        Keep exported/overwritten imports and callable metadata on the full
+        path. This proves no return type and does not exempt called helpers:
+        ordinary name loads, SQL sinks and outer writes still revoke body
+        independence. Definition-time arguments/defaults are always visited.
+        """
+        if (self.dynamic_namespace or self.builtin_namespace or self.regex_namespace_escape
+                or self.reflective_member_writes
+                or {'__code__', '__globals__', '__defaults__', '__kwdefaults__'} & self.member_writes
+                or not function.decorator_list
+                or not all(self.native_cache_decorator(value) for value in function.decorator_list)):
+            return False
+        if self._cache_namespace_closed is None:
+            closed = True
+            imports = {name for scope in self.owner_scopes.values() for name, values in scope['names'].items()
+                       for value in values if value and value[0] == 'import'
+                       and (value[1] == 'functools' or value[1].startswith('functools.'))}
+            for name in imports:
+                for reference in self.name_loads.get(name, ()):
+                    self.budget[0] -= 1
+                    if self.budget[0] < 0:
+                        raise SQLFlowLimit('SQL cache binding budget exceeded; analysis is incomplete')
+                    selected = self.resolve(reference)
+                    if not selected or selected[0] != 'import' or not (
+                            selected[1] == 'functools' or selected[1].startswith('functools.')):
+                        continue
+                    value, parent = reference, self.parents.get(reference)
+                    while isinstance(parent, ast.Attribute) and parent.value is value:
+                        value, parent = parent, self.parents.get(parent)
+                    if isinstance(parent, ast.Call) and parent.func is value:
+                        value, parent = parent, self.parents.get(parent)
+                    if (not isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef))
+                            or value not in parent.decorator_list or not self.native_cache_decorator(value)):
+                        closed = False
+            self._cache_namespace_closed = closed
+        return self._cache_namespace_closed
 
     def in_independent_body(self, node):
         scope = self.scope_of.get(node)

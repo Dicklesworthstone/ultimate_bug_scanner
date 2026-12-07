@@ -2856,6 +2856,64 @@ class SQLValueCaptureTests(unittest.TestCase):
                     with self.assertRaisesRegex(detector.SQLFlowLimit, 'collection key callbacks.*incomplete'):
                         list(detector.find([path]))
 
+    def test_native_cache_wrappers_defer_independent_generator_helpers(self):
+        helper = ('def blobs(listed: str) -> frozenset:\n'
+                  '    files = (entry.split("\\t", 1) for entry in listed.split("\\0") if "\\t" in entry)\n'
+                  '    return frozenset(name for about, name in files if about.split()[1] == "blob")\n')
+        sql = 'def count(conn):\n    return conn.execute("SELECT count(*) FROM t").fetchone()[0]\n'
+        for name, imports, decorator in (
+                ('cache', 'import functools\n', '@functools.cache\n'),
+                ('bare-lru', 'import functools\n', '@functools.lru_cache\n'),
+                ('factory', 'import functools\n', '@functools.lru_cache(maxsize=256)\n'),
+                ('factory-defaults', 'import functools\n', '@functools.lru_cache()\n'),
+                ('factory-positional', 'import functools\n', '@functools.lru_cache(256, True)\n'),
+                ('unbounded', 'import functools\n', '@functools.lru_cache(maxsize=None, typed=False)\n'),
+                ('import-alias', 'import functools as memo\n', '@memo.lru_cache(maxsize=0)\n'),
+                ('function-alias', 'from functools import cache as memo\n', '@memo\n'),
+                ('stacked', 'from functools import cache, lru_cache\n', '@cache\n@lru_cache(maxsize=256)\n')):
+            with self.subTest(wrapper=name):
+                self.inspect('cache-independent-' + name, imports + decorator + helper + sql, ())
+
+    def test_native_cache_independence_keeps_identity_and_body_boundaries(self):
+        helper = ('def blobs(listed: str):\n'
+                  '    files = (entry.split("\\t", 1) for entry in listed.split("\\0") if "\\t" in entry)\n'
+                  '    return frozenset(name for about, name in files if about.split()[1] == "blob")\n')
+        sql = 'def count(conn):\n    return conn.execute("SELECT 1").fetchone()[0]\n'
+        for name, prefix, decorator, suffix in (
+                ('referenced', 'import functools\n', '@functools.cache\n', 'HANDLERS = {"blobs": blobs}\n'),
+                ('called', 'import functools\n', '@functools.cache\n', 'blobs("mode blob\\tname")\n'),
+                ('shadow-module', 'import functools\nfunctools = supplied\n', '@functools.cache\n', ''),
+                ('shadow-function', 'from functools import cache\ncache = supplied\n', '@cache\n', ''),
+                ('replace-member', 'import functools\nfunctools.cache = supplied\n', '@functools.cache\n', ''),
+                ('export-module', 'import functools\nconfigure(functools)\n', '@functools.cache\n', ''),
+                ('export-wrapper', 'from functools import cache\nconfigure(cache)\n', '@cache\n', ''),
+                ('factory-callable', 'import functools\n', '@functools.lru_cache(supplied)\n', ''),
+                ('factory-dynamic', 'import functools\n', '@functools.lru_cache(maxsize=maximum)\n', ''),
+                ('custom-decorator', 'from application import cache\n', '@cache\n', ''),
+                ('import-namespace', 'import functools\nfrom sys import modules\nconfigure(modules)\n',
+                 '@functools.cache\n', '')):
+            with self.subTest(boundary=name):
+                path = self.artifacts / ('cache-boundary-' + name + '.py')
+                path.write_text(prefix + decorator + helper + sql + suffix, encoding='utf-8')
+                with self.assertRaisesRegex(detector.SQLFlowLimit, 'incomplete'):
+                    list(detector.find([path]))
+        for name, source, line in (
+                ('body-sql', 'import functools\n@functools.cache\n'
+                 'def run(cursor, user):\n    return cursor.execute(f"SELECT {user}")\n', 4),
+                ('default-sql', 'import functools\nuser = input()\n@functools.cache\n'
+                 'def blobs(value=cursor.execute(f"SELECT {user}")):\n    return 1\n', 4)):
+            with self.subTest(sql=name):
+                self.inspect('cache-retained-' + name, source, ((CRITICAL, line),))
+
+    @unittest.skipUnless((ROOT / 'ubs').is_file(), 'real CLI requires full checkout')
+    def test_real_cli_cached_independent_generator(self):
+        source = ('import functools\n@functools.lru_cache(maxsize=256)\n'
+                  'def blobs(listed: str) -> frozenset:\n'
+                  '    files = (entry.split("\\t", 1) for entry in listed.split("\\0") if "\\t" in entry)\n'
+                  '    return frozenset(name for about, name in files if about.split()[1] == "blob")\n'
+                  'def count(conn):\n    return conn.execute("SELECT count(*) FROM t").fetchone()[0]\n')
+        self.assert_real_cli_capture((('cached-independent-generator', source, ()),), wrap=False)
+
     def test_nested_generator_scalar_composition(self):
         cases = (
             ('constant', '    cursor.execute("SELECT 1")\n'

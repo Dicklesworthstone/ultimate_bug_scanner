@@ -17,7 +17,7 @@ set -Eeuo pipefail
 
 # Shared primitives (bead A1): locale export, json_escape, format contract,
 # NUL-safe file listing. Shipped and checksum-verified next to the modules.
-UBS_LIB_CHECKSUM="d8c89165f3f000f08b81fa3234fe1f4248ec1bf7321b7a8ae9fd5bc805985eba"
+UBS_LIB_CHECKSUM="2a249fd5e9165bf06c76ac2cbe1fb0f873caf4dfe429d9d4436d93a2325223e2"
 UBS_MODULE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -n "${UBS_VERIFIED_ASSET_DIR:-}" ]]; then
   if [[ -f "${UBS_VERIFIED_ASSET_DIR}/lib/ubs-common.sh" ]]; then

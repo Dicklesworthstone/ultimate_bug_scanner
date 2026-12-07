@@ -380,6 +380,7 @@ class _BufferInfo:
     # Slice length belongs to the header; contents belong to its backing cells.
     length: int | None = None
     definite: bool = True
+    borrowed: bool = False
 
 
 def _join_buffers(*buffers):
@@ -388,7 +389,8 @@ def _join_buffers(*buffers):
         return None
     lengths = {buffer.length for buffer in present}
     return _BufferInfo(next(iter(lengths)) if len(lengths) == 1 else None,
-                       len(present) == len(buffers) and all(buffer.definite for buffer in present))
+                       len(present) == len(buffers) and all(buffer.definite for buffer in present),
+                       any(buffer.borrowed for buffer in present))
 
 
 @dataclass(frozen=True)
@@ -1206,8 +1208,7 @@ class _Analysis:
                 literal = _string_literal(argument.strip())
                 if literal is not None:
                     length, fresh = len(literal.encode('utf-8')), True
-                elif (re.fullmatch(r'\s*string\s*\(.*\)\s*', argument, re.DOTALL)
-                      and 'string' not in scope.bindings and 'string' not in self.summaries):
+                else:
                     # A fresh backing array does not recover contents lost
                     # through an untracked alias before the string snapshot.
                     fresh = self.buffer_source_proven(
@@ -1225,6 +1226,13 @@ class _Analysis:
         return None, False, False
 
     def escape_buffer(self, info, *, borrow=False, state=None):
+        if borrow and info is not None and info.native is not None and info.buffer is None:
+            raise AnalysisLimit('Go reader source buffer backing is unsupported; analysis is incomplete')
+        if info is not None and info.buffer is not None and info.buffer.borrowed:
+            # Bytes/Peek expose a native reader's live storage. Even an opaque
+            # callee can mutate it without an output pointer; no empty points-
+            # to set may turn that shared view into an independent snapshot.
+            raise AnalysisLimit('Go reader borrowed buffer escape is unsupported; analysis is incomplete')
         if info is not None and info.buffer is None and state is not None and not borrow:
             # An opaque callee receiving &slice can replace the header and
             # mutate its old array. Follow known address aliases before their
@@ -1460,6 +1468,9 @@ class _Analysis:
                     return ()
                 raise AnalysisLimit('Go custom scanner split is unsupported; analysis is incomplete')
         elif 'scanner' not in reader.kinds:
+            if method in {'Read', 'ReadAt'}:
+                self.reader_read_into(reader, method, arguments, state, scope)
+                return (_CLEAN, _CLEAN)
             if method in {'ReadString', 'ReadBytes', 'ReadSlice', 'Peek', 'ReadByte'}:
                 return (reader.source, _CLEAN)
             if method in {'ReadLine', 'ReadRune'}:
@@ -1473,6 +1484,12 @@ class _Analysis:
             if method in {'Discard', 'Seek', 'Stat'}:
                 return (_CLEAN, _CLEAN)
         raise AnalysisLimit('Go reader ' + method + ' mutation or protocol is unsupported; analysis is incomplete')
+
+    @staticmethod
+    def reader_result_info(reader, method):
+        borrowed = (bool(reader.kinds & {'bytes-buffer'}) and method in {'Bytes', 'Next'}
+                    or bool(reader.kinds & {'bufio-reader'}) and method in {'Peek', 'ReadSlice', 'ReadLine'})
+        return _ValueInfo(buffer=_BufferInfo(definite=False, borrowed=True) if borrowed else None)
 
     def scan_type(self, typename, scope):
         typename = re.sub(r'\s+', '', typename)
@@ -1504,6 +1521,50 @@ class _Analysis:
             if identity in _ENVIRONMENT_OPERATIONS | _HTML_SANITIZERS:
                 return 'text'
         return ''
+
+    def reader_read_into(self, reader, method, arguments, state, scope):
+        """Preserve native Read/ReadAt backing writes, not count/error payloads."""
+        kinds = {'strings-reader', 'bytes-reader', 'stdin'}
+        if method == 'Read':
+            kinds |= {'bytes-buffer', 'bufio-reader', 'decoder-buffer'}
+        if (not reader.kinds or not reader.kinds <= kinds
+                or reader.methods not in ({''}, {method})):
+            raise AnalysisLimit('Go reader ' + method + ' protocol is unsupported; analysis is incomplete')
+        if len(arguments) != (2 if method == 'ReadAt' else 1):
+            raise AnalysisLimit('Go reader destination argument shape is unsupported; analysis is incomplete')
+        if method == 'ReadAt':
+            offset, _ = self.unparenthesize(arguments[1][0])
+            position = self.integer_literal(offset)
+            # The destination's ordinary variable read need not precede an
+            # effectful offset call. Until argument backing snapshots are
+            # represented, do not substitute the final slice for that value.
+            if position is None and not re.fullmatch(r'[A-Za-z_]\w*', offset):
+                raise AnalysisLimit('Go reader offset evaluation is unsupported; analysis is incomplete')
+            if position is not None and position < 0:
+                return  # All three native ReaderAt implementations reject it before copying.
+        destination, _ = self.unparenthesize(arguments[0][0])
+        passive = re.fullmatch(r'[A-Za-z_]\w*', destination) is not None
+        sliced = re.fullmatch(r'([A-Za-z_]\w*)\s*\[(.*)\]', _masked_source(destination), re.DOTALL)
+        if sliced is not None:
+            original_bounds = destination[sliced.start(2):sliced.end(2)]
+            bounds = [original_bounds[start:end].strip()
+                      for start, end in _parts(sliced.group(2), ':')]
+            passive = (len(bounds) in {2, 3}
+                       and all(not bound or self.integer_literal(bound) is not None
+                               or re.fullmatch(r'[A-Za-z_]\w*', bound) for bound in bounds))
+        if not passive:
+            raise AnalysisLimit('Go reader destination evaluation is unsupported; analysis is incomplete')
+        info = self.value_info(*arguments[0], state, scope)
+        if info is None or info.native is None:
+            return  # A selected forward result has not reached the worklist yet.
+        if info.buffer is not None and info.buffer.definite and info.buffer.length == 0:
+            return
+        self.check_buffer_write(info, state)
+        # Native reads may stop after a prefix, including when they return an
+        # error. A later fixed read cannot certify that the old tail is clean.
+        self.write_targets(info.pointers, reader.source, state, method, buffer=True)
+        for target in info.pointers:
+            self.buffer_writes[target] = _join(self.buffer_writes.get(target, _CLEAN), reader.source)
 
     def read_into(self, operations, arguments, values, state, scope):
         """Native Reader payloads weakly modify a byte slice's backing array.
@@ -1681,6 +1742,8 @@ class _Analysis:
             if not target.path:
                 pending.extend(state.get(_PointerKey(target.cell), ()))
                 previous_buffer = state.get(_BufferKey(target.cell))
+                if previous_buffer is not None and previous_buffer.borrowed:
+                    raise AnalysisLimit('Go reader borrowed buffer mutation is unsupported; analysis is incomplete')
                 if not buffer and previous_buffer is not None:
                     # Decoder writes through &slice may replace its header as
                     # well as reuse its old backing array. Keep both content
@@ -1970,13 +2033,15 @@ class _Analysis:
             raw_arguments = [(expr[start + left:start + right], offset + start + left)
                              for left, right in _parts(code[start:outer_end])]
         if reader_method:
+            if reader_method in {'Read', 'ReadAt'} and re.search(r'\b(?:go|defer)\s*$', code[:match.start()]):
+                raise AnalysisLimit('Go delayed reader destination writes are unsupported; analysis is incomplete')
             # An argument can itself Scan a saved receiver. Preserve that
             # mutation before reading Text/Bytes on the enclosing invocation.
             current_reader = state.get(_ReaderKey(scope.bindings.get(root, root)))
             if current_reader is not None and not reader_constructor:
                 input_reader = _join_readers(input_reader, current_reader)
             facts = self.reader_method(input_reader, reader_method, raw_arguments, values, state, scope)
-            return finish(outer_end, facts)
+            return finish(outer_end, facts, first_info=self.reader_result_info(input_reader, reader_method))
         if scanning:
             if native.unknown or operations != scanning:
                 raise AnalysisLimit('Go formatted input unknown callable alternative is unsupported; analysis is incomplete')
@@ -2149,8 +2214,11 @@ class _Analysis:
                 raise AnalysisLimit('Go reader method alternatives are unsupported; analysis is incomplete')
             chain_values, _targets, raw_arguments = self._eval_call_args(
                 expr, code, offset, arg_start, outer_end, state, scope)
+            if method in {'Read', 'ReadAt'} and re.search(r'\b(?:go|defer)\s*$', code[:match.start()]):
+                raise AnalysisLimit('Go delayed reader destination writes are unsupported; analysis is incomplete')
             result_facts = self.reader_method(primary.reader, method, raw_arguments, chain_values, state, scope)
-            chained_infos = tuple(_ValueInfo() for _ in result_facts)
+            chained_infos = tuple(self.reader_result_info(primary.reader, method) if index == 0 else _ValueInfo()
+                                  for index in range(len(result_facts)))
             self.chained_call_results[(call_offset, offset + outer_end)] = chained_infos
             if whole_expr:
                 self.chained_value_results[offset] = (result_facts, chained_infos)
@@ -2853,14 +2921,29 @@ class _Analysis:
                                     {cell: _join_decoders(self.decoder_returns.get(cell), decoder_state.get(cell))
                                      for cell in self.decoder_returns.keys() | decoder_state.keys()})
             return _Flow(None)
+        increment = re.fullmatch(r'\s*(.+?)(?:\+\+|--)\s*', code, re.DOTALL)
+        if increment is not None:
+            destination = increment.group(1).strip()
+            targets = self.assignment_targets(destination, state, scope) or ()
+            if (any(target.indexed and (state.get(_BufferKey(target.cell)) is not None
+                                       or target.cell.startswith('@byte-buffer:')) for target in targets)
+                    or '[' in destination and '(' in destination):
+                raise AnalysisLimit('Go buffer arithmetic mutation is unsupported; analysis is incomplete')
         assignment = _parts(code, '=')
         if len(assignment) > 1:
             equal = assignment[0][1]
             lhs = code[:equal].rstrip()
-            compound = lhs.endswith('+')
-            if compound:
-                lhs = lhs[:-1].rstrip()
+            operator = re.search(r'(?:<<|>>|&\^|[+*/%&|^\-])$', lhs)
+            compound = operator is not None
+            if operator is not None:
+                lhs = lhs[:operator.start()].rstrip()
             targets = self.assignment_targets(lhs, state, scope)
+            if (targets is None and '[' in lhs and '(' in lhs
+                    and code[equal + 1:equal + 2] != '='):
+                # Computed slices include live views such as reader.Bytes()[0]
+                # and saved/helper-returned variants. Their backing is not a
+                # scalar lvalue; dropping the write would certify stale data.
+                raise AnalysisLimit('Go computed buffer mutation is unsupported; analysis is incomplete')
             if targets is not None and code[equal + 1:equal + 2] != '=':
                 expr_start = start + equal + 1 - len(prefix)
                 expression = self.source[expr_start:end]

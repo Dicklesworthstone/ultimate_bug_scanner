@@ -245,6 +245,239 @@ class NativeScanningFlowTests(packages.PackageTestCase):
                                 [('query', 'sql', 'db.Query'), ('command', 'command', 'exec.Command'),
                                  ('output', 'xss', 'fmt.Fprint')], imports='import ("io"; "fmt"; "os/exec")')
 
+    def test_reader_read_methods_write_backing_without_tainting_result_metadata(self):
+        for constructor in (
+            'strings.NewReader(os.Getenv("TEXT"))',
+            'bytes.NewReader([]byte(os.Getenv("TEXT")))',
+            'bytes.NewBufferString(os.Getenv("TEXT"))',
+            'bufio.NewReader(os.Stdin)',
+            'json.NewDecoder(os.Stdin).Buffered()',
+            'os.Stdin',
+        ):
+            with self.subTest(constructor=constructor):
+                self.check_scan('reader := ' + constructor + '\nbuffer := make([]byte, 32)\n'
+                                'n, err := reader.Read(buffer)\n'
+                                'db.Query(string(buffer)) // query\n'
+                                'exec.Command("sh", "-c", string(buffer)) // command\n'
+                                'fmt.Fprint(w, string(buffer)) // output\n'
+                                'fmt.Fprint(w, n, err, len(buffer), cap(buffer))',
+                                [('query', 'sql', 'db.Query'), ('command', 'command', 'exec.Command'),
+                                 ('output', 'xss', 'fmt.Fprint')],
+                                imports='import ("bufio"; "bytes"; "strings"; "os"; '
+                                        '"encoding/json"; "fmt"; "os/exec")')
+
+    def test_reader_readat_preserves_payload_and_ignores_offset_metadata(self):
+        for constructor in ('strings.NewReader(os.Getenv("TEXT"))',
+                            'bytes.NewReader([]byte(os.Getenv("TEXT")))', 'os.Stdin'):
+            for offset in ('1', 'position'):
+                with self.subTest(constructor=constructor, offset=offset):
+                    self.check_scan('reader := ' + constructor + '\nbuffer := make([]byte, 8)\n'
+                                    'position := 2\nn, err := reader.ReadAt(buffer, ' + offset + ')\n'
+                                    'db.Query(string(buffer)) // query\nfmt.Fprint(w, n, err)',
+                                    [('query', 'sql', 'db.Query')],
+                                    imports='import ("bytes"; "strings"; "os"; "fmt")')
+
+    def test_reader_methods_preserve_aliases_rebinding_and_string_snapshots(self):
+        self.check_scan('reader := strings.NewReader(os.Getenv("TEXT"))\n'
+                        'buffer := make([]byte, 8)\nalias := buffer\nsnapshot := string(buffer)\n'
+                        'buffer = make([]byte, 8)\nreader.Read(alias[1:])\n'
+                        'db.Query(string(alias)) // alias\ndb.Query(string(buffer))\ndb.Query(snapshot)',
+                        [('alias', 'sql', 'db.Query')], imports='import ("strings"; "os")')
+
+    def test_reader_methods_zero_length_and_negative_offset_do_not_write(self):
+        self.check_scan('reader := strings.NewReader(os.Getenv("TEXT"))\n'
+                        'buffer := []byte("fixed")\nempty := make([]byte, 0)\n'
+                        'reader.Read(buffer[:0])\nreader.Read(nil)\nreader.Read(empty)\n'
+                        'reader.ReadAt(buffer, -1)\nreader.ReadAt(buffer[:0], 0)\n'
+                        'db.Query(string(buffer))\ndb.Query(string(empty))',
+                        imports='import ("strings"; "os")')
+
+    def test_reader_methods_preserve_partial_read_tails_and_sanitizer_domains(self):
+        self.check_scan('buffer := make([]byte, 8)\nio.ReadFull(r.Body, buffer)\n'
+                        'strings.NewReader("x").Read(buffer)\n'
+                        'db.Query(string(buffer)) // preserved\n'
+                        'fixed := []byte("fixed")\nstrings.NewReader("x").Read(fixed)\n'
+                        'db.Query(string(fixed))\n'
+                        'db.Query("SELECT $1", string(buffer))\n'
+                        'safe := html.EscapeString(string(buffer))\nfmt.Fprint(w, safe)\n'
+                        'db.Query(safe) // domain',
+                        [('preserved', 'sql', 'db.Query'), ('domain', 'sql', 'db.Query')],
+                        imports='import ("io"; "strings"; "fmt"; "html")')
+
+    def test_reader_methods_capture_bound_receivers_and_selected_factory_results(self):
+        self.check_scan('reader := factory(os.Getenv("TEXT"))\nread := reader.Read\nsaved := read\n'
+                        'reader = strings.NewReader("fixed")\nbuffer := make([]byte, 8)\n'
+                        'n, err := saved(buffer)\ndb.Query(string(buffer)) // bound\n'
+                        'fixed := make([]byte, 8)\nreader.Read(fixed)\ndb.Query(string(fixed))\n'
+                        'other := make([]byte, 8)\nfactory(os.Getenv("TEXT")).ReadAt(other, 1)\n'
+                        'db.Query(string(other)) // factory\nfmt.Fprint(w, n, err)',
+                        [('bound', 'sql', 'db.Query'), ('factory', 'sql', 'db.Query')],
+                        imports='import ("strings"; "os"; "fmt")',
+                        helpers='func factory(text string) *strings.Reader { return strings.NewReader(text) }')
+
+    def test_reader_methods_selected_helpers_write_caller_backing(self):
+        self.check_scan('buffer := make([]byte, 8)\nreader := bufio.NewReader(os.Stdin)\n'
+                        'n, err := fill(reader, buffer)\ndb.Query(string(buffer)) // query\n'
+                        'empty := make([]byte, 0)\nfill(reader, empty)\ndb.Query(string(empty))\n'
+                        'fmt.Fprint(w, n, err)', [('query', 'sql', 'db.Query')],
+                        imports='import ("bufio"; "os"; "fmt")',
+                        helpers='func fill(reader *bufio.Reader, destination []byte) (int, error) { '
+                                'return reader.Read(destination) }')
+
+    def test_reader_methods_unknown_receivers_buffers_and_argument_effects_remain_incomplete(self):
+        from ubs_core.taint_flow import AnalysisLimit
+
+        for body in (
+            'reader := strings.NewReader("fixed")\nif choice { reader = custom }\n'
+            'buffer := make([]byte, 8)\nreader.Read(buffer)',
+            'reader := strings.NewReader("fixed")\nbuffer := external()\nreader.Read(buffer)',
+            'reader := strings.NewReader("fixed")\nbuffer := []byte(r.FormValue("text"))\nreader.Read(buffer)',
+            'reader := strings.NewReader("fixed")\nbuffer := make([]byte, 8)\n'
+            'external(buffer)\nreader.Read(buffer)',
+            'buffer := make([]byte, 8)\nreader := bytes.NewReader(buffer)\nreader.Read(buffer)',
+            'reader := bufio.NewReader(os.Stdin)\nbuffer := make([]byte, 8)\nreader.ReadAt(buffer, 0)',
+            'reader := strings.NewReader("fixed")\nbuffer := make([]byte, 8)\n'
+            'reader.ReadAt(buffer, replace(&buffer))',
+            'reader := strings.NewReader("fixed")\nbuffer := make([]byte, 8)\n'
+            'reader.Read(buffer[replace(&buffer):])',
+            'reader := strings.NewReader("fixed")\nread := reader.Read\n'
+            'if choice { read = custom }\nbuffer := make([]byte, 8)\nread(buffer)',
+            'reader := strings.NewReader("fixed")\nbuffer := make([]byte, 8)\n'
+            'defer func() { reader.Read(buffer) }()',
+            'reader := strings.NewReader("fixed")\nbuffer := make([]byte, 8)\ndefer reader.Read(buffer)',
+            'reader := strings.NewReader("fixed")\nbuffer := make([]byte, 8)\ngo reader.ReadAt(buffer, 0)',
+            'buffer := make([]byte, 8)\ndefer strings.NewReader("fixed").Read(buffer)',
+        ):
+            with self.subTest(body=body), self.assertRaisesRegex(AnalysisLimit, 'reader|buffer'):
+                self.check_scan(body, imports='import ("strings"; "bytes"; "bufio"; "os")')
+
+    def test_reader_methods_borrowed_views_refuse_mutations_and_opaque_escapes(self):
+        from ubs_core.taint_flow import AnalysisLimit
+
+        for setup in (
+            'reader := bytes.NewBufferString("fixed")\nview := reader.Bytes()',
+            'reader := bytes.NewBufferString("fixed")\nview := reader.Next(1)',
+            'reader := bufio.NewReader(strings.NewReader("fixed"))\nview, _ := reader.Peek(5)',
+            'reader := bufio.NewReader(strings.NewReader("fixed\\nnext"))\n'
+            'view, _ := reader.ReadSlice(10)\nreader.UnreadByte()',
+            'reader := bufio.NewReader(strings.NewReader("fixed\\nnext"))\n'
+            'view, _, _ := reader.ReadLine()\nreader.UnreadByte()',
+        ):
+            for mutation in (
+                'view[0] = os.Getenv("TEXT")[0]',
+                'alias := view[1:]\nalias[0] |= os.Getenv("TEXT")[0]',
+                'view[0]++',
+                'alias := view\nalias[0]--',
+                'external.Mutate(view)',
+                'external.Mutate(&view)',
+                'copy(view, os.Getenv("TEXT"))',
+                'json.Unmarshal([]byte(os.Getenv("TEXT")), &view)',
+            ):
+                with self.subTest(setup=setup, mutation=mutation):
+                    with self.assertRaisesRegex(AnalysisLimit, 'reader|buffer'):
+                        self.check_scan(setup + '\n' + mutation + '\n'
+                                        'buffer := make([]byte, 8)\nreader.Read(buffer)\n'
+                                        'db.Query(string(buffer))',
+                                        imports='import ("bytes"; "bufio"; "strings"; "os"; "encoding/json")')
+
+    def test_reader_methods_borrowed_view_aliases_cannot_launder_another_reader(self):
+        from ubs_core.taint_flow import AnalysisLimit
+
+        for mutation in ('alias := view\nalias[0] = os.Getenv("TEXT")[0]',
+                         'external.Mutate(view)',
+                         'aggregate := [][]byte{view}\nexternal.Mutate(aggregate)',
+                         'view = append(view[:0], os.Getenv("TEXT")...)'):
+            with self.subTest(mutation=mutation), self.assertRaisesRegex(AnalysisLimit, 'reader|buffer'):
+                self.check_scan('reader := bytes.NewBufferString("fixed")\nview := reader.Bytes()\n'
+                                + mutation + '\nother := strings.NewReader(string(view))\n'
+                                'buffer := make([]byte, 8)\nother.Read(buffer)\ndb.Query(string(buffer))',
+                                imports='import ("bytes"; "strings"; "os")')
+
+    def test_reader_methods_borrowed_views_preserve_bound_and_helper_return_boundaries(self):
+        from ubs_core.taint_flow import AnalysisLimit
+
+        helpers = ('func factory() *bytes.Buffer { return bytes.NewBufferString("fixed") }\n'
+                   'func expose(reader *bytes.Buffer) []byte { return reader.Bytes() }\n'
+                   'func mutate(value []byte) { value[0] = os.Getenv("TEXT")[0] }')
+        for body in (
+            'reader := factory()\nview := expose(reader)\nexternal.Mutate(view)',
+            'reader := factory()\nview := reader.Bytes()\nmutate(view)',
+            'reader := factory()\nview := expose(reader)\nview[0] = os.Getenv("TEXT")[0]',
+            'reader := factory()\nget := reader.Bytes\nview := get()\nexternal.Mutate(view)',
+            'view := factory().Bytes()\nexternal.Mutate(view)',
+            'reader := factory()\nreader.Bytes()[0] = os.Getenv("TEXT")[0]',
+            'reader := factory()\nget := reader.Bytes\nget()[0] = os.Getenv("TEXT")[0]',
+            'reader := factory()\nget := reader.Bytes\nget()[0]--',
+            'factory().Bytes()[0] = os.Getenv("TEXT")[0]',
+            'reader := factory()\nexpose(reader)[0] = os.Getenv("TEXT")[0]',
+        ):
+            with self.subTest(body=body), self.assertRaisesRegex(AnalysisLimit, 'reader|buffer'):
+                self.check_scan(body, imports='import ("bytes"; "os")', helpers=helpers)
+
+    def test_reader_methods_borrowed_views_allow_read_only_snapshots_and_header_rebinding(self):
+        self.check_scan('reader := bytes.NewBufferString("fixed")\nview := reader.Bytes()\n'
+                        'alias := view\nsnapshot := string(alias)\nview = make([]byte, 8)\n'
+                        'copy(view, os.Getenv("TEXT"))\n'
+                        'other := strings.NewReader(snapshot)\nbuffer := make([]byte, 8)\n'
+                        'other.Read(buffer)\ndb.Query(string(buffer))\nreader.Read(buffer)\n'
+                        'db.Query(string(buffer))\ndb.Query(string(alias))\n'
+                        'db.Query(string(view)) // query\nfmt.Fprint(w, len(alias), cap(alias))',
+                        [('query', 'sql', 'db.Query')], imports='import ("bytes"; "strings"; "os"; "fmt")')
+
+    def test_reader_methods_constructor_borrows_require_known_backing(self):
+        from ubs_core.taint_flow import AnalysisLimit
+
+        for constructor in ('bytes.NewReader(source)', 'bytes.NewBuffer(source)', 'factory(source)'):
+            with self.subTest(constructor=constructor), self.assertRaisesRegex(AnalysisLimit, 'buffer'):
+                self.check_scan('source := external()\nreader := ' + constructor + '\n'
+                                'source[0] = os.Getenv("TEXT")[0]\nbuffer := make([]byte, 8)\n'
+                                'reader.Read(buffer)\ndb.Query(string(buffer))',
+                                imports='import ("bytes"; "os")',
+                                helpers='func factory(source []byte) *bytes.Reader { return bytes.NewReader(source) }')
+
+    @unittest.skipUnless(os.environ.get('UBS_GO_READINTO_NATIVE') == '1',
+                         'set UBS_GO_READINTO_NATIVE=1 for real Go read-into witnesses')
+    def test_reader_methods_native_witness_matches_aliases_bounds_and_partial_reads(self):
+        source = textwrap.dedent('''
+            package main
+            import ("bytes"; "encoding/json"; "os"; "strings"; "fmt")
+            type Recorder struct { Queries []string }
+            func (db *Recorder) Query(query string) { db.Queries = append(db.Queries, query) }
+            func main() {
+                db := &Recorder{}
+                reader := strings.NewReader(os.Getenv("UBS_GO_BUFFERED_INPUT"))
+                read := reader.Read
+                reader = strings.NewReader("fixed")
+                buffer := make([]byte, 4)
+                alias := buffer
+                snapshot := string(buffer)
+                n, err := read(buffer)
+                db.Query(string(alias)) // payload
+                db.Query(snapshot)
+                db.Query(fmt.Sprint(n, ":", err))
+                reader.Read(buffer[:0])
+                strings.NewReader("x").Read(buffer)
+                db.Query(string(alias)) // tail
+                indexed := bytes.NewReader([]byte(os.Getenv("UBS_GO_BUFFERED_INPUT")))
+                fixed := []byte("fixed")
+                indexed.ReadAt(fixed, -1)
+                db.Query(string(fixed))
+                indexed.ReadAt(fixed, 2)
+                db.Query(string(fixed)) // indexed
+                zero := []byte("zero")
+                indexed.ReadAt(zero[:0], 0)
+                db.Query(string(zero))
+                if err := json.NewEncoder(os.Stdout).Encode(db.Queries); err != nil { panic(err) }
+            }
+        ''').lstrip('\n')
+        BufferedReaderFlowTests.run_native_reader(
+            self, source, ['<sup', '\0' * 4, '4:<nil>', 'xsup', 'fixed', 'uppli', 'zero'])
+        findings = self.scan()
+        expected = sorted((number, line.index('db.Query') + 1, 'go.taint.sql')
+                          for number, line in enumerate(source.splitlines(), 1)
+                          if any('// ' + marker in line for marker in ('payload', 'tail', 'indexed')))
+        self.assertEqual(sorted((row['line'], row['col'], row['rule']) for row in findings), expected, findings)
+
     def test_readinto_native_aliases_and_selected_reader_factory_keep_identity(self):
         self.check_scan('buffer := make([]uint8, 8)\n'
                         'read := stream.ReadFull\nsaved := read\n'
@@ -1705,6 +1938,12 @@ class BufferedReaderModuleTests(unittest.TestCase):
     def test_public_readall_snapshots_suppression_and_partial_findings(self):
         self.check_public_cases(28, 32)
 
+    def test_public_reader_methods_unsafe_and_metadata_reports(self):
+        self.check_public_cases(32, 36)
+
+    def test_public_reader_methods_controls_suppression_and_partial_findings(self):
+        self.check_public_cases(36, 40)
+
     def check_public_cases(self, start, end):
         from test_keep_temp import prevent_child_deletion
 
@@ -1781,6 +2020,24 @@ class BufferedReaderModuleTests(unittest.TestCase):
             ('readall-partial', 'db.Query(r.FormValue("prior")) // query\n'
              'raw, _ := io.ReadAll(strings.NewReader("fixed"))\nreader := bytes.NewReader(raw)\n'
              'copy(raw, os.Getenv("QUERY"))\ndb.Query(string(raw))', True, True),
+            ('read-method', 'reader := bufio.NewReader(os.Stdin)\nbuffer := make([]byte, 64)\n'
+             'reader.Read(buffer)\ndb.Query(string(buffer)) // query', True, False),
+            ('readat-method', 'reader := strings.NewReader(os.Getenv("QUERY"))\n'
+             'buffer := make([]byte, 64)\nalias := buffer[1:]\nread := reader.ReadAt\n'
+             'read(alias, 1)\ndb.Query(string(buffer)) // query', True, False),
+            ('read-method-metadata', 'reader := bufio.NewReader(os.Stdin)\nbuffer := make([]byte, 64)\n'
+             'n, err := reader.Read(buffer)\nfmt.Fprint(w, n, err, len(buffer), cap(buffer))', False, False),
+            ('read-method-bound', 'reader := bufio.NewReader(os.Stdin)\nbuffer := make([]byte, 64)\n'
+             'reader.Read(buffer)\ndb.Query("SELECT $1", string(buffer))', False, False),
+            ('read-method-fixed', 'buffer := []byte("fixed")\n'
+             'strings.NewReader("x").Read(buffer)\ndb.Query(string(buffer))', False, False),
+            ('read-method-suppressed', 'reader := bufio.NewReader(os.Stdin)\nbuffer := make([]byte, 64)\n'
+             'reader.Read(buffer)\ndb.Query(string(buffer)) // ubs:ignore[go.taint.sql]', False, False),
+            ('read-method-empty', 'reader := strings.NewReader(os.Getenv("QUERY"))\n'
+             'buffer := []byte("fixed")\nreader.Read(buffer[:0])\nreader.ReadAt(buffer, -1)\n'
+             'db.Query(string(buffer))', False, False),
+            ('read-method-partial', 'db.Query(r.FormValue("prior")) // query\n'
+             'reader := strings.NewReader("fixed")\nbuffer := external()\nreader.Read(buffer)', True, True),
         )
         artifacts = packages.ROOT / 'test-suite' / 'artifacts'
         artifacts.mkdir(parents=True, exist_ok=True)
@@ -4726,18 +4983,43 @@ class ComputedFactoryChainTests(unittest.TestCase):
         actual = {(row['line'], row['rule']) for row in findings}
         self.assertEqual(actual, expected, findings)
 
+    def test_factory_chained_read_writes_destination_and_keeps_metadata_clean(self):
+        source = r"""
+            package app
+            import ("bufio"; "io"; "net/http"; "fmt")
+            func mkBufReader(r io.Reader) *bufio.Reader { return bufio.NewReader(r) }
+            func handler(req *http.Request) {
+                buf := make([]byte, 16)
+                n, err := mkBufReader(req.Body).Read(buf)
+                db.Query(string(buf))
+                fmt.Fprint(w, n, err)
+            }
+        """
+        findings = self.analyze(source)
+        expected = {(number, 'go.taint.sql')
+                    for number, line in enumerate(textwrap.dedent(source).splitlines(), 1)
+                    if 'db.Query(string(buf))' in line}
+        self.assertEqual({(row['line'], row['rule']) for row in findings}, expected, findings)
+
     def test_factory_chained_unsupported_reader_method_remains_incomplete(self):
         source = r"""
             package app
             import ("bufio"; "io"; "net/http")
             func mkBufReader(r io.Reader) *bufio.Reader { return bufio.NewReader(r) }
             func handler(req *http.Request) {
-                buf := make([]byte, 16)
-                _, _ = mkBufReader(req.Body).Read(buf)
+                _, _ = mkBufReader(req.Body).WriteTo(customWriter)
             }
         """
         with self.assertRaises(packages.taint_go.AnalysisLimit):
             self.analyze(source)
+
+    def test_factory_chained_delayed_destination_write_remains_incomplete(self):
+        for prefix in ('go', 'defer'):
+            with self.subTest(prefix=prefix), self.assertRaisesRegex(packages.taint_go.AnalysisLimit, 'reader'):
+                self.analyze('package app\nimport ("bufio"; "io"; "os")\n'
+                             'func makeReader(source io.Reader) *bufio.Reader { return bufio.NewReader(source) }\n'
+                             'func h() { buffer := make([]byte, 8); ' + prefix
+                             + ' makeReader(os.Stdin).Read(buffer) }')
 
     def test_compiled_go_witness_for_factory_chained_decoding_and_reading(self):
         handler_source = textwrap.dedent(r"""

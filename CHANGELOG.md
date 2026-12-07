@@ -10,6 +10,14 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Track proven native Python `itertools.batched` identities through captured
+  aliases and selected helper defaults. Preserve bounded lazy batches, shared
+  child cursors, clean tuple positions, short and strict batches, and caught
+  callback exceptions. Exact tuple-unpacking errors retain completed outer
+  stores while stopping later stores. Keep opaque sizes, unsupported storage,
+  changed backing, native overrides and raw-stdin retry behavior explicitly
+  partial, retaining earlier findings.
+
 - Follow native JavaScript `Object.assign` through saved and helper-returned
   callables, `.call()`, `.apply()` and `Reflect.apply()`. Preserve shallow aliases,
   ordered source writes, evaluated argument effects and nullish-target throws.

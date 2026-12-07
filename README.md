@@ -9,7 +9,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT%2BOpenAI%2FAnthropic%20Rider-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
-[![Version](https://img.shields.io/badge/version-5.5.237-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
+[![Version](https://img.shields.io/badge/version-5.5.238-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
 
 <div align="center">
 
@@ -2307,6 +2307,24 @@ Unproved callbacks, custom iteration or result-object protocols, third-party
 sanitizers returning string subclasses, `strict=True` and reflected native
 identities report incomplete analysis while retaining findings already reached.
 These boundaries do not certify unsupported pipelines as clean.
+
+### Python native iterator batches
+
+Python dataflow follows proven native `itertools.batched` calls and captured
+aliases through selected helpers, including supported literal defaults. Bounded
+inputs produce finite tuples whose tainted items, clean siblings and lengths
+stay distinct. Creating a batch iterator leaves callbacks deferred; aliases and
+adapters sharing a child iterator advance the same cursor.
+
+Supported consumption preserves short batches, `strict=True` size failures and
+caught callback exceptions. Exact tuple unpacking checks the width before stores
+at that level, preserves completed outer stores when nested unpacking fails,
+and stops subsequent stores on the error path.
+
+Opaque size producers, unsupported iterator storage, changed input backing,
+replaced native members and retries over raw stdin remain explicit
+incomplete-analysis boundaries. Earlier findings remain visible; partial
+analysis does not certify the remaining pipeline as clean.
 
 ### Python native iterator flattening
 

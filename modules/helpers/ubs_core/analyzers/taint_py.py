@@ -84,7 +84,8 @@ _STDIN_EAGER_PARSERS = frozenset({'json.load', 'tomllib.load'})
 _STDIN_CSV_PARSERS = frozenset({'csv.reader', 'csv.DictReader'})
 _ITERTOOLS_ADAPTERS = frozenset({'itertools.chain', 'itertools.chain.from_iterable',
                                'itertools.islice', 'itertools.starmap', 'itertools.compress',
-                               'itertools.takewhile', 'itertools.dropwhile', 'itertools.pairwise'})
+                               'itertools.takewhile', 'itertools.dropwhile', 'itertools.pairwise',
+                               'itertools.batched'})
 _STDIN_PARSER_CARRIERS = (_STDIN_EAGER_PARSERS | _STDIN_CSV_PARSERS | _STDIN_STREAMS
                           | _ITERTOOLS_ADAPTERS | {'itertools'}
                           | frozenset(_STDIN_READERS)
@@ -116,7 +117,8 @@ _SOURCE_MEMBERS = {'os': frozenset({'getenv', 'getenvb', 'environ', 'environb', 
                    'builtins': frozenset({'iter', 'list', 'tuple', 'next', 'zip', 'enumerate', 'filter', 'map', 'len', 'bytearray'}),
                    'json': frozenset({'load', 'loads', 'JSONDecoder', '_default_decoder'}),
                    'tomllib': frozenset({'load', 'loads'}),
-                   'itertools': frozenset({'chain', 'islice', 'starmap', 'compress', 'takewhile', 'dropwhile', 'pairwise'}),
+                   'itertools': frozenset({'chain', 'islice', 'starmap', 'compress', 'takewhile', 'dropwhile',
+                                          'pairwise', 'batched'}),
                    'itertools.chain': frozenset({'from_iterable'}),
                    **{stream: methods | {'__iter__', 'buffer', 'raw', 'readinto', 'readinto1'}
                       for stream, methods in _STDIN_METHODS.items()}}
@@ -733,6 +735,8 @@ class _ZipIterator:
     # pairwise retains a value independently of the shared child's progress.
     # A normal cell keeps its facts/aliases in the existing summary transport.
     previous: object = None
+    batch_size: int = 0
+    batch_strict: bool = False
 
 
 def _literal_choices(binding):
@@ -1338,6 +1342,7 @@ def _analysis_comparison_steps(a, b, evidence):
                 and a.native_kind == b.native_kind and a.exhaustible == b.exhaustible
                 and a.native_streams == b.native_streams and a.mapper_call is b.mapper_call
                 and a.slice_bounds == b.slice_bounds and a.previous == b.previous
+                and a.batch_size == b.batch_size and a.batch_strict == b.batch_strict
                 and (yield (a.inputs, b.inputs, evidence))
                 and (yield (a.mapper, b.mapper, evidence))
                 and (yield (a.rows, b.rows, evidence)))
@@ -5561,15 +5566,26 @@ class _Flow:
 
     def assign_captured(self, target, fact, binding, references, state):
         """Bind a captured native tuple without merging its independent slots."""
+        if not state.reachable:
+            return
         if isinstance(target, ast.Name):
             self.write_name(state, target.id, _advance(fact, target.id), binding, references)
             return
         if isinstance(target, (ast.Tuple, ast.List)):
             vectors = _binding_choices(binding)
-            if (vectors and all(isinstance(vector, _ArgumentVector) and
-                    len(vector.operands) == len(target.elts) and not any(
+            if (vectors and all(isinstance(vector, _ArgumentVector) and not any(
                         isinstance(value, _ArgumentExpansion) for value, _fact in vector.operands)
                     for vector in vectors) and not any(isinstance(item, ast.Starred) for item in target.elts)):
+                matching = tuple(vector for vector in vectors if len(vector.operands) == len(target.elts))
+                if len(matching) != len(vectors):
+                    # Exact native tuples fail unpacking before storing any
+                    # item at this level. Earlier outer assignments remain
+                    # visible when a nested unpack raises.
+                    self.pending.append(_Completion('raise', state.copy(), exception_type='ValueError'))
+                if not matching:
+                    state.reachable = False
+                    return
+                vectors = matching
                 for index, item in enumerate(target.elts):
                     self.engine.budget.spend(len(vectors))
                     choices = [vector.operands[index] for vector in vectors]
@@ -7025,6 +7041,131 @@ class _Flow:
                     yielded.append((branch, join_facts(previous.fact, fact), row))
         return yielded, _join_states(*exhausted)
 
+    def batched_value(self, node, state, target, inputs):
+        """Capture a bounded size and the actual lazy child cursor."""
+        if (isinstance(target, _BoundCallable) and target.producer_unproved
+                or not self.stdin_parser_stable(node, members={
+                    'batched', '__iter__', '__next__', '__index__', '__bool__', '__len__'})):
+            raise AnalysisLimit('native batched callable identity is unresolved; analysis is incomplete')
+        positions = self.call_positions(node, inputs.arguments, state)
+        names = ('iterable', 'n')
+        if (None in inputs.keywords or len(positions) > 2
+                or inputs.keywords.keys() - {'iterable', 'n', 'strict'}
+                or any(name in inputs.keywords for name in names[:len(positions)])
+                or any(isinstance(expression, (ast.Starred, _ArgumentExpansion))
+                       for expression, _fact, _binding, _refs in positions)):
+            raise AnalysisLimit('native batched call shape is unresolved; analysis is incomplete')
+        arguments = dict(zip(names, positions))
+        arguments.update((name, (expression, inputs.keywords[name],
+                                self.expression_bindings.get(expression, expression),
+                                self.expression_references.get(expression, NO_REFERENCES)))
+                         for name, expression in inputs.keyword_nodes.items())
+        if not {'iterable', 'n'} <= arguments.keys():
+            raise AnalysisLimit('native batched call shape is unresolved; analysis is incomplete')
+        symbolic = set()
+        for _expression, fact, binding, _references in arguments.values():
+            self.require_value(binding)
+            choices = _binding_choices(binding)
+            if not choices:
+                return CLEAN
+            symbolic.update(value.parameter for value in choices if isinstance(value, _SymbolicValue))
+            if binding is None:
+                symbolic.update(trace.parameter for trace in fact if trace.parameter in self.zip_parameters)
+        if symbolic:
+            self.zip_parameters.update(symbolic)
+            return join_facts(*inputs.arguments, *inputs.keywords.values())
+
+        expression, _fact, size_binding, references = arguments['n']
+        size_error = None
+        if references & state.mutated:
+            raise AnalysisLimit('native batched size identity is unresolved; analysis is incomplete')
+        if (isinstance(expression, ast.UnaryOp) and isinstance(expression.op, (ast.UAdd, ast.USub))
+                and isinstance(expression.operand, ast.Constant)
+                and type(expression.operand.value) in {int, bool}):
+            size = int(expression.operand.value)
+            size = -size if isinstance(expression.op, ast.USub) else size
+        elif isinstance(size_binding, ast.Constant) and type(size_binding.value) in {int, bool}:
+            size = int(size_binding.value)
+        elif self.materialized_generator_binding(size_binding, references, state):
+            size_error, size = 'TypeError', 0
+        else:
+            raise AnalysisLimit('native batched size protocol is unresolved; analysis is incomplete')
+        strict = False
+        if 'strict' in arguments:
+            _expression, _fact, strict_binding, references = arguments['strict']
+            if references & state.mutated:
+                raise AnalysisLimit('native batched strictness identity is unresolved; analysis is incomplete')
+            if isinstance(strict_binding, _LiteralString) and strict_binding.format_safe:
+                strict = bool(strict_binding.value)
+            elif (isinstance(strict_binding, ast.Constant) and type(strict_binding.value)
+                  in {str, bytes, int, float, complex, bool, type(None)}):
+                strict = bool(strict_binding.value)
+            else:
+                raise AnalysisLimit('native batched strictness protocol is unresolved; analysis is incomplete')
+        # Even an invalid bound must not discard an unknown owned producer:
+        # all arguments were evaluated before native argument validation.
+        child = self.itertools_input(state, arguments['iterable'])
+        if size_error is None:
+            size_error = ('OverflowError' if size > sys.maxsize or size < -sys.maxsize - 1
+                          else 'ValueError' if size < 1 else None)
+        if size_error is not None:
+            self.pending.append(_Completion('raise', state.copy(), exception_type=size_error))
+            state.reachable = False
+            return CLEAN
+        if size > min(_MAX_VECTOR_CONTEXT, self.comprehension_budget):
+            raise AnalysisLimit('native batched size exceeds the bounded model; analysis is incomplete')
+        # A short nonstrict batch does not exhaust batched itself. A raw
+        # stream can resume, so retrying its observed EOF needs fresh proof.
+        # Fixed native child cursors retain their own exact EOF contracts.
+        if child.native_kind == 'items' and child.repeating:
+            child = replace(child, native_kind='batched-input')
+        # Callback-backed children may raise StopIteration after a partial
+        # batch and then resume. Their output bound therefore cannot be
+        # divided by n: every later child value may start another short batch.
+        count = 1 if child.repeating else len(child.rows)
+        self.engine.budget.spend(count)
+        return self.install_zip_iterator(node, state, _ZipIterator(
+            (None,) * count, None, child.references, repeating=child.repeating,
+            exhaustible=child.exhaustible, native_kind='batched', inputs=(child,),
+            batch_size=size, batch_strict=strict))
+
+    def batched_step(self, state, iterator, phases):
+        """Pull up to n values, retaining short-batch and exception effects."""
+        pending = [(state.copy(), phase.index, ()) for phase in phases]
+        yielded, exhausted = [], []
+        while pending:
+            current, phase, values = pending.pop()
+            self.engine.budget.spend(1 + len(values))
+            if phase < 0:
+                exhausted.append(current)
+                continue
+            # Reentrant callbacks must not use the outer batch's stale state.
+            current.put_cell(iterator.cursor, _CellContents(binding=None), written=True)
+            before = len(self.pending)
+            rows, ended = self.zip_step(current, iterator.inputs[0])
+            for completion in self.pending[before:]:
+                completion.state.put_cell(iterator.cursor, _CellContents(binding=_ZipCursor(-1)), written=True)
+            if ended is not None:
+                if not values or iterator.batch_strict:
+                    ended.put_cell(iterator.cursor, _CellContents(binding=_ZipCursor(-1)), written=True)
+                    if values:
+                        self.pending.append(_Completion('raise', ended, exception_type='ValueError'))
+                    else:
+                        exhausted.append(ended)
+                else:
+                    ended.put_cell(iterator.cursor, _CellContents(binding=_ZipCursor(0)), written=True)
+                    yielded.append((ended, join_facts(*(fact for _binding, fact in values)),
+                                    _ArgumentVector(values)))
+            for branch, fact, binding in rows:
+                accumulated = (*values, (binding, fact))
+                branch.put_cell(iterator.cursor, _CellContents(binding=_ZipCursor(0)), written=True)
+                if len(accumulated) == iterator.batch_size:
+                    yielded.append((branch, join_facts(*(fact for _binding, fact in accumulated)),
+                                    _ArgumentVector(accumulated)))
+                else:
+                    pending.append((branch, 0, accumulated))
+        return yielded, _join_states(*exhausted)
+
     def itertools_value(self, node, state, target, name, inputs):
         """Bounded native chain/islice, preserving lazy input ownership."""
         if (isinstance(target, _BoundCallable) and target.producer_unproved
@@ -7258,6 +7399,8 @@ class _Flow:
             return self.itertools_step(state, iterator, phases)
         if iterator.native_kind == 'pairwise':
             return self.pairwise_step(state, iterator, phases)
+        if iterator.native_kind == 'batched':
+            return self.batched_step(state, iterator, phases)
         if iterator.native_kind == 'compress':
             return self.compress_step(state, iterator)
         if iterator.native_kind in {'takewhile', 'dropwhile'}:
@@ -7302,7 +7445,8 @@ class _Flow:
                 yielded.extend(mapped)
                 exhausted.append(stopped)
                 continue
-            value = row.operands[0][0] if iterator.native_kind in {'filter', 'items', 'compress-input', 'while-input'} else row
+            value = row.operands[0][0] if iterator.native_kind in {
+                'filter', 'items', 'compress-input', 'while-input', 'batched-input'} else row
             yielded.append((branch, join_facts(*(fact for _value, fact in row.operands)), value))
         return yielded, _join_states(*exhausted)
 
@@ -7329,9 +7473,9 @@ class _Flow:
         return join_facts(*facts)
 
     def zip_materialize(self, node, state, iterators):
-        if any(iterator.native_kind in {'map', 'starmap', 'chain', 'islice', 'compress', 'takewhile', 'dropwhile', 'pairwise'} or iterator.native_kind == 'filter' and not iterator.repeating
+        if any(iterator.native_kind in {'map', 'starmap', 'chain', 'islice', 'compress', 'takewhile', 'dropwhile', 'pairwise', 'batched'} or iterator.native_kind == 'filter' and not iterator.repeating
                for iterator in iterators):
-            if not all(iterator.native_kind in {'map', 'starmap', 'chain', 'islice', 'compress', 'takewhile', 'dropwhile', 'pairwise'} or iterator.native_kind == 'filter' and not iterator.repeating
+            if not all(iterator.native_kind in {'map', 'starmap', 'chain', 'islice', 'compress', 'takewhile', 'dropwhile', 'pairwise', 'batched'} or iterator.native_kind == 'filter' and not iterator.repeating
                        for iterator in iterators):
                 raise AnalysisLimit('native map materialization alternatives are unresolved; analysis is incomplete')
             return self.map_materialize(node, state, iterators)
@@ -7503,6 +7647,8 @@ class _Flow:
             return self.compress_value(node, state, target, inputs)
         if native and name == 'itertools.pairwise':
             return self.pairwise_value(node, state, target, inputs)
+        if native and name == 'itertools.batched':
+            return self.batched_value(node, state, target, inputs)
         if native and name in {'itertools.takewhile', 'itertools.dropwhile'}:
             return self.while_value(node, state, target, name, inputs)
         if native and name in _ITERTOOLS_ADAPTERS:
@@ -8079,7 +8225,8 @@ class _Flow:
         This separate proof covers its whole producer frame, including every
         supplied argument, instead of treating a native return as ownership.
         """
-        function = target.function if isinstance(target, _FunctionValue) else target
+        captured_defaults = target if isinstance(target, _FunctionValue) else None
+        function = captured_defaults.function if captured_defaults is not None else target
         if (not isinstance(function, ast.FunctionDef) or self.engine.owner(function) is not self.engine
                 or function.decorator_list or function.returns is not None
                 or function in self.engine.generators or self.engine.closures.get(function)
@@ -8087,8 +8234,10 @@ class _Flow:
             return False
         signature = function.args
         positional = [*signature.posonlyargs, *signature.args]
-        if (signature.vararg or signature.kwarg or signature.defaults
-                or any(value is not None for value in signature.kw_defaults)
+        defaults = (*signature.defaults, *(value for value in signature.kw_defaults if value is not None))
+        if (signature.vararg or signature.kwarg
+                or any(not isinstance(value, ast.Constant) or type(value.value)
+                       not in {str, bytes, int, float, complex, bool, type(None)} for value in defaults)
                 or any(argument.annotation is not None for argument in (*positional, *signature.kwonlyargs))
                 or len(node.args) > len(positional)
                 or any(isinstance(value, ast.Starred) for value in node.args)):
@@ -8100,6 +8249,17 @@ class _Flow:
             if keyword.arg not in accepted or keyword.arg in values:
                 return False
             values[keyword.arg] = self.expression_bindings.get(keyword.value, keyword.value)
+        default_values = (dict(captured_defaults.values) if captured_defaults is not None
+                          else self.definition_table('default_bindings', function))
+        default_refs = (dict(captured_defaults.references) if captured_defaults is not None
+                        else self.definition_table('default_references', function))
+        # Literal defaults cannot own teardown callbacks. Still use this
+        # function creation's evaluated bindings and verify every default,
+        # including ones overridden by the caller, before proving its frame.
+        for name, value in default_values.items():
+            if not self.materialized_generator_binding(value, default_refs.get(name, NO_REFERENCES), state):
+                return False
+            values.setdefault(name, value)
         if set(values) != {argument.arg for argument in (*positional, *signature.kwonlyargs)}:
             return False
 
@@ -8126,7 +8286,7 @@ class _Flow:
                 if expression.id in values:
                     return values[expression.id]
                 contents = self.global_contents(expression.id, state)
-                if (contents.binding is None and expression.id in {'iter', 'zip', 'enumerate', 'filter', 'map', 'str', 'builtins'}
+                if (contents.binding is None and expression.id in {'iter', 'zip', 'enumerate', 'filter', 'map', 'str', 'input', 'builtins'}
                         and expression.id not in self.engine.globals.bindings
                         and expression.id not in state.bindings
                         and '@global:' + expression.id not in state.bindings):
@@ -8150,6 +8310,16 @@ class _Flow:
             if isinstance(expression, (ast.Tuple, ast.List)):
                 return all(inert(value) for value in expression.elts)
             if isinstance(expression, ast.Call):
+                if identity(expression.func) in {'input', 'builtins.input'}:
+                    # The summary already carries this eager read's effects
+                    # and exceptional completion. A no-argument native input
+                    # owns only its exact string; opaque prompts or escaped
+                    # source namespaces cannot acquire that frame proof.
+                    return (not expression.args and not expression.keywords
+                            and not any(engine.native_text_source_escapes & {'input', 'builtins', 'sys'}
+                                        for engine in self.engine.generator_peers)
+                            and (self.generator_builtins_stable()
+                                 or self.stdin_parser_stable(expression, members={'input'})))
                 # The ordinary summary has already proved each native
                 # constructor. Nested lazy adapters retain inputs without
                 # executing their callbacks or releasing an opaque frame.
@@ -11059,7 +11229,7 @@ class _Flow:
                     or isinstance(value, _BoundCallable) and isinstance(value.receiver_binding, _ZipIterator)
                     for value in _binding_choices(summary.returned_binding))
                 if not format_frame_inert and (csv_return or stdin_iterator_return or zip_return):
-                    format_frame_inert = self.csv_parser_factory(node, target, state)
+                    format_frame_inert = self.csv_parser_factory(node, captured_defaults or target, state)
                 if not format_frame_inert and all(
                         value in _STDIN_PARSER_CARRIERS if isinstance(value, str)
                         else isinstance(value, _BoundCallable) and value.namespace_proven
@@ -12390,7 +12560,7 @@ class _Flow:
                 and isinstance(first.target, ast.Name) and isinstance(node.elt, ast.Name)
                 and node.elt.id == first.target.id and choices
                 and all(isinstance(value, _ZipIterator)
-                        and value.native_kind in {'filter', 'takewhile', 'dropwhile', 'pairwise'}
+                        and value.native_kind in {'filter', 'takewhile', 'dropwhile', 'pairwise', 'batched'}
                         and not value.repeating for value in choices)):
             # Preserve the native elements' individual positions, including
             # pair tuples. The iteration target never escapes the local scope.
@@ -14531,6 +14701,12 @@ class _Analysis:
                 gname = name[8:]
                 if (direct_globals is not None and gname not in direct_globals
                         and (owner.tree, gname) not in capture_globals):
+                    continue
+                if ((gname in owner.locals[function] or gname in owner.closures[function])
+                        and (owner.tree, gname) not in capture_globals):
+                    # A same-spelled local does not read the module slot.
+                    # Namespace access and indirect helper reads request the
+                    # actual slot through call_summary's capture fixed point.
                     continue
                 # A caller may replace a global callable or class method and
                 # restore it later. The module's final binding cannot certify

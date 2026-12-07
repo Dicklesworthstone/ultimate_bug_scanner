@@ -2891,6 +2891,331 @@ print(json.dumps([first,skipped,second,seen]))
                           ['fixed', 'source', 'skip', 'tail', 'error']])
 
 
+class BatchedIteratorTests(SourceTest):
+    def test_stdin_batch_slots_reach_each_sink_domain(self):
+        for stream in ('sys.stdin', 'sys.__stdin__', 'sys.stdin.buffer', 'sys.stdin.buffer.raw'):
+            for index in (0, 1):
+                for sink, rule in (('eval(value)', 'eval'), ('os.system(value)', 'command'),
+                                   ('cursor.execute(value)', 'sql'), ('HttpResponse(value)', 'xss'),
+                                   ('requests.get(value)', 'ssrf')):
+                    with self.subTest(stream=stream, index=index, rule=rule):
+                        findings = self.assert_rules('import itertools,sys,os,requests\n'
+                            f'value=next(itertools.batched({stream},2))[{index}]\n{sink}\n', rule)
+                        self.assertEqual([(row['line'], row['col']) for row in findings], [(3, 1)])
+
+    def test_positions_short_batches_and_shared_child_aliases(self):
+        findings = self.assert_rules('''
+            import itertools
+            child=itertools.chain(('fixed',input(),'skipped','tail','end',input()))
+            rows=itertools.batched(child,2)
+            alias=rows
+            first=next(alias)
+            next(child)
+            second=next(rows)
+            last=next(alias)
+            empty=next(rows,('fixed',))
+            cursor.execute(first[0])
+            cursor.execute(first[1])
+            cursor.execute(second[0])
+            cursor.execute(second[1])
+            cursor.execute(last[0])
+            cursor.execute(empty[0])
+        ''', 'sql', 'sql')
+        self.assertEqual([row['line'] for row in findings], [11, 14])
+
+    def test_empty_fixed_unused_and_bound_parameter_controls(self):
+        for values in ('()', '("fixed","tail")', '"abc"', 'b"abc"'):
+            with self.subTest(values=values):
+                self.assert_rules(f'import itertools\nrows=itertools.batched({values},2)\n'
+                                  'batch=next(rows,("fixed",))\ncursor.execute(batch[0])\n')
+        self.assert_rules('import itertools,sys\nrows=itertools.batched(sys.stdin,2)\n'
+                          'cursor.execute("fixed")\n')
+        self.assert_rules('import itertools,sys\n'
+                          'cursor.execute("SELECT ?",(next(itertools.batched(sys.stdin,2))[0],))\n')
+
+    def test_size_and_strictness_preserve_native_errors(self):
+        for size, exception in (('0', 'ValueError'), ('-1', 'ValueError'), ('False', 'ValueError'),
+                                ('1.5', 'TypeError'), ('None', 'TypeError'), ('"2"', 'TypeError'),
+                                ('100000000000000000000000000000', 'OverflowError')):
+            with self.subTest(size=size):
+                self.assert_rules('import itertools\ntry:\n'
+                    f' rows=itertools.batched((input(),),{size})\n cursor.execute(input())\n'
+                    f'except {exception}:\n pass\n')
+        self.assert_rules('import itertools\nrows=itertools.batched((input(),),True)\n'
+                          'cursor.execute(next(rows)[0])\n', 'sql')
+
+    def test_keyword_arguments_and_captured_native_identities(self):
+        for call in ('itertools.batched(iterable=sys.stdin,n=2)',
+                     'itertools.batched(sys.stdin,n=2)',
+                     'itertools.batched(sys.stdin,2,strict=False)',
+                     'itertools.batched(sys.stdin,2,strict="yes")'):
+            with self.subTest(call=call):
+                self.assert_rules('import itertools,sys\ncursor.execute(next(' + call + ')[0])\n', 'sql')
+        self.assert_rules('import sys\nfrom itertools import batched as groups\n'
+            'saved=groups\ngroups=None\nrows=saved(sys.stdin,2)\n'
+            'read=rows.__next__\nrows=None\ncursor.execute(read()[0])\n', 'sql')
+
+    def test_selected_helpers_keep_sizes_input_identity_and_progress(self):
+        for body in (
+            'def groups(values):\n return itertools.batched(values,2)\n'
+            'cursor.execute(next(groups(sys.stdin))[1])\n',
+            'def groups(values,size,strict=False):\n return itertools.batched(values,size,strict=strict)\n'
+            'rows=groups(("fixed","tail",input()),2)\nnext(rows)\ncursor.execute(next(rows)[0])\n',
+            'def constructor():\n return itertools.batched\n'
+            'cursor.execute(next(constructor()(sys.stdin,2))[0])\n',
+        ):
+            with self.subTest(body=body):
+                self.assert_rules('import itertools,sys\n' + body, 'sql')
+
+    def test_shared_factory_keeps_batch_sizes_and_strict_modes_distinct(self):
+        prefix = ('import itertools\ndef groups(size,strict):\n'
+                  ' return itertools.batched(("fixed",input(),"tail"),size,strict=strict)\n')
+        constructors = ('one=groups(1,False)\n', 'two=groups(2,False)\n',
+                        'three=groups(3,True)\n', 'strict=groups(2,True)\n')
+        body = ('first=next(one)\nsecond=next(one)\npair=next(two)\nshort=next(two)\n'
+                'triple=next(three)\nnext(strict)\ntry:\n next(strict)\n'
+                ' cursor.execute(input())\nexcept ValueError:\n pass\n'
+                'cursor.execute(first[0])\ncursor.execute(second[0])\n'
+                'cursor.execute(pair[0])\ncursor.execute(pair[1])\n'
+                'cursor.execute(short[0])\ncursor.execute(triple[0])\n'
+                'cursor.execute(triple[1])\ncursor.execute(triple[2])\n'
+                'cursor.execute(next(strict,("fixed",))[0])\n')
+        for setup in (constructors, tuple(reversed(constructors))):
+            with self.subTest(setup=setup):
+                self.assert_rules(prefix + ''.join(setup) + body, 'sql', 'sql', 'sql')
+
+    def test_shadowed_global_iterator_still_requires_proof_when_explicitly_read(self):
+        for helper, call in (
+            ('def read(strict):\n return next(globals()["strict"])[0]\n', 'read(False)'),
+            ('def consume():\n return next(strict)[0]\n'
+             'def read(strict):\n return consume()\n', 'read(False)'),
+            ('def read():\n global strict\n return next(strict)[0]\n', 'read()'),
+        ):
+            with self.subTest(helper=helper), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan('import itertools\nstrict=itertools.batched((input(),),1)\n'
+                          + helper + f'cursor.execute({call})\n')
+
+    def test_factory_input_proof_keeps_escaped_sources_and_owned_prompts_incomplete(self):
+        for setup, source in (
+            ('import builtins\nconfigure(builtins)\n', 'input()'),
+            ('source=input\nconfigure(source)\n', 'source()'),
+            ('import sys\nconfigure(sys)\n', 'input()'),
+            ('def input():\n return opaque()\n', 'input()'),
+            ('', 'input(opaque())'),
+        ):
+            with self.subTest(setup=setup, source=source), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan('import itertools\n' + setup
+                    + f'def groups(size):\n return itertools.batched(("fixed",{source}),size)\n'
+                    + 'cursor.execute(next(groups(2))[1])\n')
+
+    def test_strict_short_batch_raises_without_yielding_its_payload(self):
+        findings = self.assert_rules('''
+            import itertools
+            rows=itertools.batched(('fixed',input(),'tail'),2,strict=True)
+            first=next(rows)
+            try:
+                next(rows)
+                cursor.execute(input())
+            except ValueError:
+                pass
+            cursor.execute(first[0])
+            cursor.execute(first[1])
+            cursor.execute(next(rows,('fixed',))[0])
+        ''', 'sql')
+        self.assertEqual([row['line'] for row in findings], [10])
+        self.assert_rules('import itertools\ntry:\n'
+            ' rows=itertools.batched((input(),),2,strict=True)\n next(rows)\n'
+            ' cursor.execute(input())\nexcept ValueError:\n pass\n')
+
+    def test_callbacks_are_lazy_and_short_batches_keep_consumed_effects(self):
+        findings = self.assert_rules('''
+            import itertools
+            value='fixed'
+            def remember(row):
+                global value
+                value=row
+                return row
+            rows=itertools.batched(map(remember,('fixed',input(),'tail')),2)
+            before=value
+            first=next(rows)
+            middle=value
+            second=next(rows)
+            after=value
+            cursor.execute(before)
+            cursor.execute(middle)
+            cursor.execute(after)
+        ''', 'sql')
+        self.assertEqual([row['line'] for row in findings], [14])
+
+    def test_short_stop_iteration_retries_child_but_empty_and_other_errors_stop(self):
+        prefix = ('import itertools\nvalue="fixed"\ndef read(row):\n'
+                  ' global value\n value=row\n if row=="stop":\n  raise StopIteration\n return row\n')
+        self.assert_rules(prefix + 'rows=itertools.batched(map(read,(input(),"stop",input())),2)\n'
+                          'first=next(rows)\nsecond=next(rows)\n'
+                          'cursor.execute(first[0])\ncursor.execute(second[0])\n', 'sql', 'sql')
+        self.assert_rules(prefix + 'rows=itertools.batched(map(read,("stop",input())),2)\n'
+                          'next(rows,("fixed",))\ncursor.execute(next(rows,("fixed",))[0])\n')
+        for exception, raised in (('ValueError', 'ValueError()'), ('StopIteration', 'StopIteration')):
+            with self.subTest(exception=exception):
+                self.assert_rules('import itertools\nvalue="fixed"\ndef stop(row):\n'
+                    f' global value\n value=row\n raise {raised}\n'
+                    'rows=itertools.batched(map(stop,(input(),"tail")),2)\n'
+                    f'try:\n next(rows)\nexcept {exception}:\n pass\n'
+                    'first=value\nvalue="fixed"\nnext(rows,("fixed",))\n'
+                    'cursor.execute(first)\ncursor.execute(value)\n', 'sql')
+
+    def test_repeated_short_callback_batches_do_not_exhaust_the_row_bound(self):
+        for consumer in ('list(rows)', 'tuple(rows)', '[batch for batch in rows]'):
+            with self.subTest(consumer=consumer):
+                self.assert_rules('import itertools\ndef read(row):\n'
+                    ' if row=="stop":\n  raise StopIteration\n return row\n'
+                    'rows=itertools.batched(map(read,(input(),"stop",input(),"stop",input())),3)\n'
+                    f'batches={consumer}\ncursor.execute(batches[0][0])\n'
+                    'cursor.execute(batches[1][0])\ncursor.execute(batches[2][0])\n', 'sql', 'sql', 'sql')
+
+    def test_materialization_comprehensions_and_loop_unpacking_keep_values(self):
+        for consumer in ('list(rows)', 'tuple(rows)', '[batch for batch in rows]'):
+            with self.subTest(consumer=consumer):
+                self.assert_rules('import itertools\nrows=itertools.batched(("fixed",input(),"tail"),2)\n'
+                    f'batches={consumer}\ncursor.execute(batches[0][0])\n'
+                    'cursor.execute(batches[0][1])\ncursor.execute(batches[1][0])\n', 'sql')
+        for strict in ('', ',strict=True'):
+            with self.subTest(strict=strict):
+                self.assert_rules('import itertools,sys\n'
+                    f'for left,right in itertools.batched(sys.stdin,2{strict}):\n'
+                    ' cursor.execute(left)\n cursor.execute(right)\n', 'sql', 'sql')
+
+    def test_short_batch_unpacking_keeps_value_error_and_completed_outer_stores(self):
+        for values in ('(input(),)', '(input(),"fixed","tail")'):
+            with self.subTest(values=values):
+                self.assert_rules('import itertools\nleft="fixed"\ntry:\n'
+                    f' left,right=next(itertools.batched({values},3))\n'
+                    ' cursor.execute(input())\nexcept ValueError:\n cursor.execute(left)\n')
+        self.assert_rules('import itertools\nleft=right="fixed"\ntry:\n'
+            ' (left,),(middle,right)=next(itertools.batched(itertools.batched((input(),"fixed"),1),2))\n'
+            ' cursor.execute(input())\nexcept ValueError:\n'
+            ' cursor.execute(left)\n cursor.execute(right)\n', 'sql')
+        self.assert_rules('import itertools,sys\ntry:\n'
+            ' for left,right in itertools.batched(sys.stdin,2):\n'
+            '  cursor.execute(left)\n  cursor.execute(right)\n'
+            'except ValueError:\n cursor.execute(input())\n', 'sql', 'sql', 'sql')
+
+    def test_sanitizers_keep_distinct_sink_domains(self):
+        self.assert_rules('import itertools,html\n'
+            'batch=next(itertools.batched((html.escape(input()),"fixed"),2))\n'
+            'HttpResponse(batch[0])\ncursor.execute(batch[0])\n', 'sql')
+        self.assert_rules('import itertools,shlex,os\n'
+            'batch=next(itertools.batched(("fixed",shlex.quote(input())),2))\n'
+            'os.system("echo "+batch[1])\ncursor.execute(batch[1])\n', 'sql')
+
+    def test_shadowed_and_relative_constructors_do_not_acquire_native_identity(self):
+        for imported in ('from application.itertools import batched', 'from .itertools import batched'):
+            with self.subTest(imported=imported):
+                self.assert_rules(imported + '\nimport sys\ncursor.execute(next(batched(sys.stdin,2))[0])\n')
+        self.assert_rules('import sys\nfrom itertools import batched\n'
+            'def batched(stream,size):\n return (("fixed",),)\n'
+            'cursor.execute(batched(sys.stdin,2)[0][0])\n')
+
+    def test_unknown_protocols_mutation_and_escape_remain_explicit(self):
+        for body in (
+            'rows=itertools.batched(unknown(),2)\nnext(rows)',
+            'rows=itertools.batched(sys.stdin,unknown())\nnext(rows)',
+            'rows=itertools.batched(sys.stdin,2,strict=unknown())\nnext(rows)',
+            'rows=itertools.batched((input(),("fixed",)),2)\nnext(rows)',
+            'items=["fixed","tail"]\nrows=itertools.batched(items,2)\nitems[0]=input()\nnext(rows)',
+            'itertools.batched=other\nnext(itertools.batched(sys.stdin,2))',
+            'rows=itertools.batched(sys.stdin,2)\nopaque(rows)\nnext(rows)',
+            'rows=itertools.batched(sys.stdin,1000000)\nnext(rows)',
+            'def groups(values,owned=unknown()):\n return itertools.batched(values,2)\n'
+            'rows=groups(sys.stdin)\nnext(rows)',
+        ):
+            with self.subTest(body=body), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan('import itertools,sys\n' + body + '\n')
+        engine = taint_py._Analysis(ast.parse('import itertools\ncursor.execute(input())\n'
+                                            'rows=itertools.batched(unknown(),2)\n'))
+        with self.assertRaises(taint_py.AnalysisLimit) as caught:
+            engine.analyze()
+        self.assertEqual([(key[0], key[1], key[2]) for key in caught.exception.effects], [('sql', 2, 1)])
+
+    def test_native_batched_witness_keeps_laziness_short_retry_and_error_eof(self):
+        source = '''
+import io,itertools,json
+seen=[]
+order=[]
+class Input:
+    def __iter__(self):
+        order.append('iter')
+        return iter(())
+class Size:
+    def __index__(self):
+        order.append('index')
+        return 0
+class Strict:
+    def __bool__(self):
+        order.append('bool')
+        return False
+try:
+    itertools.batched(Input(),Size(),strict=Strict())
+except ValueError:
+    pass
+else:
+    raise AssertionError('zero batch size must raise')
+assert order == ['index','bool']
+def remember(value):
+    seen.append(value)
+    return value
+child=map(remember,('fixed','source','skip','tail','end'))
+rows=itertools.batched(child,2)
+assert seen == []
+first=next(rows)
+skipped=next(child)
+second=next(rows)
+assert next(rows,None) is None
+stream=io.StringIO('source\\n')
+short=itertools.batched(stream,2)
+partial=next(short)
+stream.seek(0)
+resumed=next(short)
+assert next(short,None) is None
+stream.seek(0)
+assert next(short,None) is None
+strict=itertools.batched(('short',),2,strict=True)
+try:
+    next(strict)
+except ValueError:
+    pass
+else:
+    raise AssertionError('strict short batch must raise')
+assert next(strict,None) is None
+left=right='fixed'
+try:
+    left,right=next(itertools.batched(('source',),2))
+except ValueError:
+    pass
+assert (left,right) == ('fixed','fixed')
+try:
+    (left,),(middle,right)=next(itertools.batched(itertools.batched(('source','fixed'),1),2))
+except ValueError:
+    pass
+assert (left,right) == ('source','fixed')
+def stop(value):
+    seen.append(value)
+    raise ValueError
+failed=itertools.batched(map(stop,('error','never')),2)
+try:
+    next(failed)
+except ValueError:
+    pass
+assert next(failed,None) is None
+print(json.dumps([first,skipped,second,partial,resumed,seen]))
+'''
+        result = subprocess.run([sys.executable, '-c', source], capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        self.assertEqual(json.loads(result.stdout),
+                         [['fixed', 'source'], 'skip', ['tail', 'end'], ['source\n'], ['source\n'],
+                          ['fixed', 'source', 'skip', 'tail', 'end', 'error']])
+
+
 class StarMappedIteratorTests(SourceTest):
     def test_unpacked_stdin_rows_reach_each_sink_domain(self):
         for sink, rule in (('eval(value)', 'eval'), ('os.system(value)', 'command'),
@@ -4691,6 +5016,66 @@ class RunnerIntegrationTests(unittest.TestCase):
                     expected=[(2, 1)], partial=True, cache=True, partial_label='pairwise')
                 self.assertEqual(set((scratch / 'cache').glob('*/files/**/*.json')), entries,
                                  'An incomplete pairwise scan must not enter the completed cache')
+
+    def test_batched_module_and_runner_keep_sites_selection_and_partial_findings(self):
+        cases = (
+            ('unsafe', 'import itertools,sys\nrows=itertools.batched(sys.stdin,2)\n'
+             'batch=next(rows)\ncursor.execute(batch[0])\ncursor.execute(batch[1])\n',
+             [(4, 1), (5, 1)], False),
+            ('clean', 'import itertools,sys\n'
+             'cursor.execute(next(itertools.batched(("SELECT 1","SELECT 2"),2))[0])\n'
+             'cursor.execute("SELECT ?",(next(itertools.batched(sys.stdin,2))[1],))\n', [], False),
+            ('helper', 'import itertools\ndef groups(values):\n'
+             ' return itertools.batched(values,2)\nrows=groups(("fixed","tail",input()))\n'
+             'next(rows)\ncursor.execute(next(rows)[0])\n', [(6, 1)], False),
+            ('strict', 'import itertools\nrows=itertools.batched((input(),),2,strict=True)\n'
+             'try:\n next(rows)\n cursor.execute(input())\nexcept ValueError:\n pass\n', [], False),
+            ('partial', 'import itertools\ncursor.execute(input())\n'
+             'rows=itertools.batched(opaque,2)\n', [(2, 1)], True),
+        )
+        artifacts = ROOT / 'test-suite/artifacts/python-batched-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='formats-', dir=artifacts))
+        for name, source, expected, partial in cases:
+            project = scratch / name
+            project.mkdir()
+            target = project / 'view.py'
+            target.write_text(source, encoding='utf-8')
+            (project / 'unselected.py').write_text('cursor.execute(input())\n', encoding='utf-8')
+            for meta in (False, True):
+                for output in ('json', 'sarif'):
+                    with self.subTest(case=name, meta=meta, output=output):
+                        self.zip_public_report(target, project / f'{meta}-{output}', meta=meta,
+                            output=output, expected=expected, partial=partial, partial_label='batched')
+
+    def test_batched_cache_edits_suppression_and_partial_nonreuse(self):
+        artifacts = ROOT / 'test-suite/artifacts/python-batched-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='cache-', dir=artifacts))
+        target = scratch / 'view.py'
+        prefix = 'import itertools,sys\nrows=itertools.batched(sys.stdin,2)\n'
+        unsafe = prefix + 'cursor.execute(next(rows)[1])\n'
+        clean = ('import itertools\nrows=itertools.batched(("SELECT 1","SELECT 2"),2)\n'
+                 'cursor.execute(next(rows)[1])\n')
+        suppressed = prefix + 'cursor.execute(next(rows)[1])  # ubs:ignore[python.taint.sql]\n'
+        for index, (source, expected, hits) in enumerate((
+                (unsafe, [(3, 1)], 0), (unsafe, [(3, 1)], 1),
+                (clean, [], 0), (suppressed, [], 0))):
+            with self.subTest(index=index):
+                target.write_text(source, encoding='utf-8')
+                report = self.zip_public_report(target, scratch / f'cache-{index}', meta=True,
+                    output='json', expected=expected, cache=True, partial_label='batched')
+                self.assertEqual(report['profile']['cache_hits'], hits, report)
+        entries = set((scratch / 'cache').glob('*/files/**/*.json'))
+        self.assertTrue(entries, 'Completed native batched scans must create reusable cache entries')
+        target.write_text('import itertools\ncursor.execute(input())\nrows=itertools.batched(opaque,2)\n',
+                          encoding='utf-8')
+        for index in range(2):
+            with self.subTest(partial=index):
+                self.zip_public_report(target, scratch / f'partial-{index}', meta=True, output='json',
+                    expected=[(2, 1)], partial=True, cache=True, partial_label='batched')
+                self.assertEqual(set((scratch / 'cache').glob('*/files/**/*.json')), entries,
+                                 'An incomplete batched scan must not enter the completed cache')
 
     def test_starmap_module_and_runner_keep_sites_selection_and_partial_findings(self):
         cases = (

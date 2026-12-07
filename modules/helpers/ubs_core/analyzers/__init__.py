@@ -44,20 +44,40 @@ _LANGUAGE_MODULES = {
 _MODULE_LANGUAGE = {module: lang for lang, modules in _LANGUAGE_MODULES.items() for module in modules}
 
 
-def load(lang: str | None = None) -> None:
+def load(lang: str | None = None, *, errors: list[str] | None = None) -> None:
     """Discover all analyzers, or defer known modules exclusive to other languages.
 
-    Imports retain their normal dependency resolution and errors. In particular,
-    a selected analyzer can import helpers from any otherwise deferred module.
+    Imports retain their normal dependency resolution. A caller collecting
+    errors can continue with healthy siblings; strict queries still raise.
+    A selected analyzer can import helpers from any otherwise deferred module.
     """
-    # Kotlin's JVM adapters import Java traversal and SQL helpers. Discover Java
-    # in its normal order first so a later complete query retains that order.
+    from ubs_core.registry import _discard_failed_registrations
+
+    # Importlib already serializes each module. A discovery lock held across
+    # import_module would invert that lock order when another thread imports
+    # an analyzer directly and its module body reenters the registry.
+    _discard_failed_registrations()
+    # Kotlin's JVM adapters import Java traversal and SQL helpers. Discover
+    # Java in its normal order so a complete query retains that order.
     if lang == "kotlin":
-        load("java")
+        load("java", errors=errors)
     for module_info in pkgutil.iter_modules(__path__):
         if module_info.name.startswith("_"):
             continue
         owner = _MODULE_LANGUAGE.get(module_info.name)
         if lang is not None and owner is not None and owner != lang:
             continue
-        importlib.import_module(f"{__name__}.{module_info.name}")
+        name = f"{__name__}.{module_info.name}"
+        try:
+            importlib.import_module(name)
+        except (Exception, SystemExit) as exc:
+            if errors is None:
+                raise
+            problem = f"analyzer import {name}: {type(exc).__name__}: {exc}"
+            if problem not in errors:
+                errors.append(problem)
+        finally:
+            # Also retire a nested import that its parent caught. Never
+            # publish entries from its incomplete module body or poison
+            # the next attempt with duplicate registrations.
+            _discard_failed_registrations()

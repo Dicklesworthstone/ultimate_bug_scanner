@@ -351,7 +351,7 @@ def run_analyzers(files: Sequence, sink, skip: set, base_dir: Path,
     from ubs_core.taint_flow import AnalysisLimit
 
     skip_narrowing = os.environ.get("UBS_SKIP_TYPE_NARROWING", "0") == "1"
-    for analyzer in analyzers_for_lang("csharp"):
+    for analyzer in analyzers_for_lang("csharp", errors=errors):
         if analyzer.name == "narrowing_csharp" and (skip_narrowing or 1 in skip):
             continue
         if analyzer.name in {"taint_csharp_request", "taint_csharp_redirect", "taint_csharp_sql"} and 8 in skip:
@@ -697,7 +697,7 @@ def main(argv: list | None = None) -> int:
         from ubs_core.prefilter import build_prefilter_index, run_prefilter
         from ubs_core import analyzers  # noqa: F401
 
-        cs_analyzers = [a.name for a in analyzers_for_lang("csharp")]
+        cs_analyzers = [a.name for a in analyzers_for_lang("csharp", errors=scan_errors)]
         ast_rules_input = list(_RULES)
         if args.ast_rule_dir:
             rules_dir = Path(args.ast_rule_dir)

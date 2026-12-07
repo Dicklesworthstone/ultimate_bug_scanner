@@ -311,7 +311,7 @@ def run_analyzers(files: Sequence[Path], sink, skip: set[int] | None = None,
         return str(Path(path).resolve()) if path else path
 
     for lang in ("java", "kotlin"):
-        for analyzer in analyzers_for_lang(lang):
+        for analyzer in analyzers_for_lang(lang, errors=errors):
             if analyzer.layer not in allowed_layers[lang]:
                 if not (enable_new and analyzer.layer == "guards" and lang == "java"):
                     continue
@@ -591,7 +591,6 @@ def main(argv: list[str] | None = None) -> int:
     from ubs_core.registry import analyzers_for_lang
     from ubs_core.java_rules import _RULES
 
-    java_analyzers = [a.name for a in analyzers_for_lang("java")] + [a.name for a in analyzers_for_lang("kotlin")]
     ast_rules_input = list(_RULES)
     if args.ast_rule_dir:
         rules_dir = Path(args.ast_rule_dir)
@@ -635,6 +634,8 @@ def main(argv: list[str] | None = None) -> int:
     # did not finish is never reported as a finished one (#111).
     scan_errors: list[str] = []
     if files_to_scan:
+        java_analyzers = [a.name for lang in ("java", "kotlin")
+                         for a in analyzers_for_lang(lang, errors=scan_errors)]
         prefilter_index = build_prefilter_index(
             ast_rules=ast_rules_input,
             patterns=patterns,

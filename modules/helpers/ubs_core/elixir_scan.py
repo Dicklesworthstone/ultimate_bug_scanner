@@ -381,7 +381,7 @@ def run_analyzers(files: Sequence[Path], sink, skip: set[int] | None = None,
     from ubs_core import analyzers  # noqa: F401  (populate registry)
     from ubs_core.registry import analyzers_for_lang
 
-    for analyzer in analyzers_for_lang("elixir"):
+    for analyzer in analyzers_for_lang("elixir", errors=errors):
         if analyzer.layer in ("narrowing", "guards") and not enable_new:
             continue
         if skip and 4 in skip and analyzer.layer == "taint":
@@ -642,7 +642,7 @@ def main(argv: list[str] | None = None) -> int:
     # did not finish is never reported as a finished one (#111).
     scan_errors: list[str] = ([f"{_failures} pattern modules failed to load"] if _failures else [])
     if files_to_scan:
-        elixir_analyzers = [a.name for a in analyzers_for_lang("elixir")]
+        elixir_analyzers = [a.name for a in analyzers_for_lang("elixir", errors=scan_errors)]
         ast_rules_input = []
         if args.ast_rule_dir:
             from ubs_core.elixir_rules import _RULES

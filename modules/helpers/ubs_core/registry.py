@@ -8,6 +8,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+import sys
+from threading import RLock, get_ident
+from types import ModuleType
 from typing import Callable, Iterable, Iterator
 
 LAYERS: tuple[str, ...] = (
@@ -73,24 +76,97 @@ class Analyzer:
 
 
 _REGISTRY: dict[tuple[str, Lang], list[Analyzer]] = {}
+_REGISTRATION_OWNERS: dict[int, tuple[Analyzer, str, ModuleType, int]] = {}
+_REGISTRY_LOCK = RLock()
+
+
+def _registration_module() -> tuple[str, ModuleType] | None:
+    """Find the module publishing a registration, including through a helper.
+
+    A registered callable may come from a successful dependency. Its
+    ``__module__`` therefore cannot identify the import that owns the entry.
+    Keep only the module object, never the frame, so failed imports can be
+    retired without retaining their call stacks.
+    """
+    frame = sys._getframe(1)
+    try:
+        while frame is not None:
+            if frame.f_code.co_name == "<module>":
+                name = frame.f_globals.get("__name__")
+                module = sys.modules.get(name)
+                if isinstance(name, str) and module is not None and vars(module) is frame.f_globals:
+                    return name, module
+            frame = frame.f_back
+    finally:
+        del frame
+    return None
+
+
+def _discard_failed_registrations() -> None:
+    """Remove only entries whose publishing import did not survive.
+
+    Python removes a failed module from sys.modules but keeps successfully
+    imported dependencies. Respect that distinction for nested failures and
+    retries; rolling the entire registry back would lose those dependencies.
+    """
+    with _REGISTRY_LOCK:
+        invalid = {identity for identity, (_, name, module, _) in _REGISTRATION_OWNERS.items()
+                   if sys.modules.get(name) is not module}
+        if not invalid:
+            return
+        for key, bucket in tuple(_REGISTRY.items()):
+            retained = [analyzer for analyzer in bucket if id(analyzer) not in invalid]
+            if retained:
+                _REGISTRY[key] = retained
+            else:
+                _REGISTRY.pop(key, None)
+        for identity in invalid:
+            _REGISTRATION_OWNERS.pop(identity, None)
+
+
+def _registration_available(analyzer: Analyzer) -> bool:
+    """Read while holding the registry lock; never wait for an import lock.
+
+    Same-thread queries from a module body remain reentrant. Another thread's
+    unfinished retry must not publish a registration that could still fail.
+    """
+    owner = _REGISTRATION_OWNERS.get(id(analyzer))
+    if owner is None:
+        return True
+    _, name, module, thread = owner
+    if sys.modules.get(name) is not module:
+        return False
+    initializing = getattr(getattr(module, "__spec__", None), "_initializing", False)
+    return thread == get_ident() or not initializing
 
 
 def register(analyzer: Analyzer) -> Analyzer:
-    key = (analyzer.layer, analyzer.lang)
-    bucket = _REGISTRY.setdefault(key, [])
-    if any(existing.name == analyzer.name for existing in bucket):
-        raise ValueError(f"duplicate analyzer name: {analyzer.name}")
-    bucket.append(analyzer)
+    owner = _registration_module()
+    # Python may hand a failed module's import lock straight to a retrying
+    # thread before the original discoverer reaches its finally block.
+    with _REGISTRY_LOCK:
+        _discard_failed_registrations()
+        key = (analyzer.layer, analyzer.lang)
+        bucket = _REGISTRY.setdefault(key, [])
+        if any(existing.name == analyzer.name for existing in bucket):
+            raise ValueError(f"duplicate analyzer name: {analyzer.name}")
+        bucket.append(analyzer)
+        if owner is not None:
+            _REGISTRATION_OWNERS[id(analyzer)] = (analyzer, *owner, get_ident())
     return analyzer
 
 
-def get(layer: str, lang: Lang) -> list[Analyzer]:
+def get(layer: str, lang: Lang, *, errors: list[str] | None = None) -> list[Analyzer]:
     from .analyzers import load
 
-    load(lang)
+    load(lang, errors=errors)
     try:
-        return list(_REGISTRY[(layer, lang)])
+        with _REGISTRY_LOCK:
+            return [analyzer for analyzer in _REGISTRY[(layer, lang)]
+                    if _registration_available(analyzer)]
     except KeyError:
+        if errors:
+            return []
         raise KeyError(f"no analyzer registered for layer={layer!r} lang={lang!r}") from None
 
 
@@ -98,19 +174,23 @@ def all_analyzers() -> Iterator[Analyzer]:
     from .analyzers import load
 
     load()
-    for key in sorted(_REGISTRY):
-        yield from _REGISTRY[key]
+    with _REGISTRY_LOCK:
+        selected = [analyzer for key in sorted(_REGISTRY) for analyzer in _REGISTRY[key]
+                    if _registration_available(analyzer)]
+    yield from selected
 
 
 def analyzers_for_layer(layer: str) -> list[Analyzer]:
     return [a for a in all_analyzers() if a.layer == layer]
 
 
-def analyzers_for_lang(lang: Lang) -> list[Analyzer]:
+def analyzers_for_lang(lang: Lang, *, errors: list[str] | None = None) -> list[Analyzer]:
     from .analyzers import load
 
-    load(lang)
-    return [a for key in sorted(_REGISTRY) for a in _REGISTRY[key] if a.lang == lang]
+    load(lang, errors=errors)
+    with _REGISTRY_LOCK:
+        return [a for key in sorted(_REGISTRY) for a in _REGISTRY[key]
+                if a.lang == lang and _registration_available(a)]
 
 
 def _coerce_finding(raw: dict) -> dict:
@@ -143,13 +223,13 @@ def _run_analyzer(
 
 def run_layer(layer: str, ctx: RunContext, *, errors: list[str] | None = None) -> Iterator[dict]:
     """Yield normalized findings for one layer; propagate failures by default."""
-    for analyzer in get(layer, ctx.lang):
+    for analyzer in get(layer, ctx.lang, errors=errors):
         yield from _run_analyzer(analyzer, ctx, errors)
 
 
 def run_scan(ctx: RunContext, *, errors: list[str] | None = None) -> Iterator[dict]:
     """Yield every registered layer, optionally retaining failures separately."""
-    for analyzer in analyzers_for_lang(ctx.lang):
+    for analyzer in analyzers_for_lang(ctx.lang, errors=errors):
         for finding in _run_analyzer(analyzer, ctx, errors):
             finding.setdefault("layer", analyzer.layer)
             yield finding

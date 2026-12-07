@@ -1,6 +1,6 @@
 # Analyzer import isolation checkpoint — 7 December 2026
 
-Status: inactive archive of the exact corrected implementation and maintained regressions. Runtime activation is pending.
+Status: activated in development version 5.5.240. The archive remains as the exact implementation and regression checkpoint; do not apply it again to an activated checkout.
 
 The consolidated patch covers the shared registry/discovery code, CLI integration, error-collecting lookups in ten language adapters, and seven new regressions. A failed analyzer import retains healthy sibling findings and partial-analysis status. Failed imports lose their own registrations while successful nested dependencies survive. Registry locks cover mutation and snapshots; Python imports run outside those locks. Strict queries and self-tests retain their failure behavior, and KeyboardInterrupt remains unsuppressed.
 
@@ -19,4 +19,4 @@ Embedded self-test log SHA256: 031d2a8721c027e86768057eee9075ac56e88de3dcd9465c6
 
 Fault-injection tests used a private copied package with real subprocesses and analyzers. They are not a claim that a corrupted installed package bypassed integrity verification. Reconstruction during the executor outage added no new runtime qualification; every resulting source hash matched the already tested manifest.
 
-Activation requires applying the patch, regenerating canonical transitive pins and version metadata, and completing the available integration checks. Repository-wide ShellCheck attempts were OS-killed with exit 137, and the broad suite reported failures before another executor outage interrupted it. No full-suite or release pass is claimed.
+Activation applied the corrected patch and regenerated canonical transitive pins and version metadata. The activation commit records fresh integration checks from the restored executor. Earlier repository-wide ShellCheck attempts were OS-killed with exit 137, and the broad suite reported failures before another executor outage interrupted it. No full-suite or release pass is claimed by this checkpoint.

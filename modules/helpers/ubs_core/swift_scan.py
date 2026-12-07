@@ -546,7 +546,7 @@ def run_analyzers(ctx: ScanContext, sink, skip: set[int], enable_new: bool = Fal
     from ubs_core import analyzers  # noqa: F401  (populate registry)
     from ubs_core.registry import RunContext, analyzers_for_lang
 
-    for analyzer in analyzers_for_lang("swift"):
+    for analyzer in analyzers_for_lang("swift", errors=errors):
         if analyzer.layer in ("regex", "guards") and not enable_new:
             continue
         category = {"taint": 6, "narrowing": 1, "guards": 1,
@@ -1153,7 +1153,7 @@ def main(argv: list[str] | None = None) -> int:
         from ubs_core.registry import analyzers_for_lang
         from ubs_core.swift_rules import _RULES
 
-        swift_analyzers = [a.name for a in analyzers_for_lang("swift")]
+        swift_analyzers = [a.name for a in analyzers_for_lang("swift", errors=scan_errors)]
         ast_rules_input = list(_RULES)
         if args.ast_rule_dir:
             rules_dir = Path(args.ast_rule_dir)

@@ -436,7 +436,7 @@ def run_analyzers(
     from ubs_core.registry import analyzers_for_lang
 
     hook_suppressions = SourceSuppressions("javascript")
-    for analyzer in analyzers_for_lang("javascript"):
+    for analyzer in analyzers_for_lang("javascript", errors=errors):
         if prefilter is not None and analyzer.name != 'taint_js':
             target_files = prefilter.filter_files_for_analyzer(analyzer.name, files)
         else:
@@ -657,7 +657,7 @@ def main(argv: list[str] | None = None) -> int:
         from ubs_core.registry import analyzers_for_lang
         from ubs_core import analyzers  # noqa: F401
 
-        js_analyzers = [a.name for a in analyzers_for_lang("javascript")]
+        js_analyzers = [a.name for a in analyzers_for_lang("javascript", errors=scan_errors)]
         ast_rules_input = list(_RULES)
         if args.ast_rule_dir:
             rules_dir = Path(args.ast_rule_dir) / "rules"

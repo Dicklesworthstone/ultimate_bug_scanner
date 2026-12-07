@@ -502,7 +502,7 @@ def main(argv: list[str] | None = None) -> int:
     # A layer that could not complete makes the scan partial, never clean.
     scan_errors: list[str] = []
     if files_to_scan:
-        kotlin_analyzers = [a.name for a in analyzers_for_lang("kotlin")] + ["taint_java_traversal", "taint_java_redirect"]
+        kotlin_analyzers = [a.name for a in analyzers_for_lang("kotlin", errors=scan_errors)] + ["taint_java_traversal", "taint_java_redirect"]
         prefilter_index = build_prefilter_index(
             ast_rules=ast_rules_input,
             patterns=_PATTERNS,

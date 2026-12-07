@@ -337,7 +337,7 @@ def run_analyzers(files: Sequence[Path], sink, skip: set[int] | None = None,
     from ubs_core import analyzers  # noqa: F401  (populate registry)
     from ubs_core.registry import analyzers_for_lang
 
-    for analyzer in analyzers_for_lang("cpp"):
+    for analyzer in analyzers_for_lang("cpp", errors=errors):
         if analyzer.layer == "narrowing" and not enable_new:
             continue
         if skip and ((analyzer.layer == "taint" and 7 in skip) or
@@ -498,7 +498,7 @@ def main(argv: list[str] | None = None) -> int:
     # A layer that could not complete makes the scan partial, never clean.
     scan_errors: list[str] = []
     if files_to_scan:
-        cpp_analyzers = [a.name for a in analyzers_for_lang("cpp")]
+        cpp_analyzers = [a.name for a in analyzers_for_lang("cpp", errors=scan_errors)]
         prefilter_index = build_prefilter_index(
             ast_rules=[],
             patterns=patterns,

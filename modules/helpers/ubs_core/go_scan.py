@@ -240,7 +240,7 @@ def run_analyzers(files: Sequence[Path], sink, skip: set[int] | None = None,
     from ubs_core import analyzers  # noqa: F401  (populate registry)
     from ubs_core.registry import analyzers_for_lang
 
-    for analyzer in analyzers_for_lang("go"):
+    for analyzer in analyzers_for_lang("go", errors=errors):
         if (analyzer.layer in ("guards", "narrowing") and not enable_new
                 and analyzer.name != "nil_dereference_go"):
             continue
@@ -1075,7 +1075,7 @@ def main(argv: list[str] | None = None) -> int:
         from ubs_core.registry import analyzers_for_lang
         from ubs_core.go_rules import _RULES
 
-        go_analyzers = [a.name for a in analyzers_for_lang("go")]
+        go_analyzers = [a.name for a in analyzers_for_lang("go", errors=scan_errors)]
         ast_rules_input = list(_RULES)
         if args.ast_rule_dir:
             rules_dir = Path(args.ast_rule_dir)

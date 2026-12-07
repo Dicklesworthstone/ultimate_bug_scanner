@@ -731,7 +731,7 @@ def load_analyzers(errors: list[str] | None = None):
     try:
         from ubs_core import analyzers  # noqa: F401 (populate registry)
         from ubs_core.registry import analyzers_for_lang
-        return analyzers_for_lang("python")
+        return analyzers_for_lang("python", errors=errors)
     except (Exception, SystemExit) as exc:
         _analysis_error(errors, "analyzer registry", exc)
         return []

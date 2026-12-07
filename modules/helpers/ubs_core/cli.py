@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 
 from ubs_core.io import parse_ndjson_lines
-from ubs_core.registry import LAYERS, RunContext, get as get_analyzer, run_layer, run_scan
+from ubs_core.registry import LAYERS, RunContext, run_layer, run_scan
 
 PROGRAM = "python3 -m ubs_core"
 
@@ -311,21 +311,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.layer == "suppress":
         return _run_suppress(args)
 
-    # Only scanning needs the analyzer registry. Reporting must still retain
-    # findings from independent modules when an analyzer import has failed.
-    # Self-tests and explain load their own registries when they need them.
-    from ubs_core import analyzers  # noqa: F401  (side-effect import)
-
-    if args.layer != "scan":
-        try:
-            get_analyzer(args.layer, args.lang)
-        except KeyError as exc:
-            parser.error(str(exc.args[0]))
-        except (Exception, SystemExit) as exc:
-            return _report_incomplete([f"analyzer registry: {type(exc).__name__}: {exc}"])
-
+    # Scanning collects discovery errors alongside runtime failures, retaining
+    # healthy analyzers. Reporting, self-tests and explain keep their own paths.
     try:
         return _run_layer_cmd(args.layer, args)
+    except KeyError as exc:
+        parser.error(str(exc.args[0]))
     except (Exception, SystemExit) as exc:
         return _report_incomplete([f"{args.layer}: {type(exc).__name__}: {exc}"])
 

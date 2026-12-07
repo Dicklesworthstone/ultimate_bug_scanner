@@ -394,7 +394,7 @@ def run_analyzers(
     from ubs_core import analyzers  # noqa: F401  (populate registry)
     from ubs_core.registry import analyzers_for_lang
 
-    for analyzer in analyzers_for_lang("ruby"):
+    for analyzer in analyzers_for_lang("ruby", errors=errors):
         if analyzer.layer == "narrowing" and not enable_new:
             continue
         # Disabled security analysis must not fail the selected categories on
@@ -681,7 +681,7 @@ def main(argv: list[str] | None = None) -> int:
         from ubs_core.prefilter import build_prefilter_index, run_prefilter
         from ubs_core import analyzers  # noqa: F401
 
-        rb_analyzers = [a.name for a in analyzers_for_lang("ruby")]
+        rb_analyzers = [a.name for a in analyzers_for_lang("ruby", errors=scan_errors)]
         ast_rules_input = list(_RULES)
         if args.ast_rule_dir:
             rules_dir = Path(args.ast_rule_dir) / "rules"

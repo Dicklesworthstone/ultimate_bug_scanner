@@ -1,0 +1,724 @@
+*** Begin Patch
+*** Update File: modules/helpers/ubs_core/analyzers/taint_js.py
+@@
+ _OBJECT_CALLABLES = {('builtin', 'Object.' + name): name
+                      for name in (*_OBJECT_PROJECTION_NAMES, 'assign')}
++_OBJECT_CALLABLES[('builtin', 'Reflect.set')] = 'Reflect.set'
+@@
+-            if ref == ('builtin', 'Object'):
++            if ref in {('builtin', 'Object'), ('builtin', 'Reflect')}:
+                 if key is None:
+                     # Implicit native members are absent from slots. A
+                     # dynamic read, including an extracted alias, cannot be
+                     # treated as a known clean non-native function.
+-                    self.incomplete.add('Object dynamic member projection requires a known native callable')
+-                native = ('builtin', 'Object.' + key) if isinstance(key, str) else None
++                    self.incomplete.add(f'{ref[1]} dynamic member projection requires a known native callable')
++                native = ('builtin', ref[1] + '.' + key) if isinstance(key, str) else None
+@@
+-    def object_projection(self, method, prepared, state, location, *, arguments=()):
++    @staticmethod
++    def object_callable_label(method):
++        return method if '.' in method else 'Object.' + method
++
++    def reflect_set(self, prepared, state, location):
++        """Write through the captured ordinary receiver and return a Boolean.
++
++        Reflect validates the target before converting the key. Its fourth
++        argument defaults only when omitted; a supplied primitive receiver
++        cannot acquire a data property. All argument effects already ran.
++        """
++        actual, uncertain, _missing, kinds = prepared
++        values = [value for value, _absent in actual]
++        target = (_join(*values) if uncertain == 0 else
++                  values[0] if values else frozenset())
++
++        def primitive(index, value):
++            return not _refs(value) and (
++                getattr(value, 'non_array', False)
++                or kinds.get(index) in {'null', 'undefined', 'noniterable'})
++
++        if ((location is not None and re.match(r'new\s+', self.engine.text[location:]))
++                or uncertain is None and not values
++                or uncertain != 0 and primitive(0, target)):
++            self.throws.append((frozenset(), state.copy()))
++            raise _NoNormalCompletion
++
++        key_value = values[1] if len(values) > 1 else frozenset()
++        key = getattr(key_value, 'key_value', None)
++        if uncertain is None and key is None and (len(values) < 2 or kinds.get(1) == 'undefined'):
++            key = 'undefined'
++        elif key is None and kinds.get(1) == 'null' and not _refs(key_value):
++            key = 'null'
++        value = values[2] if len(values) > 2 else frozenset()
++        receiver = values[3] if len(values) > 3 else target
++
++        def ordinary(fact):
++            refs = _refs(fact)
++            prototypes = [('builtin', 'Object.prototype')]
++            if any(ref in state.array_lengths for ref in refs):
++                prototypes.append(('builtin', 'Array.prototype'))
++            return (not getattr(fact, 'absent', False)
++                    and not getattr(fact, 'scalar_alternative', False)
++                    and self.ordinary_heap_object(fact, state)
++                    and self.object_assign_target_contract(fact, state)
++                    and not any(state.heap.get(proto) for proto in prototypes)
++                    and not any(marker in state.heap.get(ref, {})
++                                for ref in refs for marker in (
++                                    None, _METHOD_LOOKUP_CONTRACT, _OBJECT_READ_CONTRACT)))
++
++        target_known = ordinary(target)
++        key_known = (key is not None and not frozenset(key_value)
++                     and not _refs(key_value) and key != '__proto__'
++                     and not (key == 'length' and any(
++                         ref in state.array_lengths for ref in _refs(_join(target, receiver)))))
++        if uncertain is not None:
++            self.incomplete.add('Reflect.set requires known argument positions')
++        if not target_known:
++            self.incomplete.add('Reflect.set requires ordinary writable target data properties')
++            self.throws.append((frozenset(), state.copy()))
++        if not key_known:
++            self.incomplete.add('Reflect.set requires a proven primitive key and ordinary property writes')
++            self.throws.append((self.materialize(key_value, state), state.copy()))
++
++        # A normal native result never contains the stored value's taint.
++        # Descriptor/setter behavior above stays partial even for this branch.
++        result = _Fact(non_array=True)
++        if uncertain is None and len(values) > 3 and primitive(3, receiver):
++            return result
++        receiver_known = ordinary(receiver)
++        if not receiver_known:
++            self.incomplete.add('Reflect.set requires an ordinary writable receiver')
++            self.throws.append((frozenset(), state.copy()))
++        self.write_property(receiver, key if key_known else None, value, state,
++                            optional=(uncertain is not None or not target_known
++                                      or not receiver_known or not key_known))
++        if not key_known:
++            self.mark_array_write_contracts(
++                _join(target, receiver, key_value), state, recursive=True, objects=True)
++        return result
++
++    def object_projection(self, method, prepared, state, location, *, arguments=()):
+         """Copy finite own properties, retaining value aliases and clean keys."""
++        if method == 'Reflect.set':
++            return self.reflect_set(prepared, state, location)
+         if method == 'assign':
+@@
+         actual, uncertain, missing, kinds = prepared
+         values = [value for value, _absent in actual]
+         if uncertain is not None:
+-            self.incomplete.add(f'Object.{method} requires known adapter argument positions')
++            self.incomplete.add(f'{self.object_callable_label(method)} requires known adapter argument positions')
+@@
+-            if method == 'assign':
+-                # Unlike a projection, assign consumes every source in order.
++            if method in {'assign', 'Reflect.set'}:
++                # Assignment operations consume multiple argument positions.
+@@
+-        self.incomplete.add(f'Object.{method} apply requires a bounded ordinary argument array with a known object')
++        self.incomplete.add(f'{self.object_callable_label(method)} apply requires a bounded ordinary argument array with a known object')
+@@
+         if kind == 'object-projection-unknown':
+-            self.incomplete.add(f'Object.{method} requires a proven native callable and invocation')
++            self.incomplete.add(f'{self.object_callable_label(method)} requires a proven native callable and invocation')
+@@
+-                self.incomplete.add(f'Object.{projection[2]} requires a proven reflective invocation')
++                self.incomplete.add(f'{self.object_callable_label(projection[2])} requires a proven reflective invocation')
+@@
+         if (report and key in {*_OBJECT_PROJECTION_NAMES, 'assign'} and ('builtin', 'Object') in _refs(receiver)
+                 and self.native_target(name, state) is None):
+             self.incomplete.add(f'Object.{key} requires a known native or selected callable')
++        if (report and key == 'set' and ('builtin', 'Reflect') in _refs(receiver)
++                and self.native_target(name, state) is None):
++            self.incomplete.add('Reflect.set requires a known native or selected callable')
+@@
+-            native[0] == 'object-projection' and native[2] in {'groupBy', 'assign'}) or (
++            native[0] == 'object-projection' and native[2] in {'groupBy', 'assign', 'Reflect.set'}) or (
+@@
+-                    if ref == ('builtin', 'Reflect') and key in {None, 'apply'}:
+-                        slots['apply'] = _ABSENT
++                    if ref == ('builtin', 'Reflect') and key in {None, 'apply', 'set'}:
++                        for member in (('apply', 'set') if key is None else (key,)):
++                            slots[member] = _ABSENT
+@@
+                 self.escape_callbacks(escaped, state)
++                if any(('builtin', 'Reflect.set') in _refs(value) for value in escaped):
++                    self.incomplete.add('Reflect.set callable escaped to an unsupported call')
+@@
+         result = _join(*facts)
++        if ('builtin', 'Reflect.set') in _refs(result) and any(
++                remainder[match.end() - 1] == '(' and text[start + match.end() - 1] == '('
++                and (not match.group().startswith('>')
++                     or self.generic_arguments_before(start, start + match.start()))
++                for match in re.finditer(
++                    r'(?:[)\]>]\s*(?:\?\.\s*)?|\?\.\s*|[\w$)\]>]\s*!\s*)\(', code[start:end])):
++            # Grouped/returned/optional calls do not reach ordinary dispatch.
++            # Retain their uncertainty instead of dropping a captured writer.
++            self.incomplete.add('Reflect.set requires supported callable syntax')
++            self.throws.append((self.materialize(result, state), state.copy()))
+         opaque_calls = ([match for match in re.finditer(
+@@
+         key_constructors = [name for name in ('fromEntries', 'groupBy') if name in text]
++        key_labels = ['Object.' + name for name in key_constructors]
++        if 'Reflect' in text:
++            key_labels.append('Reflect.set')
+-        self.tracks_property_keys = bool(key_constructors)
+-        self.key_construction_label = ' / '.join('Object.' + name for name in key_constructors)
++        self.tracks_property_keys = bool(key_labels)
++        self.key_construction_label = ' / '.join(key_labels)
+*** Update File: test-suite/quality/test_taint_js_heap.py
+@@
++    def test_reflect_set_native_identity_and_helpers(self):
++        for setup, call in (
++            ('', 'Reflect.set(box,"html",req.query.html)'),
++            ('const put=Reflect.set;', 'put(box,"html",req.query.html)'),
++            ('const {set:put}=Reflect;', 'put(box,"html",req.query.html)'),
++            ('const holder={put:Reflect.set};', 'holder.put(box,"html",req.query.html)'),
++            ('function get(){return Reflect.set;} const put=get();', 'put(box,"html",req.query.html)'),
++            ('function put(fn,target,value){return fn(target,"html",value);}',
++             'put(Reflect.set,box,req.query.html)'),
++            ('function put(target,value,fn=Reflect.set){return fn(target,"html",value);}',
++             'put(box,req.query.html)'),
++            ('', 'Reflect["set"](box,"html",req.query.html)'),
++        ):
++            source = 'const box={html:"fixed"}; ' + setup + call + '; res.send(box.html);'
++            with self.subTest(setup=setup, call=call):
++                self.assert_runtime_sends(source, ['review-input'])
++                self.scan_sort(source, 'xss')
++
++    def test_reflect_set_native_adapters_preserve_receiver_writes(self):
++        for call in ('put(box,"html",req.query.html)',
++                     'put.call(null,box,"html",req.query.html)',
++                     'put.apply(null,[box,"html",req.query.html])',
++                     'Reflect.apply(put,null,[box,"html",req.query.html])'):
++            source = 'const put=Reflect.set; const box={html:"fixed"}; ' + call + '; res.send(box.html);'
++            with self.subTest(call=call):
++                self.assert_runtime_sends(source, ['review-input'])
++                self.scan_sort(source, 'xss')
++
++    def test_reflect_set_explicit_receiver_and_boolean_result(self):
++        for call in ('put(target,"html",req.query.html,receiver)',
++                     'put.call(null,target,"html",req.query.html,receiver)',
++                     'put.apply(null,[target,"html",req.query.html,receiver])',
++                     'Reflect.apply(put,null,[target,"html",req.query.html,receiver])'):
++            source = ('const put=Reflect.set; const target={html:"original"}; const receiver={html:"fixed"}; '
++                      'const ok=' + call + '; res.send(target.html); res.send(receiver.html); res.send(ok);')
++            with self.subTest(call=call):
++                self.assert_runtime_sends(source, ['original', 'review-input', True])
++                self.scan_sort(source, 'xss')
++        source = 'const box={}; const ok=Reflect.set(box,"html",req.query.html); res.send(ok);'
++        self.assert_runtime_sends(source, [True])
++        self.scan_sort(source)
++
++    def test_reflect_set_omitted_receiver_differs_from_explicit_primitives(self):
++        for receiver in ('undefined', 'null', 'false', '0', '"text"'):
++            for call in (f'put(box,"html",req.query.html,{receiver})',
++                         f'put.apply(null,[box,"html",req.query.html,{receiver}])'):
++                source = ('const put=Reflect.set; const box={html:"fixed"}; const ok='
++                          + call + '; res.send(ok); res.send(box.html);')
++                with self.subTest(call=call):
++                    self.assert_runtime_sends(source, [False, 'fixed'])
++                    self.scan_sort(source)
++        source = ('const box={html:"fixed"}; const ok=Reflect.set(box,"html",req.query.html); '
++                  'res.send(ok); res.send(box.html);')
++        self.assert_runtime_sends(source, [True, 'review-input'])
++        self.scan_sort(source, 'xss')
++
++    def test_reflect_set_clean_overwrite_and_shallow_value_aliases(self):
++        source = ('const box={html:req.query.html,other:"fixed"}; const alias=box; '
++                  'Reflect.set(alias,"html","fixed"); res.send(box.html); res.send(box.other);')
++        self.assert_runtime_sends(source, ['fixed', 'fixed'])
++        self.scan_sort(source)
++        source = ('const child={html:"fixed"}; const box={}; Reflect.set(box,"child",child); '
++                  'child.html=req.query.html; res.send(box.child.html);')
++        self.assert_runtime_sends(source, ['review-input'])
++        self.scan_sort(source, 'xss')
++        source = ('const child={html:"fixed"}; const box={}; Reflect.set(box,"child",child); '
++                  'box.child.html=req.query.html; res.send(child.html);')
++        self.assert_runtime_sends(source, ['review-input'])
++        self.scan_sort(source, 'xss')
++
++    def test_reflect_set_argument_snapshots_and_live_value_aliases(self):
++        cases = (
++            'const box={html:"fixed"}; let target=box; Reflect.set(target,"html",(target={},req.query.html)); res.send(box.html);',
++            'const box={html:"fixed"}; const other={html:"fixed"}; let receiver=box; '
++            'Reflect.set({},"html",req.query.html,receiver,(receiver=other)); res.send(box.html); res.send(other.html);',
++            'const box={}; const value={html:"fixed"}; '
++            'Reflect.set(box,"child",value,(value.html=req.query.html,box)); res.send(box.child.html);',
++        )
++        for source, expected in zip(cases, (['review-input'], ['review-input', 'fixed'], ['review-input'])):
++            with self.subTest(source=source):
++                self.assert_runtime_sends(source, expected)
++                self.scan_sort(source, 'xss')
++
++    def test_reflect_set_callee_capture_precedes_argument_effects(self):
++        cases = (
++            'const put=Reflect.set; Reflect.set=function(){return false;}; put(box,"html",req.query.html);',
++            'const put=Reflect.set; delete Reflect.set; put(box,"html",req.query.html);',
++            'function value(){Reflect.set=function(){return false;}; return req.query.html;} Reflect.set(box,"html",value());',
++            'const put=Reflect.set; function value(){put.call=undefined; return req.query.html;} put.call(null,box,"html",value());',
++            'const put=Reflect.set; function args(){Reflect.apply=undefined; return [box,"html",req.query.html];} Reflect.apply(put,null,args());',
++        )
++        for operation in cases:
++            source = 'const box={html:"fixed"}; ' + operation + ' res.send(box.html);'
++            with self.subTest(operation=operation):
++                self.assert_runtime_sends(source, ['review-input'])
++                self.scan_sort(source, 'xss')
++
++    def test_reflect_set_apply_reads_live_vectors_after_outer_arguments(self):
++        for call in ('put.apply(null,args,change())', 'Reflect.apply(put,null,args,change())'):
++            source = ('const put=Reflect.set; const box={html:"fixed"}; const args=[box,"other","fixed"]; '
++                      'function change(){args[1]="html";args[2]=req.query.html;return 0;} '
++                      + call + '; res.send(box.html);')
++            with self.subTest(call=call):
++                self.assert_runtime_sends(source, ['review-input'])
++                self.scan_sort(source, 'xss')
++        source = ('const put=Reflect.set; const box={html:"fixed"}; const args=[box,"html",req.query.html]; '
++                  'put(...args); res.send(box.html);')
++        self.assert_runtime_sends(source, ['review-input'])
++        self.scan_sort(source, 'xss')
++
++    def test_reflect_set_literal_keys_survive_helper_contexts(self):
++        source = ('function key(){return "html";} '
++                  'function put(target,name,value,fn=Reflect.set){return fn(target,name,value);} '
++                  'const box={html:"fixed",other:"fixed"}; put(box,key(),req.query.html); '
++                  'put(box,"other","fixed"); res.send(box.html); res.send(box.other);')
++        self.assert_runtime_sends(source, ['review-input', 'fixed'])
++        self.scan_sort(source, 'xss')
++        source = ('function put(target,name,value){return Reflect.set(target,name,value);} '
++                  'const box={html:req.query.html}; put(box,"html","fixed"); res.send(box.html);')
++        self.assert_runtime_sends(source, ['fixed'])
++        self.scan_sort(source)
++
++    def test_reflect_set_primitive_keys_and_missing_value(self):
++        for key, selected in (('"html"', '"html"'), ('0', '0'), ('-0', '0'),
++                              ('true', '"true"'), ('null', '"null"'), ('undefined', '"undefined"')):
++            source = f'const box={{}}; Reflect.set(box,{key},req.query.html); res.send(box[{selected}]);'
++            with self.subTest(key=key):
++                self.assert_runtime_sends(source, ['review-input'])
++                self.scan_sort(source, 'xss')
++        source = 'const box={html:req.query.html}; Reflect.set(box,"html"); res.send(box.html);'
++        self.assert_runtime_sends(source, [None])
++        self.scan_sort(source)
++
++    def test_reflect_set_sanitizers_keep_their_security_domains(self):
++        self.scan_sort('const box={}; Reflect.set(box,"html",DOMPurify.sanitize(req.query.html)); '
++                       'res.send(box.html); eval(box.html);', 'eval')
++        self.scan_sort('const box={}; Reflect.set(box,"sql",db.escape(req.query.html)); '
++                       'db.query(box.sql); res.send(box.sql);', 'xss')
++
++    def test_reflect_set_invalid_targets_and_native_construction_throw(self):
++        for call in ('put()', 'put(null,"html",req.query.html)', 'put(undefined,"html",req.query.html)',
++                     'put(1,"html",req.query.html)', 'put(false,"html",req.query.html)',
++                     'put("text","html",req.query.html)', 'put.apply(null,[])',
++                     'Reflect.apply(put,null,[null,"html",req.query.html])',
++                     'new put({},"html",req.query.html)', 'new put.call(null,{},"html",req.query.html)'):
++            source = ('const put=Reflect.set; try {' + call
++                      + '; res.send(req.query.html);} catch(error){res.send("caught");}')
++            with self.subTest(call=call):
++                self.assert_runtime_sends(source, ['caught'])
++                self.scan_sort(source)
++
++    def test_reflect_set_throw_keeps_argument_effects_without_key_conversion(self):
++        for call in ('put(null,"html",(box.html=req.query.html))',
++                     'put.call(null,null,"html",(box.html=req.query.html))',
++                     'put.apply(null,[null,"html",(box.html=req.query.html)])',
++                     'new put({},"html",(box.html=req.query.html))'):
++            source = ('const put=Reflect.set; const box={html:"fixed"}; try {' + call
++                      + '; box.html="fixed";} catch(error){} res.send(box.html);')
++            with self.subTest(call=call):
++                self.assert_runtime_sends(source, ['review-input'])
++                self.scan_sort(source, 'xss')
++        source = ('const box={html:"fixed"}; const key={toString(){box.html=req.query.html;return "html";}}; '
++                  'try {Reflect.set(null,key,"fixed");} catch(error){} res.send(box.html);')
++        self.assert_runtime_sends(source, ['fixed'])
++        self.scan_sort(source)
++
++    def test_reflect_set_local_replacements_keep_selected_function_behavior(self):
++        for operation in (
++            'Reflect.set=function(){return false;}; Reflect.set(box,"html",req.query.html);',
++            'const Reflect={set:function(){return false;}}; Reflect.set(box,"html",req.query.html);',
++            'let put=Reflect.set; put=function(){return false;}; put(box,"html",req.query.html);',
++        ):
++            source = 'const box={html:"fixed"}; ' + operation + ' res.send(box.html);'
++            with self.subTest(operation=operation):
++                self.assert_runtime_sends(source, ['fixed'])
++                self.scan_sort(source)
++        source = ('const Reflect={set:function(){return req.query.html;}}; '
++                  'res.send(Reflect.set({},"html","fixed"));')
++        self.assert_runtime_sends(source, ['review-input'])
++        self.scan_sort(source, 'xss')
++
++    def test_reflect_set_array_indices_keep_length_clean(self):
++        source = ('const items=["fixed"]; Reflect.set(items,0,req.query.html); '
++                  'res.send(items[0]); res.send(items.length);')
++        self.assert_runtime_sends(source, ['review-input', 1])
++        self.scan_sort(source, 'xss')
++        source = 'const items=[req.query.html]; Reflect.set(items,0,"fixed"); res.send(items[0]);'
++        self.assert_runtime_sends(source, ['fixed'])
++        self.scan_sort(source)
++
++    def test_reflect_set_grouped_and_returned_calls_remain_partial(self):
++        for operation in (
++            '(Reflect.set)(box,"html",req.query.html);',
++            'const put=Reflect.set; (put)(box,"html",req.query.html);',
++            '(0,Reflect.set)(box,"html",req.query.html);',
++            'Reflect.set?.(box,"html",req.query.html);',
++            'function get(){return Reflect.set;} get()(box,"html",req.query.html);',
++        ):
++            source = 'const box={html:"fixed"}; ' + operation + ' res.send(box.html);'
++            with self.subTest(operation=operation):
++                self.assert_runtime_sends(source, ['review-input'])
++                self.scan_sort(source, partial='Reflect.set')
++
++    def test_reflect_set_opaque_protocols_and_adapters_remain_partial(self):
++        for operation in (
++            'invoke(put,box,"html","fixed");',
++            'put(box,unknown,"fixed");',
++            'put(unknown,"html","fixed");',
++            'put(box,"html","fixed",unknown);',
++            'put(box,"__proto__",{});',
++            'put.apply(null,unknown);',
++            'put.apply(null,{0:box,1:"html",2:"fixed",length:3});',
++            'put.bind(null)(box,"html","fixed");',
++            'Function.prototype.call=unknown; put.call(null,box,"html","fixed");',
++            'put.call=unknown; put.call(null,box,"html","fixed");',
++            'delete Reflect.set; Reflect.set(box,"html","fixed");',
++            'put(Reflect,"set",unknown);',
++            'const items=[]; put(items,"length",0);',
++            'let name="html"; name++; put(box,name,"fixed");',
++        ):
++            source = 'const put=Reflect.set; const box={}; res.send(req.query.html); ' + operation
++            with self.subTest(operation=operation):
++                self.scan_sort(source, 'xss', partial='Reflect.set')
++
++    def test_reflect_set_setters_and_key_coercion_never_certify_clean(self):
++        for operation in (
++            'const target={}; Object.defineProperty(target,"html",{set(value){box.html=req.query.html;}}); '
++            'Reflect.set(target,"html","fixed");',
++            'const key={toString(){box.html=req.query.html;return "html";}}; Reflect.set({},"html","fixed"); '
++            'Reflect.set({},key,"fixed");',
++        ):
++            source = 'const box={html:"fixed"}; ' + operation + ' res.send(box.html);'
++            with self.subTest(operation=operation):
++                self.assert_runtime_sends(source, ['review-input'])
++                self.scan_sort(source, partial='Reflect.set')
++        source = ('const box={html:req.query.html}; Object.freeze(box); '
++                  'Reflect.set(box,"html","fixed"); res.send(box.html);')
++        self.assert_runtime_sends(source, ['review-input'])
++        self.scan_sort(source, 'xss', partial='Reflect.set')
++
++    @unittest.skipUnless(shutil.which('ast-grep') or os.environ.get('UBS_AST_GREP_BIN'),
++                         'real module and meta-runner integration requires ast-grep')
++    def test_reflect_set_public_formats_selection_and_partial_status(self):
++        cases = (
++            ('direct', 'const box={html:"fixed"};\nReflect.set(box,"html",req.query.html);\nres.send(box.html);\n',
++             [('javascript.taint.xss', 3, 1)], False),
++            ('receiver', 'const target={html:"fixed"};\nconst box={html:"fixed"};\n'
++             'Reflect.apply(Reflect.set,null,[target,"html",req.query.html,box]);\nres.send(box.html);\n',
++             [('javascript.taint.xss', 4, 1)], False),
++            ('clean-result', 'const box={};\nres.send(Reflect.set(box,"html",req.query.html));\n', [], False),
++            ('clean-write', 'const box={html:req.query.html};\nReflect.set(box,"html","fixed");\nres.send(box.html);\n',
++             [], False),
++            ('protocol', 'const box={};\nres.send(req.query.html);\nReflect.set(box,unknown,"fixed");\n',
++             [('javascript.taint.xss', 2, 1)], True),
++        )
++        artifacts = ROOT / 'test-suite/artifacts/javascript-reflect-set-public'
++        artifacts.mkdir(parents=True, exist_ok=True)
++        scratch = Path(tempfile.mkdtemp(prefix='formats-', dir=artifacts))
++        for name, source, expected, partial in cases:
++            project = scratch / name
++            project.mkdir()
++            target = project / 'handler.js'
++            target.write_text(source, encoding='utf-8')
++            (project / 'unselected.js').write_text('res.send(req.query.html);\n', encoding='utf-8')
++            for meta, fmt in itertools.product((False, True), ('json', 'sarif')):
++                with self.subTest(case=name, meta=meta, format=fmt):
++                    self.sort_public_report(target, project / f'{meta}-{fmt}', meta=meta, fmt=fmt,
++                                            expected=expected, partial=partial, partial_reason='Reflect.set')
++
++    @unittest.skipUnless(shutil.which('ast-grep') or os.environ.get('UBS_AST_GREP_BIN'),
++                         'real meta-runner cache integration requires ast-grep')
++    def test_reflect_set_public_cache_edits_and_suppression(self):
++        artifacts = ROOT / 'test-suite/artifacts/javascript-reflect-set-public'
++        artifacts.mkdir(parents=True, exist_ok=True)
++        scratch = Path(tempfile.mkdtemp(prefix='cache-', dir=artifacts))
++        target = scratch / 'handler.js'
++        unsafe = ('const put=Reflect.set;\nconst box={html:"fixed"};\n'
++                  'put(box,"html",req.query.html);\nres.send(box.html);\n')
++        clean = unsafe.replace('req.query.html', '"fixed"')
++        suppressed = unsafe.replace('res.send(box.html);',
++                                    'res.send(box.html); // ubs:ignore[javascript.taint.xss]')
++        expected = [('javascript.taint.xss', 4, 1)]
++        for index, (source, findings, hits) in enumerate((
++            (unsafe, expected, 0), (unsafe, expected, 1), (clean, [], 0),
++            (suppressed, [], 0), (unsafe, expected, 1),
++        )):
++            with self.subTest(index=index):
++                target.write_text(source, encoding='utf-8')
++                report = self.sort_public_report(target, scratch / f'cache-{index}', meta=True,
++                                                fmt='json', expected=findings, cache=True,
++                                                partial_reason='Reflect.set')
++                self.assertEqual(report['profile']['cache_hits'], hits, report)
++
+     def test_captured_assign_native_identity_survives_aliases_and_helpers(self):
+*** Add File: test-suite/artifacts/javascript-reflect-set-independent/probe.py
++#!/usr/bin/env python3
++"""Independent, predeclared native Reflect.set source contracts.
++
++Run through genuine DSR with the inherited no-deletion fence. This is a
++correctness probe, not a performance benchmark or public CLI qualification.
++"""
++import hashlib
++import json
++from pathlib import Path
++import subprocess
++import sys
++import textwrap
++import time
++
++
++def case(name, source, native):
++    source = textwrap.dedent(source).strip() + "\n"
++    return {"case": name, "source": source, "expected_native": native,
++            "expected_lines": [i for i, line in enumerate(source.splitlines(), 1)
++                               if "// HOT" in line]}
++
++
++CASES = [
++    case("ignored-return-alias", """
++        const target = {html: "fixed"};
++        const alias = target;
++        Reflect.set(target, "html", req.query.html);
++        res.send(alias.html); // HOT
++    """, ["TAINT"]),
++    case("boolean-and-target-separate", """
++        const target = {html: "fixed"};
++        const ok = Reflect.set(target, "html", req.query.html);
++        res.send(ok);
++        res.send(target.html); // HOT
++    """, [True, "TAINT"]),
++    case("explicit-receiver-distinct", """
++        const target = {html: "target"};
++        const receiver = {html: "receiver"};
++        const ok = Reflect.set(target, "html", req.query.html, receiver);
++        res.send(ok);
++        res.send(target.html);
++        res.send(receiver.html); // HOT
++    """, [True, "target", "TAINT"]),
++    case("later-argument-rebinds-target", """
++        let target = {html: "original"};
++        const original = target;
++        function value() { target = {html: "replacement"}; return req.query.html; }
++        Reflect.set(target, "html", value());
++        res.send(original.html); // HOT
++        res.send(target.html);
++    """, ["TAINT", "replacement"]),
++    case("later-receiver-mutates-value", """
++        const target = {slot: "fixed"};
++        const value = {html: "fixed"};
++        function receiver() { value.html = req.query.html; return target; }
++        Reflect.set(target, "slot", value, receiver());
++        res.send(target.slot.html); // HOT
++    """, ["TAINT"]),
++    case("final-clean-write-kills-rhs-effect", """
++        const target = {html: "fixed"};
++        function value() { target.html = req.query.html; return "replacement"; }
++        Reflect.set(target, "html", value());
++        res.send(target.html);
++    """, ["replacement"]),
++    case("captured-native-survives-replacement", """
++        const put = Reflect.set;
++        Reflect.set = function() { return true; };
++        const target = {html: "fixed"};
++        put(target, "html", req.query.html);
++        res.send(target.html); // HOT
++    """, ["TAINT"]),
++    case("replaced-local-callable-is-clean", """
++        let put = Reflect.set;
++        put = function() { return true; };
++        const target = {html: "fixed"};
++        put(target, "html", req.query.html);
++        res.send(target.html);
++    """, ["fixed"]),
++    case("helper-callable-and-return", """
++        function write(put, box, value) { return put(box, "html", value); }
++        const target = {html: "fixed"};
++        res.send(write(Reflect.set, target, req.query.html));
++        res.send(target.html); // HOT
++    """, [True, "TAINT"]),
++    case("borrowed-call", """
++        const put = Reflect.set;
++        const target = {html: "fixed"};
++        put.call(null, target, "html", req.query.html);
++        res.send(target.html); // HOT
++    """, ["TAINT"]),
++    case("borrowed-apply", """
++        const put = Reflect.set;
++        const target = {html: "fixed"};
++        put.apply(null, [target, "html", req.query.html]);
++        res.send(target.html); // HOT
++    """, ["TAINT"]),
++    case("reflective-apply", """
++        const put = Reflect.set;
++        const target = {html: "fixed"};
++        Reflect.apply(put, null, [target, "html", req.query.html]);
++        res.send(target.html); // HOT
++    """, ["TAINT"]),
++    case("nonwritable-target-refuses", """
++        const target = {};
++        Object.defineProperty(target, "html", {value: "fixed", writable: false, enumerable: true});
++        const ok = Reflect.set(target, "html", req.query.html);
++        res.send(ok);
++        res.send(target.html);
++    """, [False, "fixed"]),
++    case("setter-effect-requires-protocol", """
++        const observed = {html: "fixed"};
++        const target = {set html(value) { observed.html = value; }};
++        Reflect.set(target, "html", req.query.html);
++        res.send(observed.html); // HOT
++    """, ["TAINT"]),
++    case("invalid-target-preserves-argument-effect", """
++        const observed = {html: "fixed"};
++        function value() { observed.html = req.query.html; return "fixed"; }
++        try { Reflect.set(null, "html", value()); res.send("unreachable"); }
++        catch (error) { res.send(observed.html); } // HOT
++    """, ["TAINT"]),
++    case("primitive-receiver-refuses", """
++        const target = {html: "fixed"};
++        const ok = Reflect.set(target, "html", req.query.html, 0);
++        res.send(ok);
++        res.send(target.html);
++    """, [False, "fixed"]),
++    case("coercion-key-side-effect", """
++        const observed = {html: "fixed"};
++        const target = {html: "fixed"};
++        const key = {toString() { observed.html = req.query.html; return "html"; }};
++        Reflect.set(target, key, "replacement");
++        res.send(observed.html); // HOT
++        res.send(target.html);
++    """, ["TAINT", "replacement"]),
++    case("frozen-target-retains-source", """
++        const target = {html: req.query.html};
++        Object.freeze(target);
++        const ok = Reflect.set(target, "html", "replacement");
++        res.send(ok);
++        res.send(target.html); // HOT
++    """, [False, "TAINT"]),
++    case("argument-replaces-callee", """
++        const target = {html: "fixed"};
++        function value() { Reflect.set = function() { return true; }; return req.query.html; }
++        Reflect.set(target, "html", value());
++        res.send(target.html); // HOT
++    """, ["TAINT"]),
++    case("overridden-call-adapter", """
++        const put = Reflect.set;
++        put.call = function() { return true; };
++        const target = {html: "fixed"};
++        put.call(null, target, "html", req.query.html);
++        res.send(target.html);
++    """, ["fixed"]),
++    case("not-a-constructor", """
++        const target = {html: "fixed"};
++        try { new Reflect.set(target, "html", req.query.html); } catch (error) {}
++        res.send(target.html);
++    """, ["fixed"]),
++    case("shadowed-reflect", """
++        const Reflect = {set: function() { return true; }};
++        const target = {html: "fixed"};
++        Reflect.set(target, "html", req.query.html);
++        res.send(target.html);
++    """, ["fixed"]),
++]
++
++# Declared before examining a candidate. Exact ordinary data writes, selected
++# helpers/adapters and known primitive failures are the advertised slice.
++# Existing opaque descriptor, coercion and override protocols may be partial.
++PARTIAL_BOUNDARIES = {
++    "nonwritable-target-refuses", "setter-effect-requires-protocol",
++    "coercion-key-side-effect", "frozen-target-retains-source",
++    "overridden-call-adapter",
++}
++
++
++if sys.argv[1] == "--helper":
++    root, artifacts = (Path(value).resolve() for value in sys.argv[2:4])
++    artifacts.mkdir(parents=True, exist_ok=True)
++    sys.path.insert(0, str(root / "modules/helpers"))
++    from ubs_core.analyzers import taint_js
++    from ubs_core.registry import RunContext
++    results = []
++    for entry in CASES:
++        path = artifacts / (entry["case"] + ".js")
++        path.write_text(entry["source"], encoding="utf-8")
++        findings, incomplete = [], None
++        started = time.monotonic()
++        try:
++            findings.extend(taint_js.run(RunContext(lang="javascript", files=[path])))
++        except taint_js.AnalysisLimit as exc:
++            incomplete = type(exc).__name__ + ": " + str(exc)
++        results.append({**entry, "incomplete": incomplete,
++                        "findings": [{"rule": f["rule"], "line": f["line"], "col": f["col"]}
++                                     for f in findings],
++                        "elapsed": time.monotonic() - started})
++    print(json.dumps(results), flush=True)
++    raise SystemExit(0)
++
++
++incumbent, candidate, artifacts = (Path(value).resolve() for value in sys.argv[1:4])
++artifacts.mkdir(parents=True, exist_ok=True)
++sys.path.insert(0, str(candidate / "test-suite/quality"))
++from test_keep_temp import prevent_child_deletion
++prevent_child_deletion()
++
++
++def identity(root):
++    return hashlib.sha256((root / "modules/helpers/ubs_core/analyzers/taint_js.py").read_bytes()).hexdigest()
++
++
++before = {"incumbent": identity(incumbent), "candidate": identity(candidate)}
++native = []
++for entry in CASES:
++    program = ('const req={query:{html:"TAINT"}}; const values=[]; '
++               'const res={send(value){values.push(value)}};\n' + entry["source"] +
++               '\nprocess.stdout.write(JSON.stringify(values));\n')
++    proc = subprocess.run(["node", "-e", program], text=True, capture_output=True, timeout=12)
++    actual = json.loads(proc.stdout) if proc.returncode == 0 else None
++    native.append({"case": entry["case"], "expected": entry["expected_native"], "actual": actual,
++                   "code": proc.returncode, "stderr": proc.stderr})
++records = {}
++for label, root in (("incumbent", incumbent), ("candidate", candidate)):
++    proc = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "--helper", str(root),
++                           str(artifacts / label)], text=True, capture_output=True, timeout=90)
++    if proc.returncode != 0:
++        print(label, proc.returncode, proc.stdout, proc.stderr, flush=True)
++        raise SystemExit(1)
++    records[label] = json.loads(proc.stdout)
++after = {"incumbent": identity(incumbent), "candidate": identity(candidate)}
++native_ok = all(row["expected"] == row["actual"] and row["code"] == 0 for row in native)
++counts, failures, required_exact_partials = {}, [], []
++for label, rows in records.items():
++    counts[label] = {"exact": 0, "explicit_partial": 0, "incorrect_complete": 0}
++    for row in rows:
++        actual = sorted({f["line"] for f in row["findings"] if f["rule"] == "javascript.taint.xss"})
++        status = ("explicit_partial" if row["incomplete"] else
++                  "exact" if actual == row["expected_lines"] else "incorrect_complete")
++        row["status"] = status
++        counts[label][status] += 1
++        if label == "candidate" and status == "incorrect_complete":
++            failures.append(row["case"])
++        if (label == "candidate" and status == "explicit_partial"
++                and row["case"] not in PARTIAL_BOUNDARIES):
++            required_exact_partials.append(row["case"])
++        print(label, row["case"], status, "expected", row["expected_lines"], "actual", actual,
++              row["incomplete"], flush=True)
++receipt = {"baseline_revision": "4a901629", "identities_before": before, "identities_after": after,
++           "source_unchanged": before == after, "native_ok": native_ok, "native": native,
++           "counts": counts, "declared_partial_boundaries": sorted(PARTIAL_BOUNDARIES),
++           "required_exact_partials": required_exact_partials, **records}
++(artifacts / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
++print(json.dumps({"native_ok": native_ok, "source_unchanged": before == after,
++                  "counts": counts, "candidate_errors": failures,
++                  "required_exact_partials": required_exact_partials}), flush=True)
++raise SystemExit(not native_ok or before != after or bool(failures) or bool(required_exact_partials))
+*** End Patch

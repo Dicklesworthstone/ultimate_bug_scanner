@@ -10,6 +10,13 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Track native JavaScript `Map` entries through typed primitive keys, shallow
+  aliases, selected helpers, saved methods and ordered mutations. Keep clean
+  overwrites, deleted entries, counts and ordinary object properties separate
+  from stored input. Preserve argument effects and native receiver errors;
+  unsupported iterators, ownership escapes and custom serialization report
+  incomplete analysis instead of certifying unproved clean results.
+
 - Track proven native Python `itertools.batched` identities through captured
   aliases and selected helper defaults. Preserve bounded lazy batches, shared
   child cursors, clean tuple positions, short and strict batches, and caught

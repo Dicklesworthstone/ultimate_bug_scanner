@@ -44,12 +44,17 @@ WIDENED = '<widened>'
 _ARRAY_WRITE_CONTRACT = ('array-write-contract',)
 _METHOD_LOOKUP_CONTRACT = ('method-lookup-contract',)
 _OBJECT_READ_CONTRACT = ('object-read-contract',)
-_HEAP_METADATA = {_ARRAY_WRITE_CONTRACT, _METHOD_LOOKUP_CONTRACT, _OBJECT_READ_CONTRACT}
+_HEAP_CONTRACTS = {_ARRAY_WRITE_CONTRACT, _METHOD_LOOKUP_CONTRACT, _OBJECT_READ_CONTRACT}
+_MAP_DATA = ('map-data',)
+_HEAP_METADATA = {*_HEAP_CONTRACTS, _MAP_DATA}
 _OPAQUE_CALLABLE = ('builtin', 'opaque-callable')
 _ARRAY_FROM = ('builtin', 'Array.from')
 _ARRAY_AT = ('builtin', 'Array.prototype.at')
 _ARRAY_FILL = ('builtin', 'Array.prototype.fill')
 _REFLECT_SET = ('builtin', 'Reflect.set')
+_MAP = ('builtin', 'Map')
+_MAP_METHODS = {('builtin', 'Map.prototype.' + name): name
+                for name in ('set', 'get', 'has', 'delete', 'clear')}
 _OBJECT_PROJECTION_NAMES = ('keys', 'values', 'entries', 'fromEntries', 'groupBy')
 _OBJECT_CALLABLES = {('builtin', 'Object.' + name): name
                      for name in (*_OBJECT_PROJECTION_NAMES, 'assign')}
@@ -502,7 +507,7 @@ class _Fact(frozenset):
     """
 
     def __new__(cls, traces=(), refs=(), *, absent=False, non_array=None, scalar_alternative=None,
-                key_value=_INHERIT_KEY):
+                key_value=_INHERIT_KEY, key_type=_INHERIT_KEY):
         value = super().__new__(cls, traces)
         object.__setattr__(value, 'refs', frozenset(refs))
         object.__setattr__(value, 'absent', absent)
@@ -515,6 +520,11 @@ class _Fact(frozenset):
         # aliases and selected heap slots keep it without rereading old source.
         object.__setattr__(value, 'key_value', getattr(traces, 'key_value', None)
                            if key_value is _INHERIT_KEY else key_value)
+        # Keyed collections compare primitive types before their values; a
+        # numeric key and its string spelling are different Map entries.
+        object.__setattr__(value, 'key_type', (getattr(traces, 'key_type', None)
+                           if key_type is _INHERIT_KEY else key_type)
+                           if value.key_value is not None else None)
         return value
 
     def __setattr__(self, name, value):
@@ -529,14 +539,16 @@ class _Fact(frozenset):
                 and self.absent == getattr(other, 'absent', False)
                 and self.non_array == getattr(other, 'non_array', False)
                 and self.scalar_alternative == getattr(other, 'scalar_alternative', False)
-                and self.key_value == getattr(other, 'key_value', None))
+                and self.key_value == getattr(other, 'key_value', None)
+                and self.key_type == getattr(other, 'key_type', None))
 
     def __ne__(self, other):
         return not self == other
 
     def __hash__(self):
         # Retain the frozenset hash for ordinary scalar facts.
-        return (hash((frozenset(self), self.refs, self.absent, self.non_array, self.scalar_alternative, self.key_value))
+        return (hash((frozenset(self), self.refs, self.absent, self.non_array, self.scalar_alternative,
+                      self.key_value, self.key_type))
                 if self.refs or self.absent or self.non_array or self.scalar_alternative or self.key_value is not None
                 else frozenset.__hash__(self))
 
@@ -548,6 +560,10 @@ _ABSENT = _Fact(absent=True)
 
 def _refs(fact):
     return getattr(fact, 'refs', frozenset())
+
+
+def _map_ref(ref):
+    return len(ref) > 2 and ref[2] == 'map'
 
 
 def _function_scope(ref):
@@ -648,7 +664,8 @@ def _materialize(fact, heap, seen=frozenset(), *, budget=None, array_lengths=Non
         else:
             if context:
                 unsupported('Drizzle SQL chunk requires unsupported wrapper semantics')
-            pending.extend(('fact', value, '', opaque or bool(context)) for value in slots.values())
+            pending.extend(('fact', value, '', opaque or bool(context))
+                           for name, value in slots.items() if name not in _HEAP_METADATA)
     return result
 
 
@@ -680,6 +697,9 @@ def _join(*facts):
                  scalar_alternative=any(getattr(fact, 'scalar_alternative', False) for fact in nonempty),
                  key_value=(getattr(first, 'key_value', None) if all(
                      getattr(fact, 'key_value', None) == getattr(first, 'key_value', None) for fact in nonempty)
+                     else None),
+                 key_type=(getattr(first, 'key_type', None) if all(
+                     getattr(fact, 'key_type', None) == getattr(first, 'key_type', None) for fact in nonempty)
                      else None))
 
 
@@ -693,7 +713,7 @@ def _step(fact, name):
     return _Fact(traces, _refs(fact), absent=getattr(fact, 'absent', False),
                  non_array=getattr(fact, 'non_array', False),
                  scalar_alternative=getattr(fact, 'scalar_alternative', False),
-                 key_value=getattr(fact, 'key_value', None))
+                 key_value=getattr(fact, 'key_value', None), key_type=getattr(fact, 'key_type', None))
 
 
 def _alternatives(*facts):
@@ -710,6 +730,9 @@ def _alternatives(*facts):
                  key_value=(getattr(facts[0], 'key_value', None) if facts and all(
                      getattr(fact, 'key_value', None) == getattr(facts[0], 'key_value', None) for fact in facts)
                      else None),
+                 key_type=(getattr(facts[0], 'key_type', None) if facts and all(
+                     getattr(fact, 'key_type', None) == getattr(facts[0], 'key_type', None) for fact in facts)
+                     else None),
                  scalar_alternative=(getattr(result, 'scalar_alternative', False)
                      or bool(_refs(result)) and any(not _refs(fact) and not getattr(fact, 'absent', False)
                                                    for fact in facts)))
@@ -724,7 +747,7 @@ def _sql_transfer(fact, state):
                   for trace in fact), _refs(fact), absent=getattr(fact, 'absent', False),
                  non_array=getattr(fact, 'non_array', False),
                  scalar_alternative=getattr(fact, 'scalar_alternative', False),
-                 key_value=getattr(fact, 'key_value', None))
+                 key_value=getattr(fact, 'key_value', None), key_type=getattr(fact, 'key_type', None))
 
 
 class _State(dict):
@@ -806,7 +829,7 @@ def _join_states(*states):
         objects = [state.heap[ref] for state in states if ref in state.heap]
         keys = set().union(*(slots.keys() for slots in objects))
         result.heap[ref] = {key: _alternatives(*(slots.get(key, slots.get(None, _ABSENT)) for slots in objects)) for key in keys}
-        for key in _HEAP_METADATA & keys:
+        for key in _HEAP_CONTRACTS & keys:
             result.heap[ref][key] = frozenset()
     result.weak_refs = set().union(*(state.weak_refs for state in states))
     result.written_cells = set().union(*(state.written_cells for state in states))
@@ -1462,6 +1485,34 @@ class _Flow:
             self.effects[key] = _join(self.effects.get(key, frozenset()), fact)
 
     def materialize(self, fact, state):
+        if self.engine.tracks_map_keys:
+            # Native Map entries do not participate in ordinary serialization.
+            # A custom hook can read them (including through a captured cell);
+            # excluding that storage is safe only without such a protocol.
+            pending, seen = list(_refs(fact)), set()
+            while pending:
+                ref = pending.pop()
+                if ref in seen:
+                    continue
+                seen.add(ref)
+                slots = state.heap.get(ref, {})
+                owners = [slots, state.heap.get(('builtin', 'Object.prototype'), {})]
+                if _map_ref(ref):
+                    owners.append(state.heap.get(('builtin', 'Map.prototype'), {}))
+                if ref in state.array_lengths:
+                    owners.append(state.heap.get(('builtin', 'Array.prototype'), {}))
+                if _function_scope(ref) is not None or ref in _MAP_METHODS or ref == _MAP:
+                    owners.append(state.heap.get(('builtin', 'Function.prototype'), {}))
+                self.engine.budget.spend(1 + sum(len(owner) for owner in owners))
+                hooks = [value for owner in owners for name, value in owner.items()
+                         if name in {'toJSON', 'toString', 'valueOf', None, '__proto__', *_HEAP_CONTRACTS}]
+                if hooks and (self.map_reachable(_Fact(refs=(ref,)), state)
+                              or any(self.map_reachable(value, state) for value in hooks)):
+                    self.incomplete.add('Map materialization requires supported serialization and coercion protocols')
+                    break
+                for name, value in slots.items():
+                    if name not in _HEAP_METADATA:
+                        pending.extend(_refs(value) - seen)
         return _materialize(fact, state.heap, budget=self.engine.budget,
                             array_lengths=state.array_lengths, incomplete=self.incomplete)
 
@@ -1500,7 +1551,7 @@ class _Flow:
                 ref = ('builtin', 'drizzle.' + provider)
                 state.heap.setdefault(ref, {})
                 return _Fact(refs=(ref,))
-        if name in {'Object', 'Array', 'Reflect', 'Function'} and not any(
+        if name in {'Object', 'Array', 'Reflect', 'Function', 'Map'} and not any(
                 local == name and begin == key[1]
                 for begin, _end, local in self.engine.binding_regions[key[0]]):
             # These identities are shared by aliases. A spelling-based check
@@ -1582,9 +1633,10 @@ class _Flow:
         self.engine.budget.spend(1 + len(slots))
         if ref in state.array_lengths and state.array_lengths[ref] is None:
             return None
-        if any(key in slots for key in (None, '__proto__', *_HEAP_METADATA)):
+        if any(key in slots for key in (None, '__proto__', *_HEAP_CONTRACTS)):
             return None
-        keys = [key for key in slots if not (ref in state.array_lengths and key == 'length')]
+        keys = [key for key in slots if key not in _HEAP_METADATA
+                and not (ref in state.array_lengths and key == 'length')]
         if any(not isinstance(key, str) or getattr(slots[key], 'absent', False)
                or _OPAQUE_CALLABLE in _refs(slots[key]) for key in keys):
             return None
@@ -1661,6 +1713,29 @@ class _Flow:
         selected = []
         for ref in _refs(fact):
             slots = state.heap.get(ref, {})
+            if _map_ref(ref) or ref == ('builtin', 'Map.prototype'):
+                prototype = state.heap.get(('builtin', 'Map.prototype'), {})
+                if any(marker in slots or marker in prototype for marker in _HEAP_CONTRACTS):
+                    self.incomplete.add('Map property access requires ordinary member lookup')
+                if key is None:
+                    self.incomplete.add('Map member lookup requires a known property')
+                elif key == 'constructor':
+                    self.incomplete.add('Map constructor member lookup requires supported native identity')
+                elif key not in slots and ref != ('builtin', 'Map.prototype') and key in prototype:
+                    selected.append(prototype[key])
+                    continue
+                elif (key in {*_MAP_METHODS.values(), 'size'} and key not in slots
+                      and not any(name in slots or name in prototype
+                                  for name in (None, '__proto__', *_HEAP_CONTRACTS))):
+                    if key == 'size' and _map_ref(ref):
+                        selected.append(_Fact(non_array=True))
+                    elif key != 'size':
+                        native = ('builtin', 'Map.prototype.' + key)
+                        state.heap.setdefault(native, {})
+                        selected.append(_Fact(refs=(native,)))
+                    else:
+                        self.incomplete.add('Map.size requires a native Map receiver')
+                    continue
             if ref == ('builtin', 'Object'):
                 if key is None:
                     # Implicit native members are absent from slots. A
@@ -1711,7 +1786,7 @@ class _Flow:
             if index is not None and length is not None and index >= length:
                 continue  # truncated elements and out-of-bounds reads are undefined
             if key is None:
-                value = _alternatives(*slots.values())
+                value = _alternatives(*(value for name, value in slots.items() if name not in _HEAP_METADATA))
                 if any(_function_scope(child) is not None for child in _refs(value)):
                     # An unresolved key can select no property, even when
                     # every stored value names the same function. Preserve
@@ -2016,6 +2091,8 @@ class _Flow:
         unknown_scalar = (input_kind not in {'present', 'noniterable'}
                           and (not _refs(fact) or frozenset(fact)))
         unknown_iterator = array and any(ref not in state.array_lengths for ref in _refs(fact))
+        if array and any(_map_ref(ref) for ref in _refs(fact)):
+            self.incomplete.add('Map destructuring requires supported iterator semantics')
         if unusable or unknown_scalar or unknown_iterator:
             self.throws.append((frozenset(), state.copy()))
         return unusable
@@ -2210,6 +2287,8 @@ class _Flow:
                 spread = self.value(begin, right, state)
                 if array:
                     refs = _refs(spread)
+                    if any(_map_ref(ref) for ref in refs):
+                        self.incomplete.add('Map array spread requires supported iterator semantics')
                     lengths = [state.array_lengths.get(parent) for parent in refs]
                     if (not unknown_offset and refs and not frozenset(spread)
                             and lengths[0] is not None
@@ -4124,6 +4203,26 @@ class _Flow:
                     fact = self.mutation_call(native, ranges, values, state, prepared, location=cursor)
                     cursor = closing + 1
                     continue
+            map_call = re.match(r'\s*\.\s*([A-Za-z_$][\w$]*)\s*\(', code[cursor:end])
+            if map_call is not None and any(_map_ref(ref) for ref in _refs(fact)):
+                opening = cursor + map_call.end() - 1
+                closing = self.pairs.get(opening)
+                if closing is None or closing >= end:
+                    self.incomplete.add('Map postfix call is incomplete')
+                    break
+                method = map_call.group(1)
+                native = self.map_method_target(fact, method, state)
+                arguments = [(left, right) for left, right in _chunks(code, opening + 1, closing)
+                             if self.engine.code[left:right].strip()]
+                values, prepared, ranges = self.evaluate_call_arguments(native, arguments, state)
+                if native is None:
+                    self.incomplete.add('Map postfix requires a known native method')
+                    self.mark_array_write_contracts(fact, state, recursive=True, objects=True)
+                    fact = self.materialize(_join(fact, *values), state)
+                else:
+                    fact = self.mutation_call(native, ranges, values, state, prepared, location=cursor)
+                cursor = closing + 1
+                continue
             match = re.match(r'\s*\.\s*(splice|copyWithin|flat|flatMap|map|forEach|reduce|reduceRight|some|every|filter|find|findIndex|findLast|findLastIndex|slice|concat|sort|toSorted|toReversed|toSpliced|with|at|fill)\s*\(', code[cursor:end])
             if match is None:
                 break
@@ -4217,6 +4316,172 @@ class _Flow:
             branches.append(branch)
         self.replace_state(state, _join_states(*branches))
         return _Fact(refs=(result,))
+
+    def map_reachable(self, fact, state):
+        """Recognize native storage or callables hidden in an escaping value."""
+        pending, seen = list(_refs(fact)), set()
+        while pending:
+            ref = pending.pop()
+            if ref in seen:
+                continue
+            seen.add(ref)
+            slots = state.heap.get(ref, {})
+            target = _function_scope(ref)
+            captures = self.engine.capture_keys.get(target, ()) if target is not None else ()
+            self.engine.budget.spend(1 + len(slots) + len(captures))
+            if _map_ref(ref) or ref == _MAP or ref in _MAP_METHODS:
+                return True
+            for value in (*slots.values(), *(_cell_value(key, state) for key in captures)):
+                pending.extend(_refs(value) - seen)
+        return False
+
+    @staticmethod
+    def map_key(value, kind=None):
+        """Prove a finite primitive SameValueZero key without coercion."""
+        if value is _ABSENT or kind in {'null', 'undefined'} and not _refs(value):
+            return ('undefined', 'undefined') if value is _ABSENT else (kind, kind)
+        key, key_type = getattr(value, 'key_value', None), getattr(value, 'key_type', None)
+        if (key is not None and key_type is not None and not frozenset(value) and not _refs(value)
+                and not getattr(value, 'absent', False) and not getattr(value, 'scalar_alternative', False)):
+            return key_type, key
+        return None
+
+    def map_construct(self, prepared, state, location):
+        """Allocate native entry storage separately from ordinary properties.
+
+        Finite native array inputs are consumed after all call arguments.
+        Entries retain shallow values; key type and last-write order remain
+        distinct from JavaScript property enumeration and string coercion.
+        """
+        actual, uncertain, _missing, kinds = prepared
+        values = [value for value, _absent in actual]
+        if location is None or not re.match(r'new\s+', self.engine.text[location:]):
+            self.throws.append((frozenset(), state.copy()))
+            raise _NoNormalCompletion
+        result, data = (self.scope, location, 'map'), (self.scope, location, 'map-data')
+        previous = state.heap.get(data)
+        state.heap[data] = {} if previous is None else dict(previous)
+        if previous is not None:
+            state.weak_refs.update((result, data))
+        state.heap.setdefault(result, {})[_MAP_DATA] = _Fact(refs=(data,))
+        state.own_orders.setdefault(result, ())
+        receiver = _Fact(refs=(result,))
+        constructor = state.heap.get(_MAP, {})
+        if (_refs(constructor.get('prototype', _ABSENT)) != {('builtin', 'Map.prototype')}
+                or any(key in constructor for key in (None, '__proto__', *_HEAP_CONTRACTS))):
+            self.incomplete.add('Map construction requires a proven native prototype')
+        first = values[0] if values else _ABSENT
+        if uncertain is None and (not values or kinds.get(0) in {'null', 'undefined'}):
+            return receiver
+        if uncertain is None and kinds.get(0) == 'noniterable' and not _refs(first):
+            self.throws.append((frozenset(), state.copy()))
+            raise _NoNormalCompletion
+        adder = self.property(receiver, 'set', state)
+        refs = _refs(first)
+        if (uncertain is not None or _refs(adder) != {('builtin', 'Map.prototype.set')}
+                or frozenset(adder) or getattr(adder, 'absent', False)
+                or not refs or frozenset(first) or getattr(first, 'absent', False)
+                or getattr(first, 'scalar_alternative', False)
+                or any(state.array_lengths.get(ref) is None for ref in refs)
+                or not self.ordinary_spread_iterator(refs, state)):
+            self.incomplete.add('Map construction requires a finite native iterable and native set adder')
+            self.write_property(_Fact(refs=(data,)), None, self.materialize(first, state), state)
+            self.throws.append((frozenset(), state.copy()))
+            return receiver
+        branches = []
+        for parent in refs:
+            branch, throws = state.copy(), False
+            length = branch.array_lengths[parent]
+            self.engine.budget.spend(1 + length)
+            for index in range(length):
+                entry = branch.heap[parent].get(str(index), _ABSENT)
+                entries = _refs(entry)
+                if not entries and (entry is _ABSENT or getattr(entry, 'non_array', False)):
+                    self.throws.append((frozenset(), branch.copy()))
+                    throws = True
+                    break
+                if (not entries or frozenset(entry) or getattr(entry, 'absent', False)
+                        or getattr(entry, 'scalar_alternative', False)
+                        or not self.ordinary_heap_object(entry, branch)
+                        or not self.ordinary_spread_iterator(entries, branch)
+                        or any(_OPAQUE_CALLABLE in _refs(branch.heap[ref].get(key, _ABSENT))
+                               for ref in entries for key in ('0', '1'))):
+                    self.incomplete.add('Map entries require ordinary readable key and value properties')
+                    self.write_property(_Fact(refs=(data,)), None, self.materialize(entry, branch), branch)
+                    self.throws.append((frozenset(), branch.copy()))
+                    break
+                keys = [self.map_key(branch.heap[ref].get('0', _ABSENT)) for ref in entries]
+                key = keys[0] if keys and all(key == keys[0] for key in keys) else None
+                value = _alternatives(*(branch.heap[ref].get('1', frozenset()) for ref in entries))
+                if key is None:
+                    self.incomplete.add('Map key equality requires a proven finite primitive key')
+                self.write_property(_Fact(refs=(data,)), key, value, branch)
+            if not throws:
+                branches.append(branch)
+        if not branches:
+            raise _NoNormalCompletion
+        self.replace_state(state, _join_states(*branches))
+        return receiver
+
+    def map_method_target(self, receiver, method, state):
+        target = self.property(receiver, method, state)
+        natives = _refs(target) & _MAP_METHODS.keys()
+        if natives:
+            proven = (len(natives) == 1 and _refs(target) == natives and not frozenset(target)
+                      and not getattr(target, 'absent', False)
+                      and not getattr(target, 'scalar_alternative', False))
+            return ('map' if proven else 'map-unknown'), receiver, (
+                _MAP_METHODS[next(iter(natives))] if len(natives) == 1 else method)
+        if (any(_map_ref(ref) for ref in _refs(receiver))
+                and not any(_function_scope(ref) is not None for ref in _refs(target))):
+            return 'map-unknown', receiver, method
+        return None
+
+    def map_operation(self, receiver, method, prepared, state, location):
+        actual, uncertain, _missing, kinds = prepared
+        values = [value for value, _absent in actual]
+        refs = _refs(receiver)
+        maps = {ref for ref in refs if _map_ref(ref)}
+        if ((location is not None and re.match(r'new\s+', self.engine.text[location:]))
+                or not maps and (refs or getattr(receiver, 'non_array', False))):
+            self.throws.append((frozenset(), state.copy()))
+            raise _NoNormalCompletion
+        known = (bool(maps) and maps == refs and not frozenset(receiver)
+                 and not getattr(receiver, 'absent', False)
+                 and not getattr(receiver, 'scalar_alternative', False))
+        data = _join(*(state.heap.get(ref, {}).get(_MAP_DATA, frozenset()) for ref in maps))
+        if (not known or not _refs(data) or uncertain is not None
+                or any(marker in state.heap.get(ref, {}) for ref in _refs(data)
+                       for marker in _HEAP_CONTRACTS)):
+            self.incomplete.add('Map operation requires known native storage and argument positions')
+            known = False
+        first = values[0] if values else _ABSENT
+        key = self.map_key(first, kinds.get(0)) if uncertain != 0 else None
+        if method != 'clear' and key is None:
+            self.incomplete.add('Map key equality requires a proven finite primitive key')
+        if method == 'set':
+            value = values[1] if len(values) > 1 else frozenset()
+            if uncertain is not None:
+                value = _join(*values[uncertain:])
+            self.write_property(data, key, value, state, optional=not known)
+            return receiver
+        if method == 'get':
+            return self.property(data, key, state)
+        if method in {'delete', 'clear'}:
+            strong = (known and len(maps) == 1 and len(_refs(data)) == 1
+                      and not (maps | _refs(data)) & state.weak_refs)
+            for ref in _refs(data):
+                slots = state.heap.get(ref, {})
+                selected = [key] if method == 'delete' and key is not None else list(slots)
+                if method == 'delete' and key is None:
+                    continue  # an unknown removal cannot certify any entry absent
+                for name in selected:
+                    if name not in _HEAP_METADATA:
+                        old = slots.get(name, slots.get(None, _ABSENT))
+                        slots[name] = _ABSENT if strong else _alternatives(old, _ABSENT)
+            if method == 'clear':
+                return _Fact(non_array=True, key_value='undefined', key_type='undefined')
+        return _Fact(non_array=True)  # has/delete expose Booleans, never stored contents
 
     def object_from_entries(self, prepared, state, location):
         """Construct an ordinary object from finite, proven native entries.
@@ -4578,6 +4843,17 @@ class _Flow:
         receiver_name, dot, method = name.rpartition('.')
         if not dot:
             target = self.reference(name, state)
+            if _MAP in _refs(target):
+                proven = (_refs(target) == {_MAP} and not frozenset(target)
+                          and not getattr(target, 'absent', False)
+                          and not getattr(target, 'scalar_alternative', False))
+                return 'map-constructor' if proven else 'map-unknown', target, 'constructor'
+            natives = _refs(target) & _MAP_METHODS.keys()
+            if natives:
+                proven = (len(natives) == 1 and _refs(target) == natives and not frozenset(target)
+                          and not getattr(target, 'absent', False)
+                          and not getattr(target, 'scalar_alternative', False))
+                return 'map-unbound' if proven else 'map-unknown', target, 'method'
             if _REFLECT_SET in _refs(target):
                 proven = (_refs(target) == {_REFLECT_SET} and not frozenset(target)
                           and not getattr(target, 'absent', False)
@@ -4610,6 +4886,21 @@ class _Flow:
         for key in parts[1:]:
             receiver = self.property(receiver, key, state)
         refs = _refs(receiver)
+        natives = refs & _MAP_METHODS.keys()
+        if natives:
+            owners = (*refs, ('builtin', 'Function.prototype'), ('builtin', 'Object.prototype'))
+            proven = (method == 'call' and len(natives) == 1 and refs == natives
+                      and not frozenset(receiver) and not getattr(receiver, 'absent', False)
+                      and not getattr(receiver, 'scalar_alternative', False)
+                      and not any(key in state.heap.get(owner, {}) for owner in owners
+                                  for key in (method, None, '__proto__', *_HEAP_CONTRACTS)))
+            return 'map-call' if proven else 'map-unknown', receiver, (
+                _MAP_METHODS[next(iter(natives))] if len(natives) == 1 else method)
+        map_target = self.map_method_target(receiver, method, state)
+        if map_target is not None:
+            return map_target
+        if _MAP in refs and method not in {'prototype'}:
+            self.incomplete.add('Map constructor member invocation requires supported native semantics')
         if _REFLECT_SET in refs:
             owners = (_REFLECT_SET, ('builtin', 'Function.prototype'), ('builtin', 'Object.prototype'))
             proven = (method == 'call' and refs == {_REFLECT_SET} and not frozenset(receiver)
@@ -4709,6 +5000,33 @@ class _Flow:
         kind, receiver, method = native
         actual, uncertain, missing, kinds = prepared
         values = [value for value, _missing in actual]
+        if kind == 'map-constructor':
+            return self.map_construct(prepared, state, location)
+        if kind == 'map-unbound':
+            self.throws.append((frozenset(), state.copy()))
+            raise _NoNormalCompletion
+        if kind == 'map-call':
+            if uncertain == 0:
+                self.incomplete.add('Map.call requires known receiver and argument positions')
+                self.mark_array_write_contracts(_join(*values), state, recursive=True, objects=True)
+                return self.materialize(_join(*values), state)
+            if not values or kinds.get(0) in {'null', 'undefined', 'noniterable'}:
+                self.throws.append((frozenset(), state.copy()))
+                raise _NoNormalCompletion
+            shifted = (actual[1:], None if uncertain is None else uncertain - 1,
+                       {index - 1 for index in missing if index > 0},
+                       {index - 1: value_kind for index, value_kind in kinds.items() if index > 0})
+            return self.map_operation(values[0], method, shifted, state, location)
+        if kind == 'map':
+            return self.map_operation(receiver, method, prepared, state, location)
+        if kind == 'map-unknown':
+            self.incomplete.add('Map invocation requires a known native method and supported protocol')
+            self.escape_callbacks(values, state)
+            self.mark_array_write_contracts(_join(receiver, *values), state, recursive=True, objects=True)
+            return self.materialize(_join(receiver, *values), state)
+        if kind == 'reflect' and method == 'apply' and any(
+                (_MAP in _refs(value) or _refs(value) & _MAP_METHODS.keys()) for value in values):
+            self.incomplete.add('Map Reflect.apply requires supported receiver and argument-list semantics')
         if kind == 'reflect-set':
             return self.reflective_set(prepared, state, location)
         if kind == 'reflect-set-call':
@@ -5381,7 +5699,8 @@ class _Flow:
         # Integer-bound transfers read source literals at *actual* argument
         # positions. One spread at the call site can supply zero or many slots.
         bounds = native and (native[0] in {'array-fill-call', 'array-fill-apply', 'projection-call', 'projection-apply',
-                                         'reflect-set', 'reflect-set-call', 'reflect-set-unknown'} or (
+                                         'reflect-set', 'reflect-set-call', 'reflect-set-unknown',
+                                         'map-constructor', 'map', 'map-call', 'map-unknown'} or (
             native[0] == 'object-projection' and native[2] in {'groupBy', 'assign'}) or (
             native[0] == 'reflect' and native[2] == 'apply') or (
             native[0] == 'array' and native[2] in {
@@ -5434,6 +5753,8 @@ class _Flow:
                     return _join(*elements)
                 fact = self.value(opening, right, state)
                 refs = _refs(fact)
+                if any(_map_ref(ref) for ref in refs):
+                    self.incomplete.add('Map argument spread requires supported iterator semantics')
                 lengths = [state.array_lengths.get(ref) for ref in refs]
                 ordinary = positions is None or (
                     not getattr(fact, 'absent', False) and not getattr(fact, 'scalar_alternative', False)
@@ -5648,7 +5969,7 @@ class _Flow:
         # thrown and captured-write values can carry real object identities,
         # unlike the already-materialized ordinary scalar summaries.
         result = _Fact(refs=_refs(fact), non_array=getattr(fact, 'non_array', False),
-                       key_value=getattr(fact, 'key_value', None))
+                       key_value=getattr(fact, 'key_value', None), key_type=getattr(fact, 'key_type', None))
         for trace in fact:
             if trace.origin[0] == 'capture':
                 incoming = _cell_value(trace.origin[1], state)
@@ -5688,7 +6009,7 @@ class _Flow:
         if (re.fullmatch(r'''(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')''', raw, re.S)
                 or re.fullmatch(r'(?:true|false|null|[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?n?)', raw)
                 or raw == 'undefined' and self.global_undefined(start)):
-            key = None
+            key, key_type = None, None
             if self.engine.tracks_property_keys:
                 if (len(raw) >= 2 and raw[0] in '\'"' and raw[-1] == raw[0]
                         and '\\' not in raw[1:-1] and len(raw) <= 1026):
@@ -5698,8 +6019,12 @@ class _Flow:
                 elif (len(raw) <= 17 and re.fullmatch(r'[+-]?(?:0|[1-9][0-9]*)', raw)
                       and abs(int(raw)) <= 9007199254740991):
                     key = str(int(raw))
+                if self.engine.tracks_map_keys and key is not None:
+                    key_type = ('string' if raw.startswith(('"', "'")) else
+                                'boolean' if raw in {'true', 'false'} else
+                                raw if raw in {'null', 'undefined'} else 'number')
             return _Fact(value, _refs(value), absent=getattr(value, 'absent', False), non_array=True,
-                         key_value=key)
+                         key_value=key, key_type=key_type)
         return value
 
     def invalidate_property_key_updates(self, start, end, state):
@@ -5826,6 +6151,9 @@ class _Flow:
                         # Implicit native members are not stored initially.
                         # Their deletion must not make lookup recreate them.
                         for member in (('at', 'fill') if key is None else (key,)):
+                            slots[member] = _ABSENT
+                    if ref == ('builtin', 'Map.prototype') and (key is None or key in _MAP_METHODS.values()):
+                        for member in (_MAP_METHODS.values() if key is None else (key,)):
                             slots[member] = _ABSENT
                     if ref == ('builtin', 'Reflect') and key in {None, 'apply', 'set'}:
                         for member in (('apply', 'set') if key is None else (key,)):
@@ -6092,6 +6420,9 @@ class _Flow:
                 self.escape_callbacks(escaped, state)
                 if not sink and any(_REFLECT_SET in _refs(value) for value in escaped):
                     self.incomplete.add('Reflect.set callable escaped to an unsupported call')
+                if (not sink and self.engine.tracks_map_keys
+                        and self.map_reachable(_join(*escaped), state)):
+                    self.incomplete.add('Map storage or callable escaped to an unsupported call')
             proof_role, proof_value = 'other', None
             if isinstance(callee, _Scope) and callee.generator:
                 # A generator call creates an iterator; it does not execute
@@ -6312,11 +6643,17 @@ class _Flow:
                 facts.append(state[name])
         result = _join(*facts)
         reflect_writer = _REFLECT_SET in _refs(result)
+        map_value = any(_map_ref(ref) or ref == _MAP or ref in _MAP_METHODS for ref in _refs(result))
         opaque_calls = ([match for match in re.finditer(
             r'(?:[)\]>]\s*(?:\?\.\s*)?|\?\.\s*|[\w$)\]>]\s*!\s*)\(', code[start:end])
             if text[start + match.end() - 1] in '(`'
             and (not match.group().startswith('>') or self.generic_arguments_before(start, start + match.start()))]
-            if reflect_writer or self.rule == 'js.taint.sql' and self.engine.drizzle_imports else [])
+            if reflect_writer or map_value or self.rule == 'js.taint.sql' and self.engine.drizzle_imports else [])
+        if map_value and (any(remainder[match.end() - 1] == '('
+                              and text[start + match.end() - 1] == '(' for match in opaque_calls)
+                          or _MAP in _refs(result) and re.match(r'new\s+', text[start:end])):
+            self.incomplete.add('Map requires supported callable and constructor syntax')
+            self.mark_array_write_contracts(result, state, recursive=True, objects=True)
         if reflect_writer and any(remainder[match.end() - 1] == '('
                                   and text[start + match.end() - 1] == '(' for match in opaque_calls):
             # Grouped and returned calls bypass ordinary dispatch. A captured
@@ -6531,6 +6868,8 @@ class _Flow:
         """
         refs = _refs(value)
         arrays = refs & state.array_lengths.keys()
+        if any(_map_ref(ref) for ref in refs):
+            self.incomplete.add('Map for.of requires supported iterator semantics')
         if not arrays:
             return False, None
         if (refs != arrays or frozenset(value) or getattr(value, 'absent', False)
@@ -6923,6 +7262,9 @@ class _Engine:
         key_operations = ['Object.' + name for name in key_constructors]
         if 'Reflect' in text:
             key_operations.append('Reflect.set')
+        self.tracks_map_keys = bool(re.search(r'\bMap\b', code))
+        if self.tracks_map_keys:
+            key_operations.append('Map')
         self.tracks_property_keys = bool(key_operations)
         self.key_construction_label = ' / '.join(key_operations)
         self.has_property_key_updates = self.tracks_property_keys and _KEY_UPDATE.search(code) is not None
@@ -7110,7 +7452,7 @@ class _Engine:
                                        *(default for _, _, default, _ in scope.params
                                          if default is not None),
                                        *(pattern for _, _, _, pattern in scope.params)])
-            or re.search(r'\b(?:Object|Array|Reflect)\b', scope.code[scope.body_start:scope.body_end])
+            or re.search(r'\b(?:Object|Array|Reflect|Map)\b', scope.code[scope.body_start:scope.body_end])
             or any((key[0], key[2]) in self.drizzle_imports | self.drizzle_constructors
                    for key in self.capture_keys[scope])
         }
@@ -7671,7 +8013,7 @@ class _Engine:
                 previous = state.heap[new]
                 slots = {key: _alternatives(previous.get(key, previous.get(None, _ABSENT)), slots.get(key, slots.get(None, _ABSENT)))
                          for key in previous.keys() | slots.keys()}
-            for key in _HEAP_METADATA & slots.keys():
+            for key in _HEAP_CONTRACTS & slots.keys():
                 slots[key] = frozenset()
             collapsed = len(originals) > 1 or collision or _collapsed(new)
             if collapsed or any(old in output.weak_refs for old in originals):
@@ -7930,7 +8272,10 @@ class _Engine:
             choices = [value for value, _ in flow.returns]
             key = getattr(choices[0], 'key_value', None) if choices and final is None else None
             if key is not None and all(getattr(value, 'key_value', None) == key for value in choices):
-                returned = _Fact(returned, non_array=True, key_value=key)
+                key_type = getattr(choices[0], 'key_type', None)
+                returned = _Fact(returned, non_array=True, key_value=key,
+                                 key_type=key_type if all(getattr(value, 'key_type', None) == key_type
+                                                         for value in choices) else None)
         return (returned, flow.effects,
                 {key: flow.materialize(value, final_store) for key, value in writes.items()},
                 joined is not None, throw_value, throw_writes, frozenset(flow.incomplete))

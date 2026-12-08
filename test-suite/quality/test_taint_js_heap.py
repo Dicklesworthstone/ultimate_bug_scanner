@@ -70,6 +70,366 @@ class HeapTaintTests(unittest.TestCase):
     def test_write_through_alias_reaches_original(self):
         self.scan('const box = {}; const alias = box; alias.html = req.query.html; res.send(box.html);', 'xss')
 
+    def test_native_map_empty_constructors_and_shared_aliases(self):
+        for constructor in ('new Map()', 'new Map(null)', 'new Map(undefined)', 'new Map([])'):
+            source = ('const map=' + constructor + '; const alias=map; '
+                      'alias.set("html",req.query.html); res.send(map.get("html"));')
+            with self.subTest(constructor=constructor):
+                self.assert_runtime_sends(source, ['review-input'])
+                self.scan_sort(source, 'xss')
+
+    def test_native_map_finite_initializers_and_last_write_order(self):
+        for entries, expected, rules in (
+            ('[["html",req.query.html]]', ['review-input'], ('xss',)),
+            ('[["html",req.query.html],["html","safe"]]', ['safe'], ()),
+            ('[["html","safe"],["html",req.query.html]]', ['review-input'], ('xss',)),
+            ('[{0:"html",1:req.query.html}]', ['review-input'], ('xss',)),
+        ):
+            source = f'const map=new Map({entries}); res.send(map.get("html"));'
+            with self.subTest(entries=entries):
+                self.assert_runtime_sends(source, expected)
+                self.scan_sort(source, *rules)
+        source = ('const entries=[["html",req.query.html]]; const map=new Map(entries); '
+                  'entries[0][1]="safe"; res.send(map.get("html"));')
+        self.assert_runtime_sends(source, ['review-input'])
+        self.scan_sort(source, 'xss')
+
+    def test_native_map_typed_primitive_keys_remain_distinct(self):
+        for first, second in (('1', '"1"'), ('true', '"true"'), ('false', '"false"'),
+                              ('null', '"null"'), ('undefined', '"undefined"'), ('0', '"0"')):
+            source = (f'const map=new Map([[{first},req.query.html],[{second},"safe"]]); '
+                      f'res.send(map.get({first})); res.send(map.get({second}));')
+            with self.subTest(first=first, second=second):
+                self.assert_runtime_sends(source, ['review-input', 'safe'])
+                self.scan_sort(source, 'xss')
+        for first, second in (('0', '-0'), ('-0', '0')):
+            source = (f'const map=new Map([[{first},req.query.html]]); '
+                      f'map.set({second},"safe"); res.send(map.get({first}));')
+            self.assert_runtime_sends(source, ['safe'])
+            self.scan_sort(source)
+        source = ('const map=new Map(); map.set("__proto__",req.query.html); '
+                  'res.send(map.get("__proto__")); res.send(map.html);')
+        self.assert_runtime_sends(source, ['review-input', None])
+        self.scan_sort(source, 'xss')
+
+    def test_native_map_missing_keys_and_missing_values_are_clean(self):
+        source = ('const map=new Map([["html",req.query.html]]); res.send(map.get("other")); '
+                  'map.set("html"); res.send(map.get("html")); map.set(); res.send(map.get());')
+        self.assert_runtime_sends(source, [None, None, None])
+        self.scan_sort(source)
+        source = 'const map=new Map([[undefined,req.query.html]]); res.send(map.get());'
+        self.assert_runtime_sends(source, ['review-input'])
+        self.scan_sort(source, 'xss')
+
+    def test_native_map_set_return_and_postfix_preserve_identity(self):
+        source = ('const map=new Map(); const same=map.set("html","safe"); '
+                  'same.set("html",req.query.html); res.send(map.get("html"));')
+        self.assert_runtime_sends(source, ['review-input'])
+        self.scan_sort(source, 'xss')
+        for expression in ('new Map().set("html",req.query.html).get("html")',
+                           'new Map([["html",req.query.html]]).get("html")'):
+            source = 'res.send(' + expression + ');'
+            self.assert_runtime_sends(source, ['review-input'])
+            self.scan_sort(source, 'xss')
+        source = ('const map=new Map(); map.set("html",req.query.html).set("html","safe"); '
+                  'res.send(map.get("html"));')
+        self.assert_runtime_sends(source, ['safe'])
+        self.scan_sort(source)
+
+    def test_native_map_clean_overwrites_and_unrelated_keys(self):
+        source = ('const map=new Map([["html",req.query.html],["other","safe"]]); '
+                  'res.send(map.get("other")); map.set("html","safe"); res.send(map.get("html"));')
+        self.assert_runtime_sends(source, ['safe', 'safe'])
+        self.scan_sort(source)
+        source = ('const map=new Map([["html",req.query.html]]); map.set("other","safe"); '
+                  'res.send(map.get("html"));')
+        self.assert_runtime_sends(source, ['review-input'])
+        self.scan_sort(source, 'xss')
+
+    def test_native_map_stored_objects_are_shallow_live_aliases(self):
+        for mutation in ('box.html=req.query.html;', 'map.get("box").html=req.query.html;'):
+            source = ('const box={html:"safe"}; const map=new Map([["box",box]]); '
+                      + mutation + ' res.send(box.html); res.send(map.get("box").html);')
+            with self.subTest(mutation=mutation):
+                self.assert_runtime_sends(source, ['review-input', 'review-input'])
+                self.scan_sort(source, 'xss', 'xss')
+        source = ('const box={html:"safe"}; const map=new Map(); map.set("html",box.html); '
+                  'box.html=req.query.html; res.send(map.get("html"));')
+        self.assert_runtime_sends(source, ['safe'])
+        self.scan_sort(source)
+
+    def test_native_map_helpers_preserve_storage_and_factory_contexts(self):
+        source = ('function put(map,key,value){map.set(key,value);return map;} '
+                  'const first=new Map(); const second=new Map(); '
+                  'put(first,"html",req.query.html); put(second,"html","safe"); '
+                  'res.send(first.get("html")); res.send(second.get("html"));')
+        self.assert_runtime_sends(source, ['review-input', 'safe'])
+        self.scan_sort(source, 'xss')
+        source = ('function make(value){return new Map([["html",value]]);} '
+                  'const first=make(req.query.html); const second=make("safe"); '
+                  'res.send(first.get("html")); res.send(second.get("html"));')
+        self.assert_runtime_sends(source, ['review-input', 'safe'])
+        self.scan_sort(source, 'xss')
+        source = ('function key(){return "html";} function put(map,key,value){map.set(key,value);} '
+                  'const map=new Map(); put(map,key(),req.query.html); res.send(map.get("html"));')
+        self.assert_runtime_sends(source, ['review-input'])
+        self.scan_sort(source, 'xss')
+
+    def test_native_map_receiver_and_key_snapshots_precede_arguments(self):
+        cases = (
+            ('let map=new Map(); const original=map; '
+             'function value(){map=new Map(); return req.query.html;} '
+             'map.set("html",value()); res.send(original.get("html")); res.send(map.get("html"));',
+             ['review-input', None]),
+            ('const map=new Map(); let key="html"; '
+             'function value(){key="other";return req.query.html;} '
+             'map.set(key,value()); res.send(map.get("html")); res.send(map.get("other"));',
+             ['review-input', None]),
+            ('const map=new Map(); const box={html:"safe"}; '
+             'map.set("box",box,(box.html=req.query.html)); res.send(map.get("box").html);',
+             ['review-input']),
+            ('const map=new Map(); function value(){map.set("html",req.query.html);return "safe";} '
+             'map.set("html",value()); res.send(map.get("html"));', ['safe']),
+        )
+        for source, expected in cases:
+            with self.subTest(source=source):
+                self.assert_runtime_sends(source, expected)
+                self.scan_sort(source, *(('xss',) if 'review-input' in expected else ()))
+
+    def test_native_map_captured_native_method_precedes_argument_mutation(self):
+        source = ('const map=new Map(); function value(){map.set=function(){return map;}; '
+                  'return req.query.html;} map.set("html",value()); res.send(map.get("html"));')
+        self.assert_runtime_sends(source, ['review-input'])
+        self.scan_sort(source, 'xss')
+        source = ('const Native=Map; Map=function(){return {};}; const map=new Native(); '
+                  'map.set("html",req.query.html); res.send(map.get("html"));')
+        self.assert_runtime_sends(source, ['review-input'])
+        self.scan_sort(source, 'xss')
+
+    def test_native_map_borrowed_call_preserves_captured_functions(self):
+        for setup, call in (
+            ('const put=map.set;', 'put.call(map,"html",req.query.html)'),
+            ('const put=Map.prototype.set;', 'put.call(map,"html",req.query.html)'),
+            ('const put=map.set; map.set=function(){return map;};',
+             'put.call(map,"html",req.query.html)'),
+        ):
+            source = 'const map=new Map(); ' + setup + call + '; res.send(map.get("html"));'
+            with self.subTest(call=call, setup=setup):
+                self.assert_runtime_sends(source, ['review-input'])
+                self.scan_sort(source, 'xss')
+        source = ('const map=new Map([["html",req.query.html]]); const get=map.get; '
+                  'res.send(get.call(map,"html"));')
+        self.assert_runtime_sends(source, ['review-input'])
+        self.scan_sort(source, 'xss')
+
+    def test_native_map_metadata_and_native_return_values_are_clean(self):
+        source = ('const map=new Map([["html",req.query.html]]); '
+                  'res.send(map.size); res.send(map.has("html")); res.send(map.has("other")); '
+                  'res.send(map.set("other",req.query.html)); res.send(map.delete("other")); '
+                  'res.send(map.clear());')
+        self.assert_runtime_sends(source, [1, True, False, {}, True, None])
+        self.scan_sort(source)
+
+    def test_native_map_delete_clear_and_own_properties_are_separate(self):
+        source = ('const map=new Map([["html",req.query.html]]); map.html="safe"; '
+                  'res.send(map.html); map.delete("html"); res.send(map.get("html")); '
+                  'map.set("html",req.query.html); map.clear(); res.send(map.get("html")); res.send(map.html);')
+        self.assert_runtime_sends(source, ['safe', None, None, 'safe'])
+        self.scan_sort(source)
+        source = ('const map=new Map([["html","safe"]]); map.html=req.query.html; '
+                  'map.clear(); res.send(map.html); res.send(map.get("html"));')
+        self.assert_runtime_sends(source, ['review-input', None])
+        self.scan_sort(source, 'xss')
+        source = ('const map=new Map(); map.set("html",req.query.html); map.delete("html"); '
+                  'map.set("html",req.query.html); res.send(map.get("html"));')
+        self.assert_runtime_sends(source, ['review-input'])
+        self.scan_sort(source, 'xss')
+
+    def test_native_map_selected_replacements_and_shadowed_constructor(self):
+        source = ('const map=new Map(); map.set=function(){return map;}; '
+                  'map.set("html",req.query.html); res.send(map.get("html"));')
+        self.assert_runtime_sends(source, [None])
+        self.scan_sort(source)
+        source = ('const map=new Map(); map.get=function(){return req.query.html;}; '
+                  'res.send(map.get("html"));')
+        self.assert_runtime_sends(source, ['review-input'])
+        self.scan_sort(source, 'xss')
+        source = ('function Map(){return {set:function(){return "safe";},get:function(){return "safe";}};} '
+                  'const map=new Map(); map.set("html",req.query.html); res.send(map.get("html"));')
+        self.assert_runtime_sends(source, ['safe'])
+        self.scan_sort(source)
+
+    def test_native_map_brand_and_constructor_errors_preserve_argument_effects(self):
+        for call in ('Map((box.html=req.query.html))',
+                     'Map.prototype.set.call({},"html",(box.html=req.query.html))',
+                     'Map.prototype.get.call(Map.prototype,(box.html=req.query.html))',
+                     'new Map.prototype.set({},"html",(box.html=req.query.html))'):
+            source = ('const box={html:"safe"}; try {' + call
+                      + '; box.html="safe";} catch(error){} res.send(box.html);')
+            with self.subTest(call=call):
+                self.assert_runtime_sends(source, ['review-input'])
+                self.scan_sort(source, 'xss')
+        for call in ('new Map(1)', 'new Map([1])', 'new Map([null])',
+                     'Map.prototype.get.call(null,"html")'):
+            source = 'try {' + call + '; res.send(req.query.html);} catch(error){res.send("caught");}'
+            self.assert_runtime_sends(source, ['caught'])
+            self.scan_sort(source)
+
+    def test_native_map_shared_sink_domains_and_sanitizers(self):
+        self.scan_sort('const map=new Map(); map.set("value",req.query.html); '
+                       'res.send(map.get("value")); eval(map.get("value")); db.query(map.get("value"));',
+                       'xss', 'eval', 'sql')
+        self.scan_sort('const map=new Map(); map.set("value",DOMPurify.sanitize(req.query.html)); '
+                       'res.send(map.get("value")); eval(map.get("value"));', 'eval')
+        self.scan_sort('const map=new Map(); map.set("value",db.escape(req.query.html)); '
+                       'db.query(map.get("value")); res.send(map.get("value"));', 'xss')
+
+    def test_native_map_opaque_calls_find_nested_storage_and_captures(self):
+        cases = (
+            ('const wrapper={map};', 'external(wrapper)', 'return value.map.get("html");'),
+            ('const wrapper=[map];', 'external(wrapper)', 'return value[0].get("html");'),
+            ('const wrapper={inner:{map}};', 'external(wrapper)', 'return value.inner.map.get("html");'),
+            ('const wrapper={map,read:external};', 'wrapper.read()', 'return this.map.get("html");'),
+            ('function read(){return map.get("html");}', 'external(read)', 'return value();'),
+        )
+        for setup, call, body in cases:
+            source = ('const map=new Map([["html",req.query.html]]); ' + setup
+                      + ' res.send(req.query.html); res.send(' + call + ');')
+            with self.subTest(setup=setup, call=call):
+                self.assert_runtime_sends('function external(value){' + body + '} ' + source,
+                                          ['review-input', 'review-input'])
+                self.scan_sort(source, 'xss', partial='Map')
+        source = ('const map=new Map([["html",req.query.html]]); '
+                  'res.send(map); res.send({map}); res.send([map]);')
+        self.assert_runtime_sends(source, [{}, {'map': {}}, [{}]])
+        self.scan_sort(source)
+
+    def test_native_map_iteration_syntax_remains_explicitly_partial(self):
+        for operation in (
+            'for(const [key,value] of map){res.send(value);}',
+            'const alias=map; for(const entry of alias){res.send(entry[1]);}',
+            'const entries=[...map]; res.send(entries[0][1]);',
+            'const [entry]=map; res.send(entry[1]);',
+            'function send(entry){res.send(entry[1]);} send(...map);',
+            'const entries=Array.from(map); res.send(entries[0][1]);',
+        ):
+            source = 'const map=new Map([["html",req.query.html]]); ' + operation
+            with self.subTest(operation=operation):
+                self.assert_runtime_sends(source, ['review-input'])
+                self.scan_sort(source, partial='Map|Array.from')
+        source = ('const map=new Map([["html",req.query.html]]); '
+                  'const copied={...map}; res.send(copied.html);')
+        self.assert_runtime_sends(source, [None])
+        self.scan_sort(source)
+
+    def test_native_map_custom_serialization_and_coercion_remain_partial(self):
+        for operation, output in (
+            ('map.toJSON=function(){return map.get("html");};', 'map'),
+            ('Map.prototype.toJSON=function(){return map.get("html");};', 'map'),
+            ('const wrapper={toJSON:function(){return map.get("html");}};', 'wrapper'),
+            ('const wrapper={map,toJSON:function(){return this.map.get("html");}};', 'wrapper'),
+            ('map.toString=function(){return map.get("html");};', '""+map'),
+            ('map.valueOf=function(){return map.get("html");};', '""+map'),
+            ('map[Symbol.toPrimitive]=function(){return map.get("html");};', '""+map'),
+        ):
+            source = ('const map=new Map([["html",req.query.html]]); ' + operation
+                      + ' res.send(' + output + ');')
+            with self.subTest(operation=operation):
+                self.assert_runtime_sends(source, ['review-input'])
+                self.scan_sort(source, partial='Map')
+
+    def test_native_map_inherited_constructor_lookup_remains_partial(self):
+        for constructor in ('first.constructor', 'Map.prototype.constructor'):
+            source = ('const first=new Map(); const Native=' + constructor
+                      + '; const second=new Native(); second.set("html",req.query.html); '
+                      + 'res.send(second.get("html"));')
+            with self.subTest(constructor=constructor):
+                self.assert_runtime_sends(source, ['review-input'])
+                self.scan_sort(source, partial='Map')
+
+    def test_native_map_read_protocols_never_certify_clean(self):
+        for operation, read in (
+            ('Object.defineProperty(map,"size",{get(){box.html=req.query.html;return 0;}});', 'map.size'),
+            ('Object.defineProperty(Map.prototype,"size",{get(){box.html=req.query.html;return 0;}});', 'map.size'),
+            ('Object.setPrototypeOf(map,{get html(){box.html=req.query.html;return "safe";}});', 'map.html'),
+        ):
+            source = ('const map=new Map(); const box={html:"safe"}; ' + operation
+                      + ' const ignored=' + read + '; res.send(box.html);')
+            with self.subTest(operation=operation):
+                self.assert_runtime_sends(source, ['review-input'])
+                self.scan_sort(source, partial='Map')
+
+    def test_native_map_unsupported_protocols_preserve_independent_findings(self):
+        for operation in (
+            'map.set(req.query.html,"safe");',
+            'map.set({},"safe");',
+            'map.values();', 'map.entries();', 'map.keys();',
+            'map.forEach(value=>value);',
+            'map.getOrInsert("html","safe");',
+            'map.getOrInsertComputed("html",()=> "safe");',
+            'const get=map.get; get.apply(map,["html"]);',
+            'Reflect.apply(map.set,map,["html","safe"]);',
+            'const get=map.get; (get).call(map,"html");',
+            'map.get?.("html");',
+            'external(map);',
+            'new Map(unknown);',
+            'Map.prototype.set=function(){return this;}; new Map([["html","safe"]]);',
+            'delete Map.prototype.get; map.get("html");',
+        ):
+            source = 'const map=new Map(); res.send(req.query.html); ' + operation
+            with self.subTest(operation=operation):
+                self.scan_sort(source, 'xss', partial='Map')
+
+    @unittest.skipUnless(shutil.which('ast-grep') or os.environ.get('UBS_AST_GREP_BIN'),
+                         'real module and meta-runner integration requires ast-grep')
+    def test_native_map_public_formats_selection_and_partial_status(self):
+        cases = (
+            ('set', 'const map=new Map();\nmap.set("html",req.query.html);\nres.send(map.get("html"));\n',
+             [('javascript.taint.xss', 3, 1)], False),
+            ('constructor', 'const map=new Map([["html",req.query.html]]);\nres.send(map.get("html"));\n',
+             [('javascript.taint.xss', 2, 1)], False),
+            ('clean', 'const map=new Map([["html",req.query.html]]);\nmap.set("html","safe");\n'
+             'res.send(map.get("html"));\nres.send(map.size);\n', [], False),
+            ('partial', 'const map=new Map();\nres.send(req.query.html);\nmap.set(unknown,"safe");\n',
+             [('javascript.taint.xss', 2, 1)], True),
+        )
+        artifacts = ROOT / 'test-suite/artifacts/javascript-map-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='formats-', dir=artifacts))
+        for name, source, expected, partial in cases:
+            project = scratch / name
+            project.mkdir()
+            target = project / 'handler.js'
+            target.write_text(source, encoding='utf-8')
+            (project / 'unselected.js').write_text('res.send(req.query.html);\n', encoding='utf-8')
+            for meta, fmt in itertools.product((False, True), ('json', 'sarif')):
+                with self.subTest(case=name, meta=meta, format=fmt):
+                    self.sort_public_report(target, project / f'{meta}-{fmt}', meta=meta, fmt=fmt,
+                                            expected=expected, partial=partial, partial_reason='Map')
+
+    @unittest.skipUnless(shutil.which('ast-grep') or os.environ.get('UBS_AST_GREP_BIN'),
+                         'real meta-runner cache integration requires ast-grep')
+    def test_native_map_public_cache_edit_and_suppression(self):
+        artifacts = ROOT / 'test-suite/artifacts/javascript-map-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='cache-', dir=artifacts))
+        target = scratch / 'handler.js'
+        unsafe = 'const map=new Map();\nmap.set("html",req.query.html);\nres.send(map.get("html"));\n'
+        clean = unsafe.replace('req.query.html', '"safe"')
+        suppressed = unsafe.replace('res.send(map.get("html"));',
+                                    'res.send(map.get("html")); // ubs:ignore[javascript.taint.xss]')
+        for index, (source, expected, hits) in enumerate((
+            (unsafe, [('javascript.taint.xss', 3, 1)], 0),
+            (unsafe, [('javascript.taint.xss', 3, 1)], 1),
+            (clean, [], 0), (suppressed, [], 0),
+            (unsafe, [('javascript.taint.xss', 3, 1)], 1),
+        )):
+            with self.subTest(index=index):
+                target.write_text(source, encoding='utf-8')
+                report = self.sort_public_report(target, scratch / f'cache-{index}', meta=True,
+                                                fmt='json', expected=expected, cache=True)
+                self.assertEqual(report['profile']['cache_hits'], hits, report)
+
     def test_reflect_set_native_identity_aliases_and_helpers(self):
         cases = (
             ('', 'Reflect.set(box,"html",req.query.html)'),
@@ -1138,7 +1498,7 @@ class HeapTaintTests(unittest.TestCase):
         for suffix, prefix in (('mjs', ''), ('js', 'export {}; ')):
             source = prefix + body
             self.assert_runtime_sends(source, ['review-input'], module=True)
-            with tempfile.TemporaryDirectory(prefix='ubs-undefined-esm-') as scratch:
+            with temporary_directory(prefix='ubs-undefined-esm-') as scratch:
                 path = Path(scratch) / ('handler.' + suffix)
                 path.write_text(source, encoding='utf-8')
                 findings = list(taint.run(RunContext(lang='javascript', files=[path])))

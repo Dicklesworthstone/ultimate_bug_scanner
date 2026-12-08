@@ -862,16 +862,16 @@ def run_lifecycle(helper: str, files: Sequence[Path], project_dir: str,
             listing.flush()
             command.extend((helper, "--files-from", listing.name, root))
             environment = dict(os.environ, GOFLAGS="", GOENV="off")
-            result = subprocess.run(command, env=environment, capture_output=True, text=True,
-                                    encoding="utf-8", errors="replace", timeout=timeout)
+            result = subprocess.run(command, env=environment, capture_output=True, timeout=timeout)
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         errors.append(f"Go lifecycle helper failed: {exc}")
         return []
-    if result.stderr:
+    diagnostics = result.stderr.decode("utf-8", errors="replace")
+    if diagnostics:
         # Retain native compiler diagnostics, including its WORK directory.
-        sys.stderr.write(result.stderr)
+        sys.stderr.write(diagnostics)
     if result.returncode:
-        errors.append(f"Go lifecycle helper exited {result.returncode}: {result.stderr.strip()[:300]}")
+        errors.append(f"Go lifecycle helper exited {result.returncode}: {diagnostics.strip()[:300]}")
 
     severity = {"context_cancel": "critical"}
     summaries = {
@@ -891,7 +891,8 @@ def run_lifecycle(helper: str, files: Sequence[Path], project_dir: str,
         "mutex_lock": "Pair Lock() with defer Unlock() to avoid deadlocks when returning early",
     }
     records, pending = [], ""
-    for line in result.stdout.split("\n"):
+    # Text-mode subprocess capture translates CR and CRLF even inside paths.
+    for line in result.stdout.decode("utf-8", errors="replace").split("\n"):
         # The filename may itself contain tabs/newlines/colons. The helper's
         # two final fields contain only fixed text and Go identifiers.
         parts = (pending + line).rsplit("\t", 2)

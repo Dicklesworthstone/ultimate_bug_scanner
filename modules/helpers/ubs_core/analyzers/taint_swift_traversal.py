@@ -298,8 +298,8 @@ SWIFT_NATIVE_SCALARS = frozenset({
 })
 
 
-def swift_wrapper_scope(tokens):
-    """Resolve framework wrapper names using imports and same-file declarations."""
+def swift_import_scope(tokens):
+    """Collect unconditional imports and same-file type or scoped-import shadows."""
     shadows, imports = set(), set()
     type_kinds = {'struct', 'class', 'enum', 'actor', 'protocol', 'typealias', 'associatedtype', 'macro'}
     cursor, conditional_depth = 0, 0
@@ -326,6 +326,11 @@ def swift_wrapper_scope(tokens):
         if scoped and path not in SWIFT_FRAMEWORK_WRAPPERS and path not in SWIFT_NONSTORAGE_ATTRIBUTES:
             shadows.add(path.rsplit('.', 1)[-1])
         cursor += 1
+    return shadows, imports
+
+
+def swift_wrapper_scope(tokens):
+    shadows, imports = swift_import_scope(tokens)
     visible = {}
     for path, name in SWIFT_FRAMEWORK_WRAPPERS.items():
         if path in imports or path.split('.')[0] in imports or (name == 'Published' and 'SwiftUI' in imports):
@@ -1459,7 +1464,7 @@ def swift_source_tokens(tokens, suppressed=frozenset()):
 
 
 def swift_request_source_tokens(tokens, suppressed=frozenset()):
-    """Keep unknown roots, but distinguish lexically bound Vision requests.
+    """Keep unknown roots, but distinguish lexically bound Vision and outbound requests.
 
     This is only a negative source proof, not a source/sink suppression. Every
     req/request occurrence must resolve to a known native declaration in its
@@ -1469,12 +1474,21 @@ def swift_request_source_tokens(tokens, suppressed=frozenset()):
     tokens = tuple(tokens)
     if not swift_source_tokens(tokens, suppressed):
         return False
-    native = {'VNCoreMLRequest', 'VNGenerateImageFeaturePrintRequest', 'VNRecognizeTextRequest'}
     code = tuple(t for t in tokens if t.kind == 'code' and t.value != '\n')
-    if not any(a.value == 'import' and b.value == 'Vision' for a, b in zip(code, code[1:])):
+    frameworks = {
+        'Vision': {'VNCoreMLRequest', 'VNGenerateImageFeaturePrintRequest', 'VNRecognizeTextRequest'},
+        'Foundation': {'URLRequest'}, 'FoundationNetworking': {'URLRequest'},
+    }
+    identifiers = {token.value for token in code}
+    if not any(identifiers & names for names in frameworks.values()):
+        return True
+    shadows, imports = swift_import_scope(code)
+    modules = {name for name, types in frameworks.items() if name in imports and types & identifiers}
+    native = {name for module in modules for name in frameworks[module]}
+    if not modules or shadows & (native | modules):
         return True
     # A locally declared framework type/function can return a web request.
-    if any(b.value in native | {'Vision'} and a.value in {
+    if any(b.value in native | modules and a.value in {
             'class', 'struct', 'enum', 'actor', 'protocol', 'typealias', 'func', 'let', 'var', 'extension'}
            for a, b in zip(code, code[1:])):
         return True
@@ -1482,16 +1496,17 @@ def swift_request_source_tokens(tokens, suppressed=frozenset()):
     budget = Budget()
     newlines = [t.start for t in tokens if t.kind == 'code' and t.value == '\n']
     for index, token in enumerate(significant):
-        if token.kind != 'code' or token.value not in native | {'Vision'}:
+        if token.kind != 'code' or token.value not in native | modules:
             continue
         previous = significant[index - 1].value if index else ''
         following = significant[index + 1].value if index + 1 < len(significant) else ''
-        if token.value == 'Vision':
+        if token.value in modules:
             if previous == 'import' or following == '.' or (index >= 2 and
                     significant[index - 2].value == 'canImport' and previous == '('):
                 continue
             return True
-        if previous == '.' and (index < 2 or significant[index - 2].value != 'Vision'):
+        if previous == '.' and (index < 2 or significant[index - 2].value not in modules
+                                or token.value not in frameworks[significant[index - 2].value]):
             return True
         if previous not in {':', '->', '.'} and following != '(':
             # In particular, a closure/generic/capture binding with the same
@@ -1504,7 +1519,8 @@ def swift_request_source_tokens(tokens, suppressed=frozenset()):
             if len(member) >= 2 and member[0] == '.' and member[1] in {
                     'query', 'parameters', 'params', 'headers', 'content', 'url', 'uri'}:
                 return True
-        if token.kind == 'code' and token.value == 'for':
+        if (token.kind == 'code' and token.value == 'for'
+                and not (index + 1 < len(significant) and significant[index + 1].value == ':')):
             end = index + 1
             while end < len(significant) and significant[end].value not in {'in', '{'}:
                 end += 1
@@ -1517,7 +1533,16 @@ def swift_request_source_tokens(tokens, suppressed=frozenset()):
         return True
     ranges, type_ranges, bindings, declarations = [], [], [], set()
     parents, stack = {}, []
+    conditional, conditional_names = 0, set()
     for index, token in enumerate(significant):
+        if (index and token.kind == 'code' and significant[index - 1].kind == 'code'
+                and significant[index - 1].value == '#'):
+            if token.value == 'if':
+                conditional += 1
+            elif token.value == 'endif':
+                conditional -= 1
+        if conditional and token.value in {'req', 'request'}:
+            conditional_names.add(token.start)
         parents[index] = stack[-1] if stack else ''
         if token.kind == 'code' and token.value in {'(', '[', '{'}:
             stack.append(token.value)
@@ -1534,8 +1559,10 @@ def swift_request_source_tokens(tokens, suppressed=frozenset()):
             if opening < len(significant):
                 type_ranges.append((opening, swift_close(significant, opening)))
 
+    native_types = native | {module + '.' + name for module in modules for name in frameworks[module]}
+
     def native_type(part):
-        return swift_text(part).rstrip('?!') in native | {'Vision.' + name for name in native}
+        return swift_text(part).rstrip('?!') in native_types
 
     # Parameters are bound only in their own body, never a sibling function.
     for index, token in enumerate(significant):
@@ -1555,7 +1582,7 @@ def swift_request_source_tokens(tokens, suppressed=frozenset()):
             if len(pieces) != 2 or not pieces[0]:
                 continue
             name = pieces[0][-1]
-            if name.value in native | {'Vision'}:
+            if name.value in native | modules:
                 return True
             if name.value not in {'req', 'request'}:
                 continue
@@ -1600,12 +1627,29 @@ def swift_request_source_tokens(tokens, suppressed=frozenset()):
             while ending < len(significant) and significant[ending].value not in {'(', '{', ';', '}'}:
                 ending += 1
             known = ending < len(significant) and significant[ending].value == '(' and native_type(significant[position:ending])
+            if known:
+                # A constructor followed by a chain, cast, or subscript may
+                # initialize the binding with a different type.
+                close = swift_close(significant, ending)
+                if close + 1 < len(significant):
+                    after = significant[close + 1]
+                    newline = (bisect_right(newlines, significant[close].end - 1)
+                               < bisect_right(newlines, after.start))
+                    known = (after.value in {';', '}'} or newline and after.kind == 'code'
+                             and re.fullmatch(r'[A-Za-z_]\w*', after.value)
+                             and after.value not in {'as', 'is'})
         else:
             known = False
         if not known:
             return True
         containing = [(a, b) for a, b in ranges if a < index < b]
         scope = max(containing, default=(-1, len(significant)))
+        if (any(t.value == 'URLRequest' for t in significant[position:ending])
+                and (scope[0] < 0 or scope in type_ranges or name.start in conditional_names)):
+            # Only an unconditional local declaration proves the outgoing
+            # binding. An alternative build or inherited member can resolve a
+            # module/field spelling differently at a subsequent use.
+            return True
         start = scope[0] if scope in type_ranges else index
         bindings.append((name.value, start, scope[1], scope in type_ranges))
         declarations.add(name.start)
@@ -1634,6 +1678,7 @@ def swift_request_source_tokens(tokens, suppressed=frozenset()):
         if following == ':' and previous in {'(', ','} and parents[index] == '(':
             continue  # actual argument label, not a value
         if not any(name == token.value and start <= index < end and (previous != '.' or field)
+                   and not any(start < opening < index < close for opening, close in type_ranges)
                    for name, start, end, field in bindings):
             return True
     return False
@@ -5579,7 +5624,25 @@ def file_url_read_offsets(path, text):
 
     An opaque or incomplete summary cannot authorize a file-only exemption.
     """
-    parser = SwiftParser(text)
+    tokens = swift_validated_tokens(text)
+    # A proof is an exemption for a particular String/Data(contentsOf:)
+    # call. Other labels such as FileHandle.write(contentsOf:) cannot earn
+    # that exemption or require analyzing unrelated callbacks to deny one.
+    def has_reader(items):
+        significant = tuple(t for t in items if t.kind != 'code' or t.value != '\n')
+        for i, token in enumerate(significant):
+            if any(has_reader(part) for part in token.parts):
+                return True
+            if (token.kind == 'code' and token.value in {'String', 'Data'}
+                    and i + 1 < len(significant) and significant[i + 1].value == '('):
+                close = swift_close(significant, i + 1)
+                if any(t.kind == 'code' and t.value == 'contentsOf' for t in significant[i + 2:close]):
+                    return True
+        return False
+
+    if not has_reader(tokens):
+        return frozenset()
+    parser = SwiftParser(text, tokens)
     engine = SwiftEngine(path, text, 'path', parser)
     engine.analyze()
     return frozenset(offset for offset, value in engine.url_reads.items()

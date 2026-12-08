@@ -132,6 +132,50 @@ class SwiftScopedFlowTests(unittest.TestCase):
         target.write_text(source, encoding='utf-8')
         self.assertTrue(list(scan(SimpleNamespace(project_dir=self.artifacts, files=[target]))))
 
+    def test_native_outbound_request_is_not_an_incoming_web_source(self):
+        for module in ('Foundation', 'FoundationNetworking'):
+            for qualifier in ('', module + '.'):
+                with self.subTest(module=module, qualifier=qualifier):
+                    source = f'''import {module}
+                    func fetch(_ url: URL) async throws {{
+                        var request = {qualifier}URLRequest(url: url)
+                        request.setValue("bytes=0-10", forHTTPHeaderField: "Range")
+                        _ = try await URLSession.shared.data(for: request)
+                    }}'''
+                    self.assertFalse(swift_request_source_tokens(swift_validated_tokens(source)))
+
+    def test_outbound_constructor_does_not_exempt_unknown_or_inbound_requests(self):
+        for declaration, tail in (
+            ('', 'request = untyped()'),
+            ('', 'let request = URLRequest(url: url)\n class Child: Base { func run() { use(request) } }'),
+            ('struct URLRequest {}', 'var request = URLRequest(url: url)'),
+            ('typealias URLRequest = Proxy', 'let request = URLRequest(url: url)'),
+            ('', '#if SPECIAL\nlet request = URLRequest(url: url)\n#endif'),
+            ('', 'let request = URLRequest(url: url).makeInbound()'),
+            ('', 'let request = URLRequest(url: url)\n .makeInbound()'),
+            ('', 'let request = URLRequest(url: url)\n consume(upload.filename)'),
+            ('', 'let request = URLRequest(url: url)\n callbacks { request in consume(request) }'),
+        ):
+            with self.subTest(declaration=declaration, tail=tail):
+                source = 'import Foundation\n' + declaration + '\nfunc f() {\n' + tail + '\nconsume(request)\n}'
+                self.assertTrue(swift_request_source_tokens(swift_validated_tokens(source)))
+        self.check('''
+            import Foundation
+            func fetch(req: Request) async throws {
+                let request = URLRequest(url: URL(string: req.query["url"]!)!)
+                _ = try await URLSession.shared.data(for: request)
+                _ = String(contentsOfFile: req.query["file"]!)
+            }
+        ''', (5,), policy='path')
+
+        from ubs_core.swift_detectors.outbound_url import scan
+        path = self.artifacts / 'outbound-source.swift'
+        path.write_text('import Foundation\nfunc fetch(req: Request) async throws {\n'
+                        '    let request = URLRequest(url: URL(string: req.query["url"]!)!)\n'
+                        '    _ = try await URLSession.shared.data(for: request)\n}\n', encoding='utf-8')
+        rows = list(scan(SimpleNamespace(project_dir=self.artifacts, files=[path])))
+        self.assertEqual([(r['rule'], r['line']) for r in rows], [('swift.taint.outbound-url', 4)])
+
     def test_native_request_negative_proof_keeps_unknown_shadowing_and_sources(self):
         prefix = 'import Vision\nlet request = VNGenerateImageFeaturePrintRequest()\n'
         tails = (

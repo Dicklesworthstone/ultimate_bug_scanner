@@ -197,6 +197,20 @@ class SwiftProductionCompletenessTests(unittest.TestCase):
                 self.assertIn('swift.memory.timers', rules)
                 self.assertIn('swift.taint.analysis-limited', rules)
 
+    def test_model_store_client_request_completes_with_ordinary_findings(self):
+        target = FIXTURES / 'ios/Sources/ModelStore.swift'
+        source = target.read_text(encoding='utf-8')
+        for policy in ('path', 'header', 'redirect', 'outbound'):
+            with self.subTest(policy=policy):
+                self.assertEqual(flow_findings(target, source, policy, recover=True), [])
+        project = self.artifacts / 'model-store'
+        project.mkdir()
+        shutil.copy2(target, project)
+        for fmt in ('json', 'sarif'):
+            with self.subTest(format=fmt):
+                _, report = self.scan(project, fmt, 'model-store-' + fmt)
+                self.assert_complete(report, fmt, 1)
+
     def test_raw_strings_and_callbacks_retain_security_findings_in_public_reports(self):
         project = self.artifacts / 'security'
         project.mkdir()

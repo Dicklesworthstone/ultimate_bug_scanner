@@ -919,6 +919,10 @@ load_ignore_patterns(){
   # a trailing slash and a leading ./ are dropped, like .gitignore lines.
   local file="$1" line csv="" seen=","
   [[ -f "$file" ]] || return 0
+  if [[ -n "$POLICY_INPUTS_FILE" ]]; then
+    printf '%s\0' "${2:-$file}" >> "$POLICY_INPUTS_FILE" ||
+      refuse_scan "invalid-config" "Could not record the ignore policy input" ""
+  fi
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line#"${line%%[![:space:]]*}"}"
     line="${line%"${line##*[![:space:]]}"}"
@@ -1628,6 +1632,7 @@ SCAN_CONFIG_PATH=""
 SCAN_CONFIG_EXPLICIT=0
 SCAN_CONFIG_DISABLED=0
 SCAN_CONFIG_DIGEST=""
+POLICY_INPUTS_FILE=""
 SCAN_FILES_OPTION=0
 SCAN_ENV_SKIP_SET="${UBS_SKIP_CATEGORIES+x}"
 SCAN_ENV_RULES_SET="${UBS_RULES+x}"
@@ -1746,15 +1751,15 @@ validate_report_destinations(){
   done
   python3 - "${1:-arguments}" "${SOURCE_PROJECT_DIR:-$PROJECT_DIR}" "$PROJECT_DIR" \
     "$SINGLE_FILE_TARGET" "$FILTERED_PROJECT_DIR" "$WORKSPACE_MIRROR_MAP" "$TMPDIR_RUN" \
-    "$COMPARISON_FILE" "${#SCAN_FILES[@]}" "${SCAN_FILES[@]}" "${destinations[@]}" <<'PYREPORTPATHS'
+    "$COMPARISON_FILE" "$POLICY_INPUTS_FILE" "${#SCAN_FILES[@]}" "${SCAN_FILES[@]}" "${destinations[@]}" <<'PYREPORTPATHS'
 import os
 from pathlib import Path
 import sys
 
-phase, source_root, scan_root, single, filtered, mirror_map, scratch, baseline = sys.argv[1:9]
-count = int(sys.argv[9])
-explicit = sys.argv[10:10 + count]
-raw_outputs = sys.argv[10 + count:]
+phase, source_root, scan_root, single, filtered, mirror_map, scratch, baseline, policy_inputs = sys.argv[1:10]
+count = int(sys.argv[10])
+explicit = sys.argv[11:11 + count]
+raw_outputs = sys.argv[11 + count:]
 
 
 def identity(raw):
@@ -1795,11 +1800,16 @@ try:
                     inode is not None and inode == base_inode)):
                 raise ValueError(f"{label} report destination refers to comparison baseline input: {raw}")
 
-    def protect(raw):
+    def protect(raw, kind="source"):
         path, inode = identity(raw)
         label = paths.get(path) or (inodes.get(inode) if inode is not None else None)
         if label:
-            raise ValueError(f"{label} report destination refers to source input: {raw}")
+            raise ValueError(f"{label} report destination refers to {kind} input: {raw}")
+
+    if policy_inputs:
+        for name in Path(policy_inputs).read_bytes().split(b"\0"):
+            if name:
+                protect(os.fsdecode(name), "scan policy")
 
     original_root = Path(source_root)
     if original_root.is_file():
@@ -1963,7 +1973,7 @@ load_scan_config(){
   elif [[ ${#SCAN_FILES[@]} -eq 1 && ${#POSITIONAL_TARGETS[@]} -eq 1 ]]; then
     anchor="${SCAN_FILES[0]}"
   fi
-  if ! records="$(python3 - "$anchor" "$SCAN_CONFIG_EXPLICIT" "$SCAN_CONFIG_PATH" <<'PYCONFIG'
+  if ! records="$(python3 - "$anchor" "$SCAN_CONFIG_EXPLICIT" "$SCAN_CONFIG_PATH" "$POLICY_INPUTS_FILE" <<'PYCONFIG'
 import hashlib
 import json
 import os
@@ -2098,6 +2108,9 @@ try:
                 raise ValueError("fail_on_warning must be a boolean")
             records.append((field, "1" if value else "0"))
     # Nothing is emitted until the complete policy has passed validation.
+    if sys.argv[4]:
+        with open(sys.argv[4], "ab") as inputs:
+            inputs.write(os.fsencode(path) + b"\0")
     records.append(("digest", hashlib.sha256(raw + b"\0" + os.fsencode(path) + b"\0" + os.fsencode(project)).hexdigest()))
     for key, value in records:
         print(key + "\t" + value)
@@ -3461,6 +3474,11 @@ else
     SCAN_FILES+=("${POSITIONAL_TARGETS[@]}")
   fi
   if [[ "$SHOW_VERSION" -eq 0 && "$UPDATE_ONLY" -eq 0 ]]; then
+    if report_outputs_requested; then
+      ensure_tmpdir_run
+      POLICY_INPUTS_FILE="$TMPDIR_RUN/policy-inputs.0"
+      : > "$POLICY_INPUTS_FILE"
+    fi
     load_scan_config
     if [[ "$UBS_PROFILE" == "strict" ]]; then FAIL_ON_WARNING=1; fi
   fi
@@ -3602,7 +3620,7 @@ if [[ "$USER_RULES_REQUESTED" -eq 1 ]]; then
   ensure_tmpdir_run
   _flat_rules_dir="$TMPDIR_RUN/custom-rules"
   _rules_status=0
-  _custom_rule_report="$(python3 - "$_flat_rules_dir" "${_rules_resolved[@]}" <<'PYRULES'
+  _custom_rule_report="$(python3 - "$_flat_rules_dir" "$POLICY_INPUTS_FILE" "${_rules_resolved[@]}" <<'PYRULES'
 import os
 import re
 import shutil
@@ -3634,6 +3652,7 @@ def rule_roots(source):
         config = source / name
         if not config.is_file():
             continue
+        configs.add(config)
         lines = config.read_text(encoding='utf-8').splitlines()
         for index, line in enumerate(lines):
             match = RULE_DIRS.match(line)
@@ -3676,10 +3695,11 @@ def rule_files(directory):
                 yield Path(root) / name
 
 flat, sources = Path(sys.argv[1]), []
-for raw in sys.argv[2:]:
+for raw in sys.argv[3:]:
     if Path(raw) not in sources:   # the same directory named twice is one source
         sources.append(Path(raw))
 owners = {}
+configs = set()
 loaded = set()   # a file reached twice (overlapping sources, a symlink) is one rule
 try:
     flat.mkdir()
@@ -3715,6 +3735,10 @@ try:
         if count == 0:
             print(f'empty\t{source}')
             sys.exit(4)
+    if sys.argv[2]:
+        with open(sys.argv[2], 'ab') as inputs:
+            for path in configs | loaded:
+                inputs.write(os.fsencode(path) + b'\0')
 except (OSError, UnicodeError, ValueError) as exc:
     print(exc, file=sys.stderr)
     sys.exit(2)
@@ -4950,7 +4974,7 @@ load_index_ignore_patterns(){
     fi
     git -C "$repo" cat-file blob "$oid" >"$policy" ||
       refuse_scan "git-index-failed" "Could not read the staged ignore file" ""
-    load_ignore_patterns "$policy"
+    load_ignore_patterns "$policy" "$repo/$policy_path"
     break
   done <"$listing"
 }

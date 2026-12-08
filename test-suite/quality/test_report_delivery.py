@@ -59,11 +59,11 @@ class ReportDeliveryTests(unittest.TestCase):
         path.with_name(path.name + ".before").write_bytes(path.read_bytes())
         return path
 
-    def invoke(self, *args, fmt="json", env=None, cwd=None, language="bash"):
+    def invoke(self, *args, fmt="json", env=None, cwd=None, language="bash", default_policy=True):
         self.calls += 1
         command = [
             str(UBS), f"--only={language}", "--ci", f"--format={fmt}",
-            "--no-config", "--no-cache", "--ignore-file=/dev/null",
+            "--no-cache", *(("--no-config", "--ignore-file=/dev/null") if default_policy else ()),
             f"--module-dir={ROOT / 'modules'}", *map(str, args),
         ]
         directory = cwd or self.work
@@ -130,6 +130,47 @@ class ReportDeliveryTests(unittest.TestCase):
         result = self.invoke(f"--python-pattern-counts={source}", source, language="python")
         self.assert_refused(result, "input")
         self.assertEqual(source.read_bytes(), original)
+
+    def test_reports_preserve_discovered_and_explicit_policies(self):
+        project = self.unchanged_project("project")
+        config = self.source("project/.ubs.json", '{"version":1}\n')
+        ignores = self.source("project/.ubsignore", "# ignore policy\n")
+        external = self.source("external\npolicy.json", '{"only":["bash"]}\n')
+        external_ignore = self.source("external ignores", "generated.sh\n")
+        for path, option, extra, kind in (
+            (config, "--output={}", [], "same"),
+            (ignores, "--report-json={}", [], "hardlink"),
+            (external, "--save-baseline={}", [f"--config={external}"], "symlink"),
+            (external_ignore, "--also=json:{}", [f"--ignore-file={external_ignore}"], "same"),
+        ):
+            with self.subTest(path=path, kind=kind):
+                before = path.read_bytes()
+                output = self.alias(path, kind, f"alias-{self.calls}.json")
+                result = self.invoke(*extra, option.format(output), ".", cwd=project, default_policy=False)
+                self.assert_refused(result, "scan policy input")
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(output.read_bytes(), before)
+
+    def test_reports_preserve_custom_rules_and_their_project_config(self):
+        project = self.unchanged_project("project")
+        config = self.source("custom/sgconfig.yml", "ruleDirs: [rules]\n")
+        rule = self.source("custom/rules/nested/check.yaml", "id: custom-check\nlanguage: Bash\nrule:\n  pattern: echo hello\n")
+        for path in (config, rule):
+            with self.subTest(path=path):
+                before = path.read_bytes()
+                output = self.alias(path, "hardlink", "report.json")
+                result = self.invoke(f"--rules={config.parent}", f"--output={output}", ".", cwd=project)
+                self.assert_refused(result, "scan policy input")
+                self.assertEqual(output.read_bytes(), before)
+
+    def test_staged_scan_preserves_worktree_copy_of_index_ignore_policy(self):
+        project = self.unchanged_project("project")
+        policy = self.source("project/.ubsignore", "staged.sh\n")
+        subprocess.run(["git", "-C", str(project), "add", ".ubsignore"], check=True, timeout=10)
+        policy.write_text("unstaged.sh\n", encoding="utf-8")
+        result = self.invoke("--staged", f"--output={policy}", ".", cwd=project, default_policy=False)
+        self.assert_refused(result, "scan policy input")
+        self.assertEqual(policy.read_text(encoding="utf-8"), "unstaged.sh\n")
 
     def test_directory_and_external_directory_sources_are_protected(self):
         for external in (False, True):

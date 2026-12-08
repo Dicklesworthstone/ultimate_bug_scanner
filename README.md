@@ -139,6 +139,7 @@ const zipCode = parseInt(userInput);  // 💥 "08" becomes 0 in old browsers (oc
 
 ### 🎛 Category Packs & Shareable Reports
 - `--category=resource-lifecycle` focuses the scanners on Python/Go/Java resource hygiene (context managers, defer symmetry, try-with-resources). UBS automatically narrows the language set to those with lifecycle packs enabled and suppresses unrelated categories.
+- `--diff-only` reports new findings against `.ubs-baseline.json` in the selected project. Capture the initial ledger with `ubs --save-baseline=.ubs-baseline.json .` from that project's directory. Subsequent `ubs --diff-only .` runs apply the usual severity exit threshold to new findings. `--baseline=FILE` and `--comparison=FILE` can select a different baseline in either argument order. A missing baseline exits 2.
 - `--comparison=<baseline.json>` diff the latest combined summary against a stored run. Deltas feed into console output, JSON, HTML, and SARIF automation metadata so CI can detect regressions.
 - `--report-json=<file>` writes an enriched summary (project, totals, git metadata, optional comparison block) that you can archive or share with teammates/CI.
 - `--python-pattern-counts=<file>` writes unthresholded per-file/per-rule Python pattern counts, with threshold, severity, context and completeness metadata. See the [count contract](#python-pattern-count-export); this is independent of capped finding samples.
@@ -1496,6 +1497,9 @@ Core Options:
   --config=PATH            Load an explicit JSON scan policy instead of project .ubs.json
   --no-config              Disable automatic project configuration
   --baseline=FILE          Compare findings against a baseline JSON (alias for --comparison)
+  --save-baseline=FILE     Write a baseline from a complete scan
+  --new-only               Show new findings against an explicit baseline
+  --diff-only              Show new findings against PROJECT_DIR/.ubs-baseline.json
   -h, --help               Show help and exit
 
 Git Integration:
@@ -1645,6 +1649,7 @@ just text on stderr, so `ubs … --format=json | jq` always has something to par
 - Environment errors and refused scans: `{"error":"environment"|"refused","status":"error"|"refused","reason":"ast-grep-missing"|"module-failed"|"directory-too-large"|"home-directory"|"root-directory","exit_code":2,"message":…}` (JSONL adds `"type":"error"`; SARIF emits one run with `invocations[0].executionSuccessful=false` and a `toolExecutionNotifications` entry).
 - Incomplete runs: the normal envelope with `"status":"partial"` (or `"error"` when a module could not run at all and no other scanner produced a result) and `failed_modules:[{language,status,module_error,message}]`; each scanner carries its own `status` (`ok`, `partial`, `timeout`, `error`). A module that exits 2 retains `"exit_code":2` and its failure reason: infrastructure failures use `"error":"environment"` and `"reason":"module-failed"`, while Python semantic coverage limits use `"error":"analysis"` and `"reason":"analysis-incomplete"`. Results from scanners that completed stay in the envelope, and every requested `--report-json` / `--html-report` / `--beads-jsonl` is still written. SARIF runs get `invocations[].executionSuccessful=false`, `exitCode: 2` and one notification per failed module.
 - Requested artifacts are a separate outcome from the analysis. If a `--report-json`, `--html-report`, `--save-baseline` or `--beads-jsonl` was requested and could not be written, the run exits 2 and says which path failed; the previous file at that path is never truncated by a failed write.
+- `ubs --diff-only /path/to/project` uses that directory's baseline even when invoked elsewhere. For an explicit list of files in one Git worktree, the worktree root supplies the baseline, project policy and project-relative finding identities. Combine `--diff-only` with `--staged` to compare the selected index bytes. Outside Git, files under the invocation directory use that directory, and files selected externally from one directory use their parent. Pass the project directory and `--files=PATH1,PATH2` to choose another root while limiting the scan to those files.
 - Comparisons are qualified before they are shown. `--comparison` emits `comparison.delta` only when both the current scan and the baseline are complete; otherwise it emits `comparison.status: "unavailable"` with a `reason` (`current_scan_incomplete`, `baseline_incomplete`, `baseline_missing`, `baseline_unreadable`) instead of a number that would read as an improvement. `--save-baseline` refuses to record a baseline from an incomplete scan, leaving any existing baseline in place, and an HTML report from an incomplete scan carries a visible "Incomplete scan" banner.
 
 **Swift coverage limitations.** The Swift analyzers can continue past a scoped

@@ -331,6 +331,116 @@ class ReportDeliveryTests(unittest.TestCase):
                 self.assertEqual(output.read_text(encoding="utf-8"), result.stdout)
                 self.assertEqual(json.loads(result.stdout)["totals"]["critical"], 0)
 
+    def test_diff_only_uses_the_selected_project_and_retains_new_critical_findings(self):
+        project = self.unchanged_project("diff-project")
+        known = self.source("diff-project/src/known.sh")
+        baseline = project / ".ubs-baseline.json"
+        recorded = self.invoke(f"--save-baseline={baseline}", project)
+        self.assertEqual(recorded.returncode, 1, recorded.stderr)
+        original = baseline.read_bytes()
+        known_fingerprints = {f["fingerprint"] for f in json.loads(original)["findings"]}
+        self.assertTrue(known_fingerprints)
+        # This valid but empty baseline would expose the old defect again.
+        (self.work / ".ubs-baseline.json").write_text("[]", encoding="utf-8")
+        for flags in ((project,), (known,), ("--files=src/known.sh", project)):
+            with self.subTest(selection=flags):
+                same = self.invoke("--diff-only", *flags)
+                self.assertEqual(same.returncode, 0, same.stderr)
+                self.assertEqual(json.loads(same.stdout)["findings"], [])
+        new = self.source("diff-project/src/new.sh")
+        for flags in ((project,), (known, new)):
+            with self.subTest(selection=flags):
+                result = self.invoke(*flags, "--diff-only")
+                report = json.loads(result.stdout)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(report["status"], "ok")
+                self.assertEqual(report["totals"]["critical"], 1)
+                self.assertEqual({Path(f["file"]).name for f in report["findings"]}, {"new.sh"})
+                self.assertTrue(known_fingerprints.isdisjoint(f["fingerprint"] for f in report["findings"]))
+        self.assertEqual(baseline.read_bytes(), original)
+
+    def test_diff_only_explicit_baseline_wins_in_both_orders(self):
+        project = self.unchanged_project("diff-override")
+        self.source("diff-override/known.sh")
+        baseline = self.work / "saved.json"
+        recorded = self.invoke(f"--save-baseline={baseline}", project)
+        self.assertEqual(recorded.returncode, 1, recorded.stderr)
+        (project / ".ubs-baseline.json").write_text("[]", encoding="utf-8")
+        for flags in (("--diff-only", "--baseline", baseline),
+                      (f"--comparison={baseline}", "--diff-only"),
+                      ("--new-only", f"--baseline={baseline}")):
+            with self.subTest(flags=flags):
+                result = self.invoke(*flags, project)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["findings"], [])
+        implicit = self.invoke("--diff-only", project)
+        self.assertEqual(implicit.returncode, 1, implicit.stderr)
+        self.assertTrue(json.loads(implicit.stdout)["findings"])
+
+    def test_diff_only_missing_baseline_refuses_even_an_empty_git_selection(self):
+        project = self.unchanged_project("diff-empty")
+        # The fixture helper retains a before-image. Exclude it so --changed,
+        # like --staged, really selects zero paths.
+        (project / ".git/info/exclude").write_text("*.before\n", encoding="utf-8")
+        baseline = project / ".ubs-baseline.json"
+        for selection, fmt in (((), "json"), (("--staged",), "sarif"), (("--changed",), "jsonl")):
+            with self.subTest(selection=selection, format=fmt):
+                result = self.invoke("--diff-only", *selection, project, fmt=fmt)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                payload = json.loads(result.stdout)
+                if fmt == "sarif":
+                    invocation = payload["runs"][0]["invocations"][0]
+                    self.assertFalse(invocation["executionSuccessful"])
+                    payload = invocation["properties"]
+                self.assertEqual(payload["reason"], "baseline-unavailable")
+                self.assertEqual(payload["baseline"], str(baseline))
+                self.assertFalse(baseline.exists())
+
+    def test_diff_only_uses_selected_policy_and_keeps_staged_files_scoped(self):
+        project = self.unchanged_project("policy-project")
+        outside = self.unchanged_project("caller-project")
+        (project / ".ubs-baseline.json").write_text("[]", encoding="utf-8")
+        (project / ".ubs.json").write_text('{"fail_on_warning":true}', encoding="utf-8")
+        (outside / ".ubs.json").write_text('{"fail_on_warning":false}', encoding="utf-8")
+        warning = "#!/bin/bash\nexample() {\n  local first=$(printf first)\n}\n"
+        selected = self.source("policy-project/src/selected.sh", warning)
+        other = self.source("policy-project/src/other.sh", CLEAN)
+        result = self.invoke("--diff-only", selected, other, cwd=outside, default_policy=False)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["totals"]["critical"], 0)
+        self.assertGreater(report["totals"]["warning"], 0)
+
+        selected.write_text(UNSAFE, encoding="utf-8")
+        other.write_text(UNSAFE, encoding="utf-8")
+        subprocess.run(["git", "add", "--", "src/selected.sh", "src/other.sh"], cwd=project,
+                       env=self.env, check=True, capture_output=True, timeout=30)
+        # Only the index contains the requested path now.
+        selected.rename(self.work / "selected-working-copy.sh")
+        result = self.invoke("--diff-only", "--staged", selected, cwd=outside)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["totals"]["files"], 1)
+        self.assertEqual(report["totals"]["critical"], 1)
+        self.assertEqual({Path(f["file"]).name for f in report["findings"]}, {"selected.sh"})
+
+    def test_diff_only_directory_boundary_and_implicit_baseline_output_protection(self):
+        project = self.unchanged_project("scope-project")
+        baseline = project / ".ubs-baseline.json"
+        baseline.write_text("[]", encoding="utf-8")
+        child = project / "subproject"
+        child.mkdir()
+        missing = self.invoke("--diff-only", child)
+        self.assertEqual(missing.returncode, 2, missing.stderr)
+        self.assertEqual(json.loads(missing.stdout)["baseline"], str(child / ".ubs-baseline.json"))
+        empty_target = self.invoke("--diff-only", f"--files=,{project / 'clean.sh'}", cwd=project)
+        self.assertEqual(empty_target.returncode, 2, empty_target.stderr)
+        self.assertEqual(json.loads(empty_target.stdout)["reason"], "invalid-target")
+        alias = self.alias(baseline, "hardlink", "output.json")
+        collision = self.invoke("--diff-only", f"--output={alias}", project)
+        self.assert_refused(collision, "baseline")
+        self.assertEqual(baseline.read_text(encoding="utf-8"), "[]")
+
     def test_explicit_baseline_refresh_is_still_supported(self):
         source = self.source()
         baseline = self.work / "baseline.json"

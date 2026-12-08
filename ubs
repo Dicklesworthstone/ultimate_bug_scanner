@@ -1644,8 +1644,10 @@ FORCE_SELF_UPDATE="${FORCE_SELF_UPDATE:-0}"
 [[ "$FORCE_SELF_UPDATE" =~ ^[0-9]+$ ]] || FORCE_SELF_UPDATE=0
 CATEGORY_FILTER=""
 COMPARISON_FILE=""
+COMPARISON_FILE_SET=0
 SAVE_BASELINE_FILE=""
 NEW_ONLY=0
+DIFF_ONLY=0
 REPORT_JSON_PATH=""
 PYTHON_PATTERN_COUNTS_PATH=""
 HTML_REPORT_PATH=""
@@ -1958,6 +1960,44 @@ category_slug_to_num(){
   return 1
 }
 
+# Keep file selections intact while using their project's paths in ledger
+# fingerprints. An unrelated invocation directory cannot supply the baseline.
+select_diff_file_project(){
+  local root i
+  for i in "${!SCAN_FILES[@]}"; do
+    [[ -n "${SCAN_FILES[$i]}" ]] || refuse_scan "invalid-target" "Empty paths are not valid --diff-only file targets" ""
+    [[ "${SCAN_FILES[$i]}" == /* ]] || SCAN_FILES[$i]="$PWD/${SCAN_FILES[$i]}"
+  done
+  if ! root="$(python3 - "$COMPARISON_FILE_SET" "${SCAN_FILES[@]}" <<'PYBASELINEROOT'
+from pathlib import Path
+import sys
+
+cwd = Path.cwd().resolve()
+directories = set()
+for name in sys.argv[2:]:
+    path = Path(name)
+    directories.add((path if path.is_dir() else path.parent).resolve())
+projects = {next((p for p in (directory, *directory.parents) if (p / ".git").exists()), None)
+            for directory in directories}
+if len(projects) == 1 and None not in projects:
+    root = projects.pop()
+elif projects == {None} and all(d == cwd or cwd in d.parents for d in directories):
+    root = cwd
+elif len(directories) == 1:
+    root = directories.pop()
+elif sys.argv[1] == "1":
+    # An explicit comparison keeps the invocation root for a mixed selection.
+    root = cwd
+else:
+    sys.exit(1)
+print(root)
+PYBASELINEROOT
+  )"; then
+    refuse_scan "ambiguous-baseline-root" "The selected paths have no single baseline project. Supply --baseline=FILE or select a project directory with --files." ""
+  fi
+  PROJECT_DIR="$root"
+}
+
 load_scan_config(){
   if [[ "$SCAN_CONFIG_DISABLED" -eq 1 ]]; then
     if [[ "$SCAN_CONFIG_EXPLICIT" -eq 1 ]]; then
@@ -1968,10 +2008,13 @@ load_scan_config(){
   local anchor="$PROJECT_DIR" records key value token
   # One explicit file chooses its own project. Multiple paths use the
   # invocation project; discovering policy must never widen the scan target.
-  if [[ "$SCAN_FILES_OPTION" -eq 1 || ${#SCAN_FILES[@]} -gt 1 ]]; then
-    anchor="$(pwd -P)"
-  elif [[ ${#SCAN_FILES[@]} -eq 1 && ${#POSITIONAL_TARGETS[@]} -eq 1 ]]; then
-    anchor="${SCAN_FILES[0]}"
+  # Diff fingerprints and filtering must use the selected project's policy.
+  if [[ "$DIFF_ONLY" -eq 0 ]]; then
+    if [[ "$SCAN_FILES_OPTION" -eq 1 || ${#SCAN_FILES[@]} -gt 1 ]]; then
+      anchor="$(pwd -P)"
+    elif [[ ${#SCAN_FILES[@]} -eq 1 && ${#POSITIONAL_TARGETS[@]} -eq 1 ]]; then
+      anchor="${SCAN_FILES[0]}"
+    fi
   fi
   if ! records="$(python3 - "$anchor" "$SCAN_CONFIG_EXPLICIT" "$SCAN_CONFIG_PATH" "$POLICY_INPUTS_FILE" <<'PYCONFIG'
 import hashlib
@@ -2202,6 +2245,7 @@ Options:
   --baseline=FILE         Baseline JSON for comparison (alias for --comparison)
   --save-baseline=FILE    Save the current scan findings and totals to FILE as a baseline
   --new-only              Suppress findings present in the baseline; report only new findings
+  --diff-only             Report new findings against PROJECT_DIR/.ubs-baseline.json or --baseline=FILE
   --comparison=FILE       Baseline JSON to diff combined results against
                           (reporting only: the diff annotates the shareable
                           report; exit code still reflects CURRENT totals)
@@ -2385,6 +2429,7 @@ cat <<'JSON'
       {"name": "--baseline", "args": "FILE", "example": "--baseline=baseline.json", "description": "Baseline JSON file for comparison or diff mode (alias for --comparison)."},
       {"name": "--save-baseline", "args": "FILE", "example": "--save-baseline=baseline.json", "description": "Save the current scan findings and totals to FILE as a baseline."},
       {"name": "--new-only", "args": null, "example": "--new-only", "description": "Report only findings not present in the baseline (diff mode)."},
+      {"name": "--diff-only", "args": null, "example": "--diff-only .", "description": "Report new findings against .ubs-baseline.json in the selected project. An explicit --baseline or --comparison overrides the default."},
       {"name": "--report-json", "args": "FILE", "example": "--report-json=summary.json", "description": "Write the combined summary JSON to FILE."},
       {"name": "--python-pattern-counts", "args": "FILE", "example": "--python-pattern-counts=counts.json", "description": "Export unthresholded per-file Python pattern counts and threshold/context/completeness metadata to a separate JSON file. Python must be selected. Findings, samples and findings-based exits are unchanged; unavailable or undeliverable exports exit 2. See --schema=python-pattern-counts."},
       {"name": "--also", "args": "FMT:FILE", "example": "--also=sarif:report.sarif", "description": "Render the same scan to an additional JSON, JSONL, SARIF or TOON file. Repeatable; no module is scanned again. Distinct report destinations are required; delivery failures exit 2."},
@@ -3281,10 +3326,11 @@ else
         if [[ $# -lt 2 ]]; then usage; exit 2; fi
         shift; SAVE_BASELINE_FILE="$1"; shift;;
       --new-only) NEW_ONLY=1; shift;;
-      --comparison=*|--baseline=*) COMPARISON_FILE="${1#*=}"; SARIF_AUTOMATION_ID="ubs-comparison"; shift;;
+      --diff-only) DIFF_ONLY=1; NEW_ONLY=1; SARIF_AUTOMATION_ID="ubs-comparison"; shift;;
+      --comparison=*|--baseline=*) COMPARISON_FILE_SET=1; COMPARISON_FILE="${1#*=}"; SARIF_AUTOMATION_ID="ubs-comparison"; shift;;
       --comparison|--baseline)
         if [[ $# -lt 2 ]]; then usage; exit 2; fi
-        shift; COMPARISON_FILE="$1"; SARIF_AUTOMATION_ID="ubs-comparison"; shift;;
+        shift; COMPARISON_FILE_SET=1; COMPARISON_FILE="$1"; SARIF_AUTOMATION_ID="ubs-comparison"; shift;;
       --report-json=*) REPORT_JSON_PATH="${1#*=}"; shift;;
       --report-json)
         if [[ $# -lt 2 ]]; then usage; exit 2; fi
@@ -3475,8 +3521,11 @@ else
     OUTPUT_FILE="${POSITIONAL_TARGETS[1]}"
   elif [[ ${#POSITIONAL_TARGETS[@]} -eq 1 && -d "${POSITIONAL_TARGETS[0]}" ]]; then
     PROJECT_DIR="${POSITIONAL_TARGETS[0]}"
-  elif [[ ${#POSITIONAL_TARGETS[@]} -gt 0 ]]; then
+  else
     SCAN_FILES+=("${POSITIONAL_TARGETS[@]}")
+    if [[ "$DIFF_ONLY" -eq 1 && ${#SCAN_FILES[@]} -gt 0 ]]; then
+      select_diff_file_project
+    fi
   fi
   if [[ "$SHOW_VERSION" -eq 0 && "$UPDATE_ONLY" -eq 0 ]]; then
     if report_outputs_requested; then
@@ -3486,6 +3535,19 @@ else
     fi
     load_scan_config
     if [[ "$UBS_PROFILE" == "strict" ]]; then FAIL_ON_WARNING=1; fi
+  fi
+  if [[ "$DIFF_ONLY" -eq 1 ]]; then
+    if [[ "$SCAN_FILES_OPTION" -eq 1 && ${#SCAN_FILES[@]} -eq 0 ]]; then
+      refuse_scan "invalid-target" "An empty --files selection cannot be used with --diff-only" ""
+    fi
+    if [[ "$COMPARISON_FILE_SET" -eq 0 ]]; then
+      COMPARISON_FILE="${PROJECT_DIR%/}/.ubs-baseline.json"
+    fi
+    if [[ ! -f "$COMPARISON_FILE" || ! -r "$COMPARISON_FILE" ]]; then
+      refuse_scan "baseline-unavailable" "--diff-only requires a readable baseline: $COMPARISON_FILE" \
+        "\"baseline\":\"$(json_escape "$COMPARISON_FILE")\"" \
+        "Create it with --save-baseline=FILE on a complete scan, or supply --baseline=FILE."
+    fi
   fi
   if [[ "$NEW_ONLY" -eq 1 && -z "$COMPARISON_FILE" ]]; then
     say_err "ERROR: --new-only requires --baseline=FILE or --comparison=FILE"

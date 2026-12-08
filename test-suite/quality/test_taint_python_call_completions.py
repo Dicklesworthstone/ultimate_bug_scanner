@@ -3558,6 +3558,39 @@ class ImmediateGeneratorExpressionTests(SourceTest):
                     eval(code)
                 ''')
 
+    def test_bytes_join_executes_native_generators_and_preserves_byte_provenance(self):
+        for setup, expression, expected, rules in (
+                ('', "b'|'.join(part for part in [b'a', b'b'])", b'a|b', ()),
+                ("join = b'-'.join\n", "join(part for part in (b'a', b'b'))", b'a-b', ()),
+                ('', "b''.join(part for part in ())", b'', ()),
+                ('', "b''.join(str(row).encode() + b'\\n' for row in (12, 'text'))", b'12\ntext\n', ()),
+                ('', "b'|'.join(part.encode() for part in (input(), 'b'))", b'MARKER|b', ('xss',)),
+                ('', "input().encode().join(part for part in ())", b'', ()),
+                ('', "input().encode().join(part for part in [b'a'])", b'a', ()),
+                ("parts = (b'a',)\n", "input().encode().join(part for part in parts)", b'a', ()),
+                ('', "input().encode().join(part.encode() for part in (input(),))", b'MARKER', ('xss',)),
+                ('', "input().encode().join(part for part in (b'a', b'b'))", b'aMARKERb', ('xss',))):
+            with self.subTest(expression=expression):
+                source = setup + 'data = ' + expression + '\nHttpResponse(data)\n'
+                observed = []
+                exec(source, {'input': lambda: 'MARKER', 'HttpResponse': observed.append})
+                self.assertEqual(observed, [expected])
+                self.assert_rules(source, *rules)
+
+    def test_bytes_join_requires_proven_iterator_buffer_and_encoding_protocols(self):
+        for source in (
+                'def render(rows):\n    return b"".join(str(row).encode() for row in rows)\n',
+                "b''.join(part for part in ('text',))\n",
+                "b''.join('value'.encode(codec) for unused in [0])\n",
+                "class Row:\n    def __str__(self):\n        return input()\n"
+                "b''.join(str(row).encode() for row in (Row(),))\n",
+                "class Owned:\n    def __del__(self):\n        HttpResponse(input())\n"
+                "def separator():\n    owned = Owned()\n    return '|'.encode()\n"
+                "separator().join(part for part in (b'a', b'b'))\n",
+                "separator = opaque()\nseparator.join(part for part in (b'a', b'b'))\n"):
+            with self.subTest(source=source), self.assertRaisesRegex(taint_py.AnalysisLimit, 'incomplete'):
+                self.scan(source)
+
     def test_string_join_captures_values_before_later_rebinding(self):
         for receiver in ("''", 'separator'):
             for initial, later, expected in (

@@ -1053,6 +1053,12 @@ class _GeneratorString:
 
 
 @dataclass(frozen=True)
+class _GeneratorBytes:
+    """Exact immutable bytes of unknown contents, obtained by native operations."""
+    format_safe: bool = True
+
+
+@dataclass(frozen=True)
 class _UnprovedProducer:
     """A value whose producing protocol or frame is still unmodeled.
 
@@ -3507,8 +3513,11 @@ class _Flow:
         string_join = bool(choices) and all(
             isinstance(target, _BoundCallable) and target.name.rsplit('.', 1)[-1] == 'join'
             and self.native_string_binding(target.receiver_binding) for target in choices)
-        if string_join:
-            # A bound method of an already evaluated, exact builtin string
+        bytes_join = bool(choices) and all(
+            isinstance(target, _BoundCallable) and target.name.rsplit('.', 1)[-1] == 'join'
+            and self.native_bytes_binding(target.receiver_binding) for target in choices)
+        if string_join or bytes_join:
+            # A bound method of an already evaluated, exact builtin str or bytes
             # exhausts its sole argument synchronously. A name ending in
             # "join" or a receiver's old initializer is not that proof.
             names = set()
@@ -3542,7 +3551,33 @@ class _Flow:
             # replace in the enclosing caller.
             if not (string_join and self.literal_join_generator(node, state.bindings.get, consumer)):
                 return False
-        return 'str.join' if string_join else next(iter(names)) if names <= {'any', 'all'} else 'collection'
+        if string_join or bytes_join:
+            return 'str.join' if string_join else 'bytes.join'
+        return next(iter(names)) if names <= {'any', 'all'} else 'collection'
+
+    def generator_may_use_separator(self, node):
+        """An exhausted generator with at most one yield never inserts a separator."""
+        if len(node.generators) != 1:
+            return True
+        source = node.generators[0].iter
+        if isinstance(source, (ast.List, ast.Tuple, ast.Set)):
+            return len(source.elts) > 1 or any(isinstance(item, ast.Starred) for item in source.elts)
+        if isinstance(source, ast.Dict):
+            return len(source.keys) > 1 or None in source.keys
+        if isinstance(source, ast.Constant) and type(source.value) in {str, bytes}:
+            return len(source.value) > 1
+        choices = _binding_choices(self.expression_bindings.get(source))
+        for value in choices:
+            self.engine.budget.spend()
+            if isinstance(value, _ArgumentVector) and len(value.operands) <= 1:
+                if not any(isinstance(operand, _ArgumentExpansion) for operand, _fact in value.operands):
+                    continue
+            if isinstance(value, _NativeRange) and value.count <= 1:
+                continue
+            if isinstance(value, _LiteralString) and len(value.value) <= 1:
+                continue
+            return True
+        return not choices
 
     def literal_leaf_return(self, function):
         """Prove one selected zero-argument leaf without interpreting calls."""
@@ -4252,6 +4287,12 @@ class _Flow:
             or isinstance(value, ast.Constant) and type(value.value) is str for value in choices)
 
     @staticmethod
+    def native_bytes_binding(binding):
+        choices = _binding_choices(binding)
+        return bool(choices) and all(isinstance(value, _GeneratorBytes)
+            or isinstance(value, ast.Constant) and type(value.value) is bytes for value in choices)
+
+    @staticmethod
     def text_source_binding(node, name, argument_binding, *, producer_unproved=False):
         """Return only the native types guaranteed by a supported call shape."""
         if (not isinstance(node, ast.Call) or any(isinstance(value, ast.Starred) for value in node.args)
@@ -4384,7 +4425,7 @@ class _Flow:
     @staticmethod
     def unproved_producer(binding):
         return any(isinstance(value, _UnprovedProducer)
-                   or isinstance(value, (_LiteralString, _GeneratorString, _NativeSequence, _NativeRange, _LiteralJoinInstance,
+                   or isinstance(value, (_LiteralString, _GeneratorString, _GeneratorBytes, _NativeSequence, _NativeRange, _LiteralJoinInstance,
                                          _CsvReader, _StdinCallableIterator, _ByteBuffer)) and not value.format_safe
                    for value in _binding_choices(binding))
 
@@ -4440,8 +4481,8 @@ class _Flow:
             self.engine.budget.spend()
             if isinstance(value, _LiteralString):
                 value = _LiteralString(value.value, format_safe=False)
-            elif isinstance(value, _GeneratorString):
-                value = _GeneratorString(format_safe=False)
+            elif isinstance(value, (_GeneratorString, _GeneratorBytes)):
+                value = type(value)(format_safe=False)
             elif isinstance(value, ast.Constant):
                 value = _UnprovedProducer()
             elif isinstance(value, _ArgumentVector):
@@ -4554,7 +4595,7 @@ class _Flow:
             return False
         for value in choices:
             self.engine.budget.spend()
-            if isinstance(value, (_LiteralString, _GeneratorString)):
+            if isinstance(value, (_LiteralString, _GeneratorString, _GeneratorBytes)):
                 if not value.format_safe:
                     return False
                 continue
@@ -4616,6 +4657,10 @@ class _Flow:
         if not all(self.materialized_generator_inert(value, state)
                    for value in (*node.args, *(keyword.value for keyword in node.keywords))):
             return self.borrowed_alias_helper(node, target, state)
+        if target in ('str', 'builtins.str'):
+            # Native str on a proved scalar cannot dispatch to a user's __str__.
+            return (self.generator_builtins_stable() and len(node.args) <= 1 and not node.keywords
+                    and all(self.formatted_string_operand(value, state) for value in node.args))
         if target in ('input', 'builtins.input'):
             return (self.generator_builtins_stable() and len(node.args) <= 1 and not node.keywords
                     and all(self.formatted_string_operand(argument, state) for argument in node.args))
@@ -11490,6 +11535,16 @@ class _Flow:
                 self.expression_references[node] = NO_REFERENCES
                 self.possible_exception(state)
                 return join_facts(target.receiver, *arguments)
+        if (isinstance(target, _BoundCallable) and target.name == '<str>.encode'
+                and not node.args and not node.keywords and not target.producer_unproved
+                and self.native_string_binding(target.receiver_binding)
+                and self.materialized_generator_binding(target.receiver_binding, target.references, state)):
+            # Without an explicit codec or error handler an exact str uses
+            # builtin UTF-8. Encoding may raise, and preserves input taint.
+            self.expression_bindings[node] = _GeneratorBytes()
+            self.expression_references[node] = NO_REFERENCES
+            self.possible_exception(state)
+            return target.receiver
         native_string_result = False
         if (isinstance(node, ast.Call) and isinstance(target, _BoundCallable)
                 and self.native_string_binding(target.receiver_binding) and not node.keywords):
@@ -11746,6 +11801,15 @@ class _Flow:
                     self.expression_references[node] = NO_REFERENCES
                     self.possible_exception(state)
                     return CLEAN
+            if self.native_bytes_binding(receiver_binding):
+                if (target.producer_unproved or self.unproved_producer(receiver_binding)
+                        or self.generator_exhaustion_consumer(node.args[0], state) != 'bytes.join'):
+                    raise AnalysisLimit('bytes join generator exhaustion is unresolved; analysis is incomplete')
+                self.expression_bindings[node] = _GeneratorBytes()
+                self.expression_references[node] = NO_REFERENCES
+                self.possible_exception(state)
+                separator = receiver if self.generator_may_use_separator(node.args[0]) else CLEAN
+                return join_facts(separator, *arguments)
             if self.native_string_binding(receiver_binding):
                 if target.producer_unproved or self.unproved_producer(receiver_binding):
                     raise AnalysisLimit('generator join receiver producer effects are unresolved; '
@@ -12110,7 +12174,7 @@ class _Flow:
             # substitute returned handles yet: apply_cells first allocates
             # the caller's distinct generator/closure cells.
             format_frame_inert = (bool(self.materialized_generator_depth) or native_callback or not any(
-                isinstance(value, (_LiteralString, _GeneratorString, _LiteralJoinInstance, _LiteralMethodInstance,
+                isinstance(value, (_LiteralString, _GeneratorString, _GeneratorBytes, _LiteralJoinInstance, _LiteralMethodInstance,
                                    _ArgumentVector, _LiteralMapping, _NativeSequence, _NativeRange, _CsvReader, _StdinCallableIterator, _ZipIterator, _ByteBuffer,
                                    _SymbolicValue, ast.Constant))
                 or isinstance(value, str) and value in _STDIN_PARSER_CARRIERS | _TEXT_SOURCE_CARRIERS | _PATHLIB_CARRIERS | {'range', 'builtins.range'}
@@ -12564,7 +12628,7 @@ class _Flow:
                 identity = (str, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda,
                             ast.ClassDef, _FunctionValue, _ClosureValue, _BoundCallable,
                             _BoundClassMethod, _LocalInstance, _OpaqueClass, _ModuleBinding,
-                            _ArgumentVector, _LiteralString, _GeneratorString,
+                            _ArgumentVector, _LiteralString, _GeneratorString, _GeneratorBytes,
                             _UnprovedProducer, _LiteralMapping, _NativeSequence, _NativeRange, _LiteralJoinInstance, _LiteralMethodInstance,
                             _ProcessInput, _StdinCallableIterator, _ZipIterator, _ByteBuffer, ast.Constant)
                 if (not nominal_helper and any(isinstance(value, identity)
@@ -12904,13 +12968,15 @@ class _Flow:
                     isinstance(base, _BoundCallable) and base.producer_unproved
                     or node.attr == 'join' and (
                         isinstance(base, _UnprovedProducer)
-                        or isinstance(base, (_LiteralString, _GeneratorString, _LiteralJoinInstance)) and not base.format_safe))
+                        or isinstance(base, (_LiteralString, _GeneratorString, _GeneratorBytes, _LiteralJoinInstance))
+                        and not base.format_safe))
                 name = (_extend_qualifier(base, node.attr) if isinstance(base, str)
                         else _extend_qualifier(base.name, node.attr, receiver_unknown=not base.namespace_proven)
                         if isinstance(base, _BoundCallable)
                         else _opaque_qualifier(_qualified(node, state.bindings), receiver_unknown=True))
                 receiver_binding = (base if isinstance(base, (_LiteralString, _GeneratorString, _LiteralJoinInstance,
                                                                _UnprovedProducer, _SymbolicValue))
+                                    or node.attr == 'join' and isinstance(base, _GeneratorBytes)
                                     or isinstance(base, ast.Constant) and (
                                         type(base.value) is str
                                         or node.attr == 'join' and type(base.value) is bytes) else None)
@@ -13093,6 +13159,12 @@ class _Flow:
             if (isinstance(node.op, ast.Add) and self.materialized_generator_string(node.left, state)
                     and self.materialized_generator_string(node.right, state)):
                 self.expression_bindings[node] = _GeneratorString(format_safe=not any(
+                    self.unproved_producer(self.expression_bindings.get(operand))
+                    for operand in (node.left, node.right)))
+            elif (isinstance(node.op, ast.Add)
+                    and all(self.native_bytes_binding(self.expression_bindings.get(operand))
+                            for operand in (node.left, node.right))):
+                self.expression_bindings[node] = _GeneratorBytes(format_safe=not any(
                     self.unproved_producer(self.expression_bindings.get(operand))
                     for operand in (node.left, node.right)))
             elif any(self.unproved_producer(self.expression_bindings.get(operand))
@@ -13378,7 +13450,7 @@ class _Flow:
                 try:
                     iterable = self.expr(materialized.generators[0].iter, state)
                     fact = self.comprehension(materialized, state, iterable=iterable, synchronous_generator=True,
-                                              string_result=consumer == 'str.join',
+                                              string_result=consumer == 'str.join', bytes_result=consumer == 'bytes.join',
                                               predicate=consumer if consumer in {'any', 'all'} else None)
                     if materialized is not node:
                         self.expression_bindings[node] = self.expression_bindings.get(materialized)
@@ -13480,7 +13552,8 @@ class _Flow:
                                               if isinstance(child, ast.expr)))
 
     def comprehension(self, node, state, *, iterable=_MISSING, synchronous_generator=False,
-                      string_result=False, predicate=None, first_result=False, default=None, borrowed_result=False):
+                      string_result=False, bytes_result=False, predicate=None, first_result=False,
+                      default=None, borrowed_result=False):
         """Execute eager comprehension clauses in their implicit local scope.
 
         Heap writes and walrus assignments escape that scope on both normal
@@ -13681,6 +13754,9 @@ class _Flow:
                         if current.reachable:
                             if string_result and not self.materialized_generator_string(node.elt, current):
                                 raise AnalysisLimit('string join generator element is not a proven builtin string; '
+                                                    'analysis is incomplete')
+                            if bytes_result and not self.native_bytes_binding(self.expression_bindings.get(node.elt)):
+                                raise AnalysisLimit('bytes join generator element is not proven builtin bytes; '
                                                     'analysis is incomplete')
                             if (synchronous_generator and not borrowed_result
                                     and not self.materialized_generator_inert(node.elt, current)):
@@ -15530,7 +15606,7 @@ class _Analysis:
                 value = _ArgumentVector(tuple(operands), tuple(references))
             elif isinstance(value, _LiteralString) and name in value_parameters:
                 pass
-            elif isinstance(value, _GeneratorString) and (captured or name in value_parameters):
+            elif isinstance(value, (_GeneratorString, _GeneratorBytes)) and (captured or name in value_parameters):
                 # Ownership proofs need this identity; ordinary dataflow
                 # parameters must keep sharing their symbolic summaries.
                 pass
@@ -15673,7 +15749,7 @@ class _Analysis:
                 if (binding is nominal
                         and not isinstance(binding, (frozenset, _BoundCallable, _BoundClassMethod,
                                                      _LocalInstance, _OpaqueClass, _FunctionValue, _ClosureValue,
-                                                     _ArgumentVector, _LiteralString, _GeneratorString, _NativeSequence, _UnprovedProducer,
+                                                     _ArgumentVector, _LiteralString, _GeneratorString, _GeneratorBytes, _NativeSequence, _UnprovedProducer,
                                                      _LiteralMapping, _ProcessInput, _CsvReader, _StdinCallableIterator, _ZipIterator, _ByteBuffer))
                         and not explicit_override
                         and gname in owner_bindings
@@ -15687,7 +15763,7 @@ class _Analysis:
                         isinstance(value, (str, ast.FunctionDef, ast.AsyncFunctionDef,
                                            ast.Lambda, ast.ClassDef, _BoundCallable, _BoundClassMethod,
                                            _LocalInstance, _OpaqueClass, _FunctionValue, _ClosureValue,
-                                           _ArgumentVector, _LiteralString, _GeneratorString, _NativeSequence, _UnprovedProducer,
+                                           _ArgumentVector, _LiteralString, _GeneratorString, _GeneratorBytes, _NativeSequence, _UnprovedProducer,
                                            _LiteralMapping, _ProcessInput, _CsvReader, _StdinCallableIterator, _ZipIterator, _ByteBuffer, ast.Constant))
                         for value in (*_binding_choices(binding), *_binding_choices(nominal))):
                     continue

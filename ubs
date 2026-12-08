@@ -10868,9 +10868,12 @@ emit_no_langs_document(){
   local FORMAT="$1"
   local proj="${SOURCE_PROJECT_DIR:-$PROJECT_DIR}"
   local supported="${ALL_LANGS[*]}"
-  local rc=3
+  local rc=3 result="no-supported-languages"
   if [[ "${UBS_ALLOW_NO_SCAN:-0}" == "1" ]]; then rc=0; fi
-  [[ "${EMPTY_GIT_SELECTION:-0}" -eq 1 ]] && rc=0
+  if [[ "${EMPTY_GIT_SELECTION:-0}" -eq 1 ]]; then
+    rc=0
+    result="no-changed-files"
+  fi
   case "$FORMAT" in
     json|toon)
       local proj_e supported_json="" first=1 l
@@ -10880,7 +10883,7 @@ emit_no_langs_document(){
         else supported_json+=",\"$(json_escape "$l")\""; fi
       done
       local payload
-      payload=$(printf '{"result":"no-supported-languages","exit_code":%d,"project":"%s","detected_languages":[],"supported_languages":[%s],"totals":{"critical":0,"warning":0,"info":0,"files":0},"scanners":[]}\n' "$rc" "$proj_e" "$supported_json")
+      payload=$(printf '{"result":"%s","exit_code":%d,"project":"%s","detected_languages":[],"supported_languages":[%s],"totals":{"critical":0,"warning":0,"info":0,"files":0},"scanners":[]}\n' "$result" "$rc" "$proj_e" "$supported_json")
       if [[ "$FORMAT" == "toon" ]] && command -v "$TOON_BIN" >/dev/null 2>&1 && looks_like_toon_rust_encoder "$TOON_BIN"; then
         printf '%s' "$payload" | "$TOON_BIN" --encode
       else
@@ -10890,8 +10893,6 @@ emit_no_langs_document(){
     jsonl)
       local proj_e; proj_e="$(json_escape "$proj")"
       if [[ "${ALL_OCCURRENCES:-0}" -eq 1 ]]; then
-        local result="no-supported-languages"
-        [[ "${EMPTY_GIT_SELECTION:-0}" -eq 1 ]] && result="no-changed-files"
         jq -cn --arg project "$proj" --arg ts "${NO_SCAN_TIMESTAMP:-$(date_iso)}" --arg result "$result" \
           --argjson rc "$rc" --argjson limit "$MAX_OCCURRENCES" '
           {type:"totals", project:$project, timestamp:$ts, status:"ok", failed_modules:[],
@@ -10903,12 +10904,12 @@ emit_no_langs_document(){
              counts:(["critical","warning","info"] | map({key:., value:{reported:0,accounted:0,emitted:0,omitted:0}}) | from_entries)}}'
         return $?
       fi
-      printf '{"type":"no-supported-languages","project":"%s","detected_languages":[],"supported_languages":"%s"}\n' "$proj_e" "$(json_escape "$supported")"
-      printf '{"type":"totals","project":"%s","files":0,"critical":0,"warning":0,"info":0}\n' "$proj_e"
+      printf '{"type":"%s","project":"%s","detected_languages":[],"supported_languages":"%s"}\n' "$result" "$proj_e" "$(json_escape "$supported")"
+      printf '{"type":"totals","result":"%s","exit_code":%d,"project":"%s","files":0,"critical":0,"warning":0,"info":0}\n' "$result" "$rc" "$proj_e"
       ;;
     sarif)
       local proj_e; proj_e="$(json_escape "$proj")"
-      printf '{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"ubs","informationUri":"https://github.com/Dicklesworthstone/ultimate_bug_scanner","rules":[]}},"results":[],"invocations":[{"executionSuccessful":true,"exitCode":%d,"properties":{"result":"no-supported-languages","project":"%s","supportedLanguages":"%s"}}]}]}\n' "$rc" "$proj_e" "$(json_escape "$supported")"
+      printf '{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"ubs","informationUri":"https://github.com/Dicklesworthstone/ultimate_bug_scanner","rules":[]}},"results":[],"invocations":[{"executionSuccessful":true,"exitCode":%d,"properties":{"result":"%s","project":"%s","supportedLanguages":"%s"}}]}]}\n' "$rc" "$result" "$proj_e" "$(json_escape "$supported")"
       ;;
     text|*)
       if [[ "${EMPTY_GIT_SELECTION:-0}" -eq 1 ]]; then
@@ -10925,6 +10926,263 @@ emit_no_langs_document(){
   esac
 }
 
+write_shareable_artifacts(){
+  if ! need_cmd python3; then
+    say_err "ERROR: python3 is required for the requested shareable reports"
+    return 1
+  fi
+  python3 - "$1" "${COMPARISON_FILE:-}" \
+        "${REPORT_JSON_PATH:-}" "${HTML_REPORT_PATH:-}" \
+        "${GIT_REMOTE_HTTP:-}" "${GIT_COMMIT_SHA:-}" "${GIT_BLOB_BASE:-}" \
+        "$2" <<'PY' 1>&2
+import json, os, sys, pathlib, tempfile, html
+combined_path, baseline_path, out_json, out_html, repo_url, commit, blob_base, ts = sys.argv[1:9]
+root = pathlib.Path(combined_path)
+if not root.exists():
+    sys.stderr.write("ubs: the combined result is missing; requested artifacts were not written\n")
+    sys.exit(4)
+try:
+    combined = json.loads(root.read_text())
+except (OSError, ValueError) as exc:
+    sys.stderr.write(f"ubs: the combined result could not be read ({exc}); "
+                     "requested artifacts were not written\n")
+    sys.exit(4)
+if not isinstance(combined, dict):
+    sys.stderr.write("ubs: the combined result is not a JSON object; "
+                     "requested artifacts were not written\n")
+    sys.exit(4)
+
+def load_optional(path):
+    """Return (document, reason). `reason` is set when the file cannot be used."""
+    if not path:
+        return None, "no_baseline"
+    p = pathlib.Path(path)
+    if not p.exists():
+        return None, "baseline_missing"
+    try:
+        doc = json.loads(p.read_text())
+    except (OSError, ValueError):
+        return None, "baseline_unreadable"
+    if not isinstance(doc, dict):
+        return None, "baseline_unreadable"
+    return doc, ""
+
+def completion_of(doc):
+    """(is_complete, failed_modules) for a scan document.
+
+    A run that timed out or lost a module is not a comparable observation: its
+    totals describe the modules that happened to finish, so a delta against it
+    measures coverage, not code (issue #104).
+    """
+    if not isinstance(doc, dict):
+        return False, []
+    failed = doc.get("failed_modules") or []
+    if not isinstance(failed, list):
+        return False, []
+    status = str(doc.get("status") or "ok")
+    return (status == "ok" and not failed), failed
+
+no_files = combined.get("result") in ("no-changed-files", "no-supported-languages")
+baseline, baseline_reason = (None, "no_files_scanned") if no_files else load_optional(baseline_path)
+
+shareable = combined.copy()
+shareable["generated_at"] = ts
+if repo_url:
+    git = {"repository": repo_url}
+    if commit:
+        git["commit"] = commit
+    if blob_base:
+        git["blob_base"] = blob_base
+    shareable["git"] = git
+
+def get_totals(doc):
+    if not doc:
+        return {"files":0,"critical":0,"warning":0,"info":0}
+    t = doc.get("totals", {})
+    return {
+        "files": int(t.get("files", 0) or 0),
+        "critical": int(t.get("critical", 0) or 0),
+        "warning": int(t.get("warning", 0) or 0),
+        "info": int(t.get("info", 0) or 0),
+    }
+
+cur_totals = get_totals(combined)
+base_totals = get_totals(baseline)
+
+# Qualify BOTH observations before emitting a delta. An unchanged tree whose
+# Python scanner timed out used to report "-3 critical", which reads as three
+# defects fixed when in fact three defects simply were not looked for.
+cur_complete, cur_failed = completion_of(combined)
+base_complete, base_failed = completion_of(baseline)
+comparison_ok = False
+if baseline_path:
+    if no_files:
+        shareable["comparison"] = {
+            "baseline_path": baseline_path, "status": "unavailable", "reason": "no_files_scanned",
+            "detail": "no files were scanned in the current selection",
+        }
+    elif not cur_complete:
+        shareable["comparison"] = {
+            "baseline_path": baseline_path,
+            "status": "unavailable",
+            "reason": "current_scan_incomplete",
+            "detail": "this scan did not cover every requested language, so a delta would measure coverage, not code",
+            "failed_modules": cur_failed,
+        }
+    elif baseline is None:
+        shareable["comparison"] = {
+            "baseline_path": baseline_path,
+            "status": "unavailable",
+            "reason": baseline_reason or "baseline_unreadable",
+            "detail": "the baseline document could not be read",
+        }
+    elif not base_complete:
+        shareable["comparison"] = {
+            "baseline_path": baseline_path,
+            "status": "unavailable",
+            "reason": "baseline_incomplete",
+            "detail": "the baseline was itself recorded from an incomplete scan",
+            "baseline_failed_modules": base_failed,
+        }
+    else:
+        comparison_ok = True
+        shareable["comparison"] = {
+            "baseline_path": baseline_path,
+            "status": "ok",
+            "delta": {
+                "critical": cur_totals["critical"] - base_totals["critical"],
+                "warning": cur_totals["warning"] - base_totals["warning"],
+                "info": cur_totals["info"] - base_totals["info"],
+            },
+            "baseline_totals": base_totals,
+        }
+
+errors = []
+
+def deliver(path, payload, label):
+    """Replace `path` only after a complete write; never truncate the old file."""
+    target = pathlib.Path(path)
+    staged = None
+    try:
+        if (target.exists() or target.is_symlink()) and not target.is_file():
+            raise ValueError("report destination is not a regular file")
+        with tempfile.NamedTemporaryFile(prefix=f".{target.name}.", dir=target.parent,
+                                         delete=False) as stream:
+            staged = pathlib.Path(stream.name)
+            stream.write(payload.encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        if (target.exists() or target.is_symlink()) and not target.is_file():
+            raise ValueError("report destination is not a regular file")
+        os.replace(staged, target)
+        staged = None
+    except (OSError, ValueError) as exc:
+        errors.append(f"{label} ({path}): {exc}")
+    finally:
+        if staged is not None and os.environ.get("UBS_KEEP_TEMP") != "1":
+            try:
+                staged.unlink()
+            except OSError:
+                pass
+
+if out_json:
+    deliver(out_json, json.dumps(shareable, indent=2), "report JSON")
+
+if out_html:
+    if comparison_ok:
+        def row(label, key):
+            delta = cur_totals[key] - base_totals[key]
+            return f"<tr><td>{label}</td><td>{cur_totals[key]}</td><td>{base_totals[key]}</td><td>{delta:+d}</td></tr>"
+        totals_html = f"""
+    <table>
+      <tr><th>Metric</th><th>Current</th><th>Baseline</th><th>Δ</th></tr>
+      {row('Critical', 'critical')}
+      {row('Warning', 'warning')}
+      {row('Info', 'info')}
+    </table>
+    """
+    else:
+        # No usable baseline: a zero column would make every count look like a
+        # regression, and an unqualified Δ would be worse still.
+        totals_html = f"""
+    <table>
+      <tr><th>Metric</th><th>Current</th></tr>
+      <tr><td>Critical</td><td>{cur_totals['critical']}</td></tr>
+      <tr><td>Warning</td><td>{cur_totals['warning']}</td></tr>
+      <tr><td>Info</td><td>{cur_totals['info']}</td></tr>
+    </table>
+    """
+        comp = shareable.get("comparison")
+        if isinstance(comp, dict) and comp.get("status") == "unavailable":
+            totals_html += (
+                "<p class='warn'>Comparison unavailable ("
+                + html.escape(str(comp.get("reason", "")))
+                + "): " + html.escape(str(comp.get("detail", ""))) + "</p>"
+            )
+    # An HTML report from an incomplete scan must say so on its face: its
+    # per-language zeros mean "not scanned", not "nothing found" (issue #104).
+    banner_html = ""
+    if no_files:
+        detail = ("There are no changed files in this selection." if combined["result"] == "no-changed-files"
+                  else "The selected files contain no supported language.")
+        banner_html = f"<p><strong>No files were scanned.</strong> {detail}</p>"
+    elif not cur_complete:
+        rows = []
+        for entry in cur_failed:
+            if isinstance(entry, dict):
+                rows.append(
+                    "<li><b>" + html.escape(str(entry.get("language", "?"))) + "</b>: "
+                    + html.escape(str(entry.get("status", "error"))) + " — "
+                    + html.escape(str(entry.get("message") or entry.get("module_error") or "module did not complete"))
+                    + "</li>"
+                )
+        banner_html = (
+            "<div class='partial'><h2>Incomplete scan — results are partial</h2>"
+            "<p>Status: <b>" + html.escape(str(combined.get("status", "partial"))) + "</b>. "
+            "Not every requested language was scanned, so a zero below can mean "
+            "&quot;not scanned&quot; rather than &quot;nothing found&quot;.</p>"
+            + ("<ul>" + "".join(rows) + "</ul>" if rows else "")
+            + "</div>"
+        )
+    scanners = shareable.get("scanners", [])
+    scanner_rows = []
+    for entry in scanners:
+        lang = entry.get("language", "-")
+        ct = entry.get("critical", entry.get("totals", {}).get("critical"))
+        wt = entry.get("warning", entry.get("totals", {}).get("warning"))
+        it = entry.get("info", entry.get("totals", {}).get("info"))
+        scanner_rows.append(f"<tr><td>{html.escape(str(lang))}</td><td>{ct or 0}</td><td>{wt or 0}</td><td>{it or 0}</td></tr>")
+    scanners_html = "\n".join(scanner_rows)
+    doc = f"""
+    <html><head><meta charset='utf-8'><title>UBS Report</title>
+    <style>body{{font-family:Arial,sans-serif;padding:1.5rem;background:#111;color:#eee;}}
+    table{{border-collapse:collapse;margin-top:1rem;}}
+    th,td{{border:1px solid #444;padding:0.4rem 0.8rem;text-align:left;}}
+    h1{{margin-bottom:0;}}
+    .meta{{color:#aaa;font-size:0.9rem;}}
+    .partial{{border:2px solid #c0392b;background:#2b1512;padding:0.6rem 1rem;margin-top:1rem;}}
+    .partial h2{{margin:0 0 0.3rem 0;color:#e74c3c;}}
+    .warn{{color:#e67e22;}}
+    </style></head><body>
+    <h1>Ultimate Bug Scanner Report</h1>
+    <div class='meta'>Generated {html.escape(ts)}</div>
+    {banner_html}
+    {totals_html}
+    <h2>Per-language totals</h2>
+    <table><tr><th>Language</th><th>Critical</th><th>Warning</th><th>Info</th></tr>{scanners_html}</table>
+    </body></html>
+    """
+    deliver(out_html, doc, "HTML report")
+
+if errors:
+    for item in errors:
+        sys.stderr.write("ubs: could not write requested artifact: " + item + "\n")
+    sys.exit(4)
+
+print(f"Shareable summary written (critical={cur_totals['critical']}, warning={cur_totals['warning']}, info={cur_totals['info']})")
+PY
+}
+
 emit_no_langs_result(){
   local rc=3
   # All destinations describe one scan snapshot, including an empty selection.
@@ -10937,13 +11195,28 @@ emit_no_langs_result(){
   else
     rc=2
   fi
+  if ! validate_report_destinations selected; then
+    PRIMARY_OUTPUT_READY=0
+    exit 2
+  fi
   write_additional_reports 1 || rc=2
-  if [[ "${ALL_OCCURRENCES:-0}" -eq 1 && -n "$BEADS_JSONL_PATH" ]]; then
+  if [[ -n "$REPORT_JSON_PATH" || -n "$HTML_REPORT_PATH" ]]; then
+    local empty_report="$TMPDIR_RUN/no-scan.json"
+    if ! emit_no_langs_document json >"$empty_report" || ! write_shareable_artifacts "$empty_report" "$NO_SCAN_TIMESTAMP"; then
+      rc=2
+    fi
+  fi
+  if [[ -n "$BEADS_JSONL_PATH" ]]; then
     if emit_no_langs_document jsonl >"$TMPDIR_RUN/no-scan.jsonl"; then
-      deliver_file "$TMPDIR_RUN/no-scan.jsonl" "$BEADS_JSONL_PATH" "Occurrence JSONL" || rc=2
+      deliver_file "$TMPDIR_RUN/no-scan.jsonl" "$BEADS_JSONL_PATH" "Beads JSONL" || rc=2
     else
       rc=2
     fi
+  fi
+  write_python_pattern_counts || rc=2
+  if [[ -n "$SAVE_BASELINE_FILE" ]]; then
+    say_err "ERROR: No files were scanned. A new baseline could not be recorded in $SAVE_BASELINE_FILE."
+    [[ "$rc" -ne 0 ]] || rc=2
   fi
   exit "$rc"
 }
@@ -11660,253 +11933,7 @@ SHAREABLE_REQUEST=0
 SHAREABLE_RC=0
 if [[ $SHAREABLE_REQUEST -eq 1 ]]; then
   if generate_combined_json; then
-    SHAREABLE_JSON_FILE="$COMBINED_JSON_FILE"
-    SHAREABLE_TIMESTAMP="$(date_iso)"
-    if ! need_cmd python3; then
-      say_err "${RED}${X}${RESET} python3 not available; cannot build the requested shareable artifacts"
-      SHAREABLE_RC=1
-    else
-      python3 - "$SHAREABLE_JSON_FILE" "${COMPARISON_FILE:-}" \
-        "${REPORT_JSON_PATH:-}" "${HTML_REPORT_PATH:-}" \
-        "${GIT_REMOTE_HTTP:-}" "${GIT_COMMIT_SHA:-}" "${GIT_BLOB_BASE:-}" \
-        "$SHAREABLE_TIMESTAMP" <<'PY' 1>&2 || SHAREABLE_RC=$?
-import json, os, sys, pathlib, tempfile, html
-combined_path, baseline_path, out_json, out_html, repo_url, commit, blob_base, ts = sys.argv[1:9]
-root = pathlib.Path(combined_path)
-if not root.exists():
-    sys.stderr.write("ubs: the combined result is missing; requested artifacts were not written\n")
-    sys.exit(4)
-try:
-    combined = json.loads(root.read_text())
-except (OSError, ValueError) as exc:
-    sys.stderr.write(f"ubs: the combined result could not be read ({exc}); "
-                     "requested artifacts were not written\n")
-    sys.exit(4)
-if not isinstance(combined, dict):
-    sys.stderr.write("ubs: the combined result is not a JSON object; "
-                     "requested artifacts were not written\n")
-    sys.exit(4)
-
-def load_optional(path):
-    """Return (document, reason). `reason` is set when the file cannot be used."""
-    if not path:
-        return None, "no_baseline"
-    p = pathlib.Path(path)
-    if not p.exists():
-        return None, "baseline_missing"
-    try:
-        doc = json.loads(p.read_text())
-    except (OSError, ValueError):
-        return None, "baseline_unreadable"
-    if not isinstance(doc, dict):
-        return None, "baseline_unreadable"
-    return doc, ""
-
-def completion_of(doc):
-    """(is_complete, failed_modules) for a scan document.
-
-    A run that timed out or lost a module is not a comparable observation: its
-    totals describe the modules that happened to finish, so a delta against it
-    measures coverage, not code (issue #104).
-    """
-    if not isinstance(doc, dict):
-        return False, []
-    failed = doc.get("failed_modules") or []
-    if not isinstance(failed, list):
-        return False, []
-    status = str(doc.get("status") or "ok")
-    return (status == "ok" and not failed), failed
-
-baseline, baseline_reason = load_optional(baseline_path)
-
-shareable = combined.copy()
-shareable["generated_at"] = ts
-if repo_url:
-    git = {"repository": repo_url}
-    if commit:
-        git["commit"] = commit
-    if blob_base:
-        git["blob_base"] = blob_base
-    shareable["git"] = git
-
-def get_totals(doc):
-    if not doc:
-        return {"files":0,"critical":0,"warning":0,"info":0}
-    t = doc.get("totals", {})
-    return {
-        "files": int(t.get("files", 0) or 0),
-        "critical": int(t.get("critical", 0) or 0),
-        "warning": int(t.get("warning", 0) or 0),
-        "info": int(t.get("info", 0) or 0),
-    }
-
-cur_totals = get_totals(combined)
-base_totals = get_totals(baseline)
-
-# Qualify BOTH observations before emitting a delta. An unchanged tree whose
-# Python scanner timed out used to report "-3 critical", which reads as three
-# defects fixed when in fact three defects simply were not looked for.
-cur_complete, cur_failed = completion_of(combined)
-base_complete, base_failed = completion_of(baseline)
-comparison_ok = False
-if baseline_path:
-    if not cur_complete:
-        shareable["comparison"] = {
-            "baseline_path": baseline_path,
-            "status": "unavailable",
-            "reason": "current_scan_incomplete",
-            "detail": "this scan did not cover every requested language, so a delta would measure coverage, not code",
-            "failed_modules": cur_failed,
-        }
-    elif baseline is None:
-        shareable["comparison"] = {
-            "baseline_path": baseline_path,
-            "status": "unavailable",
-            "reason": baseline_reason or "baseline_unreadable",
-            "detail": "the baseline document could not be read",
-        }
-    elif not base_complete:
-        shareable["comparison"] = {
-            "baseline_path": baseline_path,
-            "status": "unavailable",
-            "reason": "baseline_incomplete",
-            "detail": "the baseline was itself recorded from an incomplete scan",
-            "baseline_failed_modules": base_failed,
-        }
-    else:
-        comparison_ok = True
-        shareable["comparison"] = {
-            "baseline_path": baseline_path,
-            "status": "ok",
-            "delta": {
-                "critical": cur_totals["critical"] - base_totals["critical"],
-                "warning": cur_totals["warning"] - base_totals["warning"],
-                "info": cur_totals["info"] - base_totals["info"],
-            },
-            "baseline_totals": base_totals,
-        }
-
-errors = []
-
-def deliver(path, payload, label):
-    """Replace `path` only after a complete write; never truncate the old file."""
-    target = pathlib.Path(path)
-    staged = None
-    try:
-        if (target.exists() or target.is_symlink()) and not target.is_file():
-            raise ValueError("report destination is not a regular file")
-        with tempfile.NamedTemporaryFile(prefix=f".{target.name}.", dir=target.parent,
-                                         delete=False) as stream:
-            staged = pathlib.Path(stream.name)
-            stream.write(payload.encode("utf-8"))
-            stream.flush()
-            os.fsync(stream.fileno())
-        if (target.exists() or target.is_symlink()) and not target.is_file():
-            raise ValueError("report destination is not a regular file")
-        os.replace(staged, target)
-        staged = None
-    except (OSError, ValueError) as exc:
-        errors.append(f"{label} ({path}): {exc}")
-    finally:
-        if staged is not None and os.environ.get("UBS_KEEP_TEMP") != "1":
-            try:
-                staged.unlink()
-            except OSError:
-                pass
-
-if out_json:
-    deliver(out_json, json.dumps(shareable, indent=2), "report JSON")
-
-if out_html:
-    if comparison_ok:
-        def row(label, key):
-            delta = cur_totals[key] - base_totals[key]
-            return f"<tr><td>{label}</td><td>{cur_totals[key]}</td><td>{base_totals[key]}</td><td>{delta:+d}</td></tr>"
-        totals_html = f"""
-    <table>
-      <tr><th>Metric</th><th>Current</th><th>Baseline</th><th>Δ</th></tr>
-      {row('Critical', 'critical')}
-      {row('Warning', 'warning')}
-      {row('Info', 'info')}
-    </table>
-    """
-    else:
-        # No usable baseline: a zero column would make every count look like a
-        # regression, and an unqualified Δ would be worse still.
-        totals_html = f"""
-    <table>
-      <tr><th>Metric</th><th>Current</th></tr>
-      <tr><td>Critical</td><td>{cur_totals['critical']}</td></tr>
-      <tr><td>Warning</td><td>{cur_totals['warning']}</td></tr>
-      <tr><td>Info</td><td>{cur_totals['info']}</td></tr>
-    </table>
-    """
-        comp = shareable.get("comparison")
-        if isinstance(comp, dict) and comp.get("status") == "unavailable":
-            totals_html += (
-                "<p class='warn'>Comparison unavailable ("
-                + html.escape(str(comp.get("reason", "")))
-                + "): " + html.escape(str(comp.get("detail", ""))) + "</p>"
-            )
-    # An HTML report from an incomplete scan must say so on its face: its
-    # per-language zeros mean "not scanned", not "nothing found" (issue #104).
-    banner_html = ""
-    if not cur_complete:
-        rows = []
-        for entry in cur_failed:
-            if isinstance(entry, dict):
-                rows.append(
-                    "<li><b>" + html.escape(str(entry.get("language", "?"))) + "</b>: "
-                    + html.escape(str(entry.get("status", "error"))) + " — "
-                    + html.escape(str(entry.get("message") or entry.get("module_error") or "module did not complete"))
-                    + "</li>"
-                )
-        banner_html = (
-            "<div class='partial'><h2>Incomplete scan — results are partial</h2>"
-            "<p>Status: <b>" + html.escape(str(combined.get("status", "partial"))) + "</b>. "
-            "Not every requested language was scanned, so a zero below can mean "
-            "&quot;not scanned&quot; rather than &quot;nothing found&quot;.</p>"
-            + ("<ul>" + "".join(rows) + "</ul>" if rows else "")
-            + "</div>"
-        )
-    scanners = shareable.get("scanners", [])
-    scanner_rows = []
-    for entry in scanners:
-        lang = entry.get("language", "-")
-        ct = entry.get("critical", entry.get("totals", {}).get("critical"))
-        wt = entry.get("warning", entry.get("totals", {}).get("warning"))
-        it = entry.get("info", entry.get("totals", {}).get("info"))
-        scanner_rows.append(f"<tr><td>{html.escape(str(lang))}</td><td>{ct or 0}</td><td>{wt or 0}</td><td>{it or 0}</td></tr>")
-    scanners_html = "\n".join(scanner_rows)
-    doc = f"""
-    <html><head><meta charset='utf-8'><title>UBS Report</title>
-    <style>body{{font-family:Arial,sans-serif;padding:1.5rem;background:#111;color:#eee;}}
-    table{{border-collapse:collapse;margin-top:1rem;}}
-    th,td{{border:1px solid #444;padding:0.4rem 0.8rem;text-align:left;}}
-    h1{{margin-bottom:0;}}
-    .meta{{color:#aaa;font-size:0.9rem;}}
-    .partial{{border:2px solid #c0392b;background:#2b1512;padding:0.6rem 1rem;margin-top:1rem;}}
-    .partial h2{{margin:0 0 0.3rem 0;color:#e74c3c;}}
-    .warn{{color:#e67e22;}}
-    </style></head><body>
-    <h1>Ultimate Bug Scanner Report</h1>
-    <div class='meta'>Generated {html.escape(ts)}</div>
-    {banner_html}
-    {totals_html}
-    <h2>Per-language totals</h2>
-    <table><tr><th>Language</th><th>Critical</th><th>Warning</th><th>Info</th></tr>{scanners_html}</table>
-    </body></html>
-    """
-    deliver(out_html, doc, "HTML report")
-
-if errors:
-    for item in errors:
-        sys.stderr.write("ubs: could not write requested artifact: " + item + "\n")
-    sys.exit(4)
-
-print(f"Shareable summary written (critical={cur_totals['critical']}, warning={cur_totals['warning']}, info={cur_totals['info']})")
-PY
-    fi
+    write_shareable_artifacts "$COMBINED_JSON_FILE" "$(date_iso)" || SHAREABLE_RC=$?
   else
     say_err "${RED}${X}${RESET} Could not build the combined result; the requested shareable artifacts were not written"
     SHAREABLE_RC=1

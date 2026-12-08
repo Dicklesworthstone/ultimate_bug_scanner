@@ -591,6 +591,49 @@ os.execv(real, [real, *args])
                 self.assertEqual(report["status"], "ok")
                 self.assertEqual(report["totals"]["critical"], 0 if filtered else 1)
 
+    def test_empty_selections_deliver_reports_and_describe_the_actual_coverage(self):
+        project = self.unchanged_project("project")
+        unknown = self.work / "unsupported"
+        unknown.mkdir()
+        (unknown / "only.dart").write_text("void main() {}\n")
+        baseline = self.work / "old.json"
+        baseline.write_text('{"totals":{"critical":4},"findings":[]}\n')
+        for cwd, flags, verdict, reason in (
+            (project, ["--staged"], 0, "no-changed-files"),
+            (unknown, [], 3, "no-supported-languages"),
+        ):
+            with self.subTest(reason=reason):
+                report = self.work / (reason + ".json")
+                html = self.work / (reason + ".html")
+                beads = self.work / (reason + ".jsonl")
+                sarif = self.work / (reason + ".sarif")
+                result = self.invoke(*flags, f"--comparison={baseline}", f"--report-json={report}",
+                                     f"--html-report={html}", f"--beads-jsonl={beads}",
+                                     f"--also=sarif:{sarif}", ".", cwd=cwd)
+                self.assertEqual(result.returncode, verdict, result.stderr)
+                primary = json.loads(result.stdout)
+                self.assertEqual(primary["result"], reason)
+                exported = json.loads(report.read_bytes())
+                self.assertEqual(exported["result"], reason)
+                self.assertEqual(exported["totals"], primary["totals"])
+                self.assertEqual(exported["comparison"]["status"], "unavailable")
+                self.assertNotIn("delta", exported["comparison"])
+                self.assertIn("No files were scanned", html.read_text())
+                rows = [json.loads(line) for line in beads.read_text().splitlines()]
+                self.assertEqual(rows[-1]["type"], "totals")
+                self.assertEqual(rows[-1]["result"], reason)
+                invocation = json.loads(sarif.read_bytes())["runs"][0]["invocations"][0]
+                self.assertEqual(invocation["properties"]["result"], reason)
+
+    def test_empty_selection_preserves_baseline_and_reports_unavailable_exports(self):
+        project = self.unchanged_project("project")
+        previous = self.work / "baseline.json"
+        previous.write_bytes(SENTINEL)
+        result = self.invoke("--staged", f"--save-baseline={previous}", ".", cwd=project)
+        self.assertEqual(result.returncode, 2, result.stderr + result.stdout)
+        self.assertIn("baseline", result.stderr.lower())
+        self.assertEqual(previous.read_bytes(), SENTINEL)
+
     def test_late_delivery_failure_preserves_report_and_exits_two(self):
         source = self.source("clean.sh", CLEAN)
         parent = self.work / "destination"

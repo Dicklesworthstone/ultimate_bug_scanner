@@ -799,6 +799,46 @@ class OpenMissingWithTests(unittest.TestCase):
                 hits = run_detector(io_open_checks, {label + '.py': source})
                 self.assertEqual([row[1] for row in hits], expected)
 
+    def test_portable_flag_lookups_preserve_descriptor_ownership(self) -> None:
+        source = textwrap.dedent("""\
+            import os as system
+            from os import open as acquire
+            def read(path):
+                flags = system.O_RDONLY | getattr(system, "O_NOFOLLOW", 0)
+                fd = acquire(path, flags)
+                try:
+                    return system.read(fd, 10)
+                finally:
+                    system.close(fd)
+        """)
+        for probe in ('getattr(system, "O_NOFOLLOW", 0)',
+                      'getattr(system, "O_NOFOLLOW")',
+                      'hasattr(system, "O_NOFOLLOW")'):
+            case = source.replace('getattr(system, "O_NOFOLLOW", 0)', probe)
+            for closed in (True, False):
+                with self.subTest(probe=probe, closed=closed):
+                    code = case if closed else case.replace('system.close(fd)', 'pass')
+                    rows = run_detector(io_open_checks, {'portable.py': code})
+                    self.assertEqual([row[1] for row in rows], [] if closed else [5])
+
+    def test_unknown_module_uses_do_not_certify_descriptor_cleanup(self) -> None:
+        source = ('import os\ndef read(path):\n'
+                  '    flags = getattr(os, "O_NOFOLLOW", 0)\n'
+                  '    fd = os.open(path, flags)\n    os.close(fd)\n')
+        for variant in (
+            source.replace('read(path)', 'read(path, getattr)'),
+            source.replace('getattr(os, "O_NOFOLLOW", 0)', 'configure(os)'),
+            source.replace('getattr(os, "O_NOFOLLOW", 0)', 'getattr(os, field)'),
+            source.replace('getattr(os, "O_NOFOLLOW", 0)', 'getattr(os, "__dict__")'),
+            source.replace('import os', 'import os, builtins\nbuiltins.getattr = configure'),
+            source.replace('import os', 'import os\nos.__getattr__ = configure'),
+            source.replace('getattr(os, "O_NOFOLLOW", 0)', 'os.O_RDONLY').replace(
+                'def read(path):', 'def read(path):\n    os.__dict__["close"] = lambda fd: None'),
+        ):
+            with self.subTest(source=variant):
+                hits = run_detector(io_open_checks, {'unknown.py': variant})
+                self.assertEqual(len(hits), 1)
+
     def test_exitstack_owns_the_exact_os_descriptor(self) -> None:
         for imports, allocation, close, stack in (
             ('import os, contextlib', 'os.open', 'os.close', 'contextlib.ExitStack'),

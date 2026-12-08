@@ -233,19 +233,46 @@ def _owned_descriptors(tree: ast.AST) -> tuple[set[int], set[int]]:
 
     # Aliases of an imported module or ExitStack refer to the same mutable
     # object. Invalidate the actual API rather than every use of a spelling.
-    changed = set()
+    bound_names = {name for _, name in imports} | {name for _, name in shadowed}
+    probes = {'getattr', 'hasattr'} - bound_names
+    # A substituted builtin or module attribute hook may receive the module
+    # and replace its descriptor operations, even for a constant flag name.
+    imports_builtins = any(identity == 'builtins' for origins in imports.values() for _, identity in origins)
+    if imports_builtins or any(isinstance(node, ast.Name) and node.id == '__builtins__' for node in nodes):
+        probes.clear()
+    written = {imported(node) for node in nodes if isinstance(node, ast.Attribute)
+               and isinstance(node.ctx, (ast.Store, ast.Del))}
+    if written & {'os.__getattr__', 'os.__class__'}:
+        probes.clear()
+
+    def reads_open_flag(arg, call):
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                and call.func.id in probes and not call.keywords and len(call.args) >= 2
+                and call.args[0] is arg and isinstance(call.args[1], ast.Constant)):
+            return False
+        flag = call.args[1].value
+        if not (isinstance(flag, str) and flag.startswith('O_') and flag.isascii()
+                and flag.isidentifier() and flag.isupper() and 'os.' + flag not in written):
+            return False
+        return len(call.args) == 2 or (call.func.id == 'getattr' and len(call.args) == 3
+                                       and isinstance(call.args[2], ast.Constant)
+                                       and type(call.args[2].value) is int)
+
+    changed = set(written)
+    if any(identity.startswith('contextlib.ExitStack.') for identity in written):
+        changed.add('contextlib.ExitStack')
     for node in nodes:
-        if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            identity = imported(node)
-            changed.add(identity)
-            if identity.startswith('contextlib.ExitStack.'):
-                changed.add('contextlib.ExitStack')
-        elif isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
+        if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
             identity = imported(node)
             parent = parents.get(node)
-            if identity in {'os', 'contextlib'} and not (
+            if identity in {'os.__dict__', 'contextlib.__dict__'}:
+                # A live module dictionary can replace close/open through a
+                # subscript write or through any alias of that dictionary.
+                changed.add(identity.partition('.')[0])
+            elif identity in {'os', 'contextlib'} and not (
                     isinstance(parent, ast.Attribute) and parent.value is node):
-                changed.add(identity)
+                if identity != 'os' or not reads_open_flag(node, parent):
+                    changed.add(identity)
             elif identity == 'contextlib.ExitStack' and not (
                     isinstance(parent, ast.Call) and parent.func is node):
                 changed.add(identity)
@@ -263,7 +290,6 @@ def _owned_descriptors(tree: ast.AST) -> tuple[set[int], set[int]]:
     # A builtin open context owns the descriptor returned by its opener.
     # Require the inline callback to return os.open directly, and prove that
     # `open` is not rebound/imported or replaced through dynamic code.
-    bound_names = {name for _, name in imports} | {name for _, name in shadowed}
     builtin_open = 'open' not in bound_names and not any(
         (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
          and node.func.id in {'exec', 'eval', 'globals', 'locals', 'vars'})

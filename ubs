@@ -2290,6 +2290,7 @@ Environment Variables:
   UBS_PROFILE=1               Add phase timings (copy, fan-out, per module, merge, total ms)
                               as a "profile" block in json/toon output and a Profile line in text
                               strict|loose instead selects a severity profile; CLI --profile wins
+  UBS_ANALYSIS_COMPONENTS=all  Show every incomplete Python component in text reports
   UBS_ALLOW_PARTIAL=1         Exit on findings even when a module timed out or crashed
                               (default: such partial runs exit 2; the JSON/JSONL/SARIF
                               envelope carries status and failed_modules either way)
@@ -2434,6 +2435,7 @@ cat <<'JSON'
   "env": [
     {"name": "UBS_OUTPUT_FORMAT", "value": "text|json|jsonl|sarif|toon", "description": "Default output format (CLI --format wins)."},
     {"name": "UBS_MODULE_TIMEOUT", "value": "SECS", "description": "Override automatic per-module timeout (3x estimated cost, minimum 300s); 0 disables."},
+    {"name": "UBS_ANALYSIS_COMPONENTS", "value": "all", "description": "List every incomplete Python component with its file, symbol, line range and reason in text reports."},
     {"name": "UBS_ALLOW_PARTIAL", "value": "1", "description": "Exit on findings even when a module timed out or crashed (envelope still says partial)."},
     {"name": "UBS_PROFILE", "value": "0|1|strict|loose", "description": "1 adds phase timings and 0 disables them; neither changes project severity. Strict or loose overrides project profile and is overridden by --profile. Strict implies --fail-on-warning."},
     {"name": "UBS_SKIP_CATEGORIES", "value": "CSV", "description": "Global category skips. Overrides project skip and is overridden by --skip, including an empty value."},
@@ -9996,6 +9998,15 @@ def main() -> int:
             doc, conforming = summary_from_text(render_text_lines(lines, output, a), a)
         if not conforming:
             return 3
+        if a.lang == "python" and doc.get("status") == "partial":
+            # Text carries a bounded preview. The same scan's native report
+            # has every component, including locations that need path restoration.
+            native = restore_json_file(a.json, a)
+            if (is_summary(native) and native.get("language") == a.lang
+                    and native.get("status") == "partial"
+                    and native.get("module_error") == doc.get("module_error")
+                    and isinstance(native.get("analysis_errors"), list)):
+                doc["analysis_errors"] = native["analysis_errors"]
         attach_metrics(doc, a.metrics_dir)
         restore_findings_file(a.findings, a)
         check_findings_delivery(doc, a)
@@ -10283,6 +10294,9 @@ JSON
     text|*)
       prepare_metrics_dir "$metrics_dir"
       local -a text_report_args=()
+      if [[ "$lang" == python && ( "${UBS_ANALYSIS_COMPONENTS:-}" == all || -n "$REPORT_JSON_PATH" || ${#ALSO_PATHS[@]} -gt 0 ) ]] && is_module_v2 "$lang" "$module"; then
+        text_report_args+=("--summary-json=$out_json")
+      fi
       if [[ -n "$REPORT_JSON_PATH" || -n "$HTML_REPORT_PATH" || -n "$SAVE_BASELINE_FILE" || -n "$BEADS_JSONL_PATH" || "$NEW_ONLY" -eq 1 || ${#ALSO_PATHS[@]} -gt 0 ]]; then
         # A baseline/export needs the same uncapped ledger as machine output.
         # Without requesting it here, the default text --save-baseline path

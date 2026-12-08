@@ -372,6 +372,38 @@ class PythonCompletionTests(unittest.TestCase):
                     if languages == "python":
                         self.assertFalse(list((self.root / "cache").glob("*/files/**/*.json")))
 
+    @unittest.skipUnless(shutil.which("jq") and shutil.which("rg"), "public UBS requires jq and ripgrep")
+    def test_text_can_expand_full_component_list_and_export_it_without_rescanning(self):
+        project = self.root / "components"
+        project.mkdir()
+        files = [project / f"component_{index}.py" for index in range(5)]
+        for index, path in enumerate(files):
+            path.write_text(f"def update_{index}(key):\n    globals()[key] = 1\n", encoding="utf-8")
+
+        for expanded in (False, True):
+            with self.subTest(expanded=expanded):
+                summary = self.root / f"summary-{expanded}.json"
+                env = {**self.env, "UBS_KEEP_TEMP": "0"}
+                if expanded:
+                    env["UBS_ANALYSIS_COMPONENTS"] = "all"
+                proc = subprocess.run(
+                    [str(REPO_ROOT / "ubs"), "--ci", "--only=python", "--format=text",
+                     f"--also=json:{summary}", str(project)], cwd=self.root, env=env,
+                    text=True, capture_output=True, timeout=120)
+                detail = proc.stdout + proc.stderr
+                self.assertEqual(proc.returncode, 2, detail)
+                self.assertIn("Partial: [ANALYSIS_INCOMPLETE]", proc.stdout, detail)
+                self.assertEqual("Incomplete analysis components (python):" in proc.stdout, expanded, detail)
+                report = self.decode_json(summary.read_text(encoding="utf-8"), str(summary))
+                self.assertEqual(report["status"], "partial", report)
+                diagnostics = report["failed_modules"][0]["analysis_errors"]
+                rows = [row for error in diagnostics for row in error["components"]]
+                self.assertEqual({row["file"] for row in rows}, {str(path) for path in files}, rows)
+                if expanded:
+                    for row in rows:
+                        location = f'{row["file"]}:{row["start_line"]}-{row["end_line"]}'
+                        self.assertIn(f'{location} {row["symbol"]}: {row["reason"]}', proc.stdout)
+
     def test_recovery_after_project_failure_is_cold_then_reusable(self):
         fail = True
         calls = []

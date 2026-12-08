@@ -2880,7 +2880,8 @@ class SQLValueCaptureTests(unittest.TestCase):
                   '    return frozenset(name for about, name in files if about.split()[1] == "blob")\n')
         sql = 'def count(conn):\n    return conn.execute("SELECT 1").fetchone()[0]\n'
         for name, prefix, decorator, suffix in (
-                ('referenced', 'import functools\n', '@functools.cache\n', 'HANDLERS = {"blobs": blobs}\n'),
+                ('used-registry', 'import functools\n', '@functools.cache\n',
+                 'HANDLERS = {"blobs": blobs}\nHANDLERS["blobs"]("tree")\n'),
                 ('called', 'import functools\n', '@functools.cache\n', 'blobs("mode blob\\tname")\n'),
                 ('shadow-module', 'import functools\nfunctools = supplied\n', '@functools.cache\n', ''),
                 ('shadow-function', 'from functools import cache\ncache = supplied\n', '@cache\n', ''),
@@ -2904,6 +2905,48 @@ class SQLValueCaptureTests(unittest.TestCase):
                  'def blobs(value=cursor.execute(f"SELECT {user}")):\n    return 1\n', 4)):
             with self.subTest(sql=name):
                 self.inspect('cache-retained-' + name, source, ((CRITICAL, line),))
+
+    def test_literal_sql_beside_unread_handler_tables(self):
+        helper = ('def blobs(listed: str):\n'
+                  '    fields = (entry.split(":", 1) for entry in listed.split(",") if ":" in entry)\n'
+                  '    return frozenset(name for kind, name in fields if kind.strip() == "blob")\n')
+        sql = 'def count(conn):\n    return conn.execute("SELECT 1")\n'
+        registry = 'HANDLERS = {"blobs": blobs}\n'
+        for label, prefix, tables in (
+                ('unread', '', registry),
+                ('cached', 'from functools import cache\n@cache\n', registry),
+                ('multiple-tables', '', registry + 'OTHER = {"callback": blobs}\n'),
+                ('multiple-values', 'def other():\n    return 0\n',
+                 'TABLE = {"first": other, "second": blobs}\n')):
+            with self.subTest(label=label):
+                self.inspect('registered-' + label, prefix + helper + tables + sql, ())
+        for label, tail in (
+                ('call', 'HANDLERS["blobs"]("tree")\n'), ('alias', 'other = HANDLERS\n'),
+                ('pass', 'register(HANDLERS)\n'), ('attribute', 'publish(this_module.HANDLERS)\n'),
+                ('reflected', 'publish(getattr(this_module, "HAND" + "LERS"))\n'),
+                ('imported', 'from current_module import HANDLERS as copy\n'),
+                ('function-attribute', 'publish(this_module.blobs)\n'),
+                ('other-use', 'publish(blobs)\n'), ('reassigned', 'HANDLERS = {}\n'),
+                ('computed-key', 'OTHER = {make_key(): blobs}\n'),
+                ('selected-query', 'def read(db, text):\n    db.execute(text)\n')):
+            path = self.artifacts / ('registry-boundary-' + label + '.py')
+            path.write_text(helper + registry + sql + tail, encoding='utf-8')
+            with self.subTest(boundary=label), self.assertRaisesRegex(detector.SQLFlowLimit, 'incomplete'):
+                list(detector.find([path]))
+        for label, source in (
+                ('literal-in-helper', helper.replace('    fields =', '    cursor.execute("SELECT 1")\n    fields =')),
+                ('global-write', helper.replace('    fields =', '    global saved\n    saved = listed\n    fields =')),
+                ('opaque-decorator', '@register\n' + helper)):
+            path = self.artifacts / ('registry-owned-' + label + '.py')
+            path.write_text(source + registry + sql, encoding='utf-8')
+            with self.subTest(boundary=label), self.assertRaisesRegex(detector.SQLFlowLimit, 'incomplete'):
+                list(detector.find([path]))
+        # Definition-time effects and SQL inside a registered body are still scanned.
+        for label, source in (
+                ('body', 'def run(cursor, user):\n    cursor.execute(f"SELECT {user}")\n'),
+                ('default', 'user = input()\ndef run(x=cursor.execute(f"SELECT {user}")):\n    pass\n')):
+            self.inspect('registry-sql-' + label, source + 'TABLE = {"go": run}\n',
+                         ((CRITICAL, 2),))
 
     @unittest.skipUnless((ROOT / 'ubs').is_file(), 'real CLI requires full checkout')
     def test_real_cli_cached_independent_generator(self):

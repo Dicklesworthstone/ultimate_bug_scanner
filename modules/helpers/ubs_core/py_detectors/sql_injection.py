@@ -156,6 +156,7 @@ class SanitizerBindings:
         self.parents = {}
         self.owner_scopes = {}
         self.member_writes = set()
+        self.qualified_names = set()
         self.indirect_rebindings = set()
         self.calls = []
         self._sql_capability_candidates = []
@@ -2084,6 +2085,7 @@ class SanitizerBindings:
                              ast.NamedExpr, ast.For, ast.AsyncFor)):
             self.facade_dependency_statements.append(node)
         if isinstance(node, ast.Attribute):
+            self.qualified_names.add(node.attr)
             scope['references'].add(node.attr)
             scope['reflective'] |= node.attr in REFLECTIVE_LOOKUPS
             if isinstance(node.ctx, ast.Load) and node.attr in EXECUTE_METHODS | {'extra'}:
@@ -2241,6 +2243,8 @@ class SanitizerBindings:
         if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
             self.member_writes.add(node.attr)
         if isinstance(node, (ast.Import, ast.ImportFrom)):
+            if isinstance(node, ast.ImportFrom):
+                self.qualified_names.update(alias.name for alias in node.names)
             if isinstance(node, ast.ImportFrom) and node.module:
                 scope['reflective'] |= bool(REFLECTIVE_LOOKUPS.intersection(node.module.split('.')))
             for alias in node.names:
@@ -7071,7 +7075,61 @@ class SQLInjectionAnalyzer(ast.NodeVisitor):
                         or getattr(child, 'decorator_list', ())
                         or getattr(child, 'name', '').startswith('__')):
                     pending.append(child)
+        module = next(scope for scope in scopes if isinstance(scope, ast.Module))
+        retained.difference_update(self.unread_registry_functions(module, scopes))
         return frozenset(retained)
+
+    def unread_registry_functions(self, module, sql_owners):
+        """An unread table of function objects does not execute their bodies.
+
+        Apply this only after proving that every visible SQL slot is literal.
+        A second use of the table or function, including a qualified import
+        or lookup, keeps the body on the full flow path.
+        """
+        bindings = self.ownership_bindings()
+        names = bindings.owner_scopes[module]['names']
+        if (bindings.indirect_rebindings or bindings.dynamic_namespace or bindings.builtin_namespace or bindings.regex_namespace_escape
+                or bindings.reflective_member_writes or bindings.name_loads.keys() & {'getattr', 'dir'}
+                or bindings.qualified_names & {'getmembers', 'getmembers_static', '__getattr__', '__dir__'}):
+            return set()
+        tables = {}
+        for statement in module.body:
+            self.step()
+            if (not isinstance(statement, ast.Assign) or len(statement.targets) != 1
+                    or not isinstance(statement.targets[0], ast.Name) or not isinstance(statement.value, ast.Dict)):
+                continue
+            name = statement.targets[0].id
+            table = statement.value
+            if (name.startswith('__') or len(names.get(name, ())) != 1
+                    or name in bindings.qualified_names or name in bindings.name_loads or not table.values
+                    or not all(isinstance(key, ast.Constant) and isinstance(key.value, str) for key in table.keys)
+                    or not all(isinstance(value, ast.Name) for value in table.values)):
+                continue
+            tables[name] = table
+        if not tables:
+            return set()
+        for scope in bindings.owner_scopes.values():
+            self.step()
+            if scope['reflective']:
+                return set()
+            for name in tables.keys() & scope['references']:
+                del tables[name]
+            if not tables:
+                return set()
+        stored = {reference for table in tables.values() for reference in table.values}
+        deferred = set()
+        for name in {reference.id for reference in stored}:
+            self.step()
+            entries = names.get(name, ())
+            if (name.startswith('__') or name in bindings.qualified_names
+                    or len(entries) != 1 or not entries[0] or entries[0][0] != 'function'
+                    or not stored.issuperset(bindings.name_loads[name])):
+                continue
+            function = entries[0][1]
+            if (function not in sql_owners and function not in bindings.local_sql_effects()
+                    and (not function.decorator_list or bindings.deferred_cache_decorators(function))):
+                deferred.add(function)
+        return deferred
 
     def terminal_literal_sql_append(self, call):
         """A final append to shared storage cannot change a literal SQL slot.

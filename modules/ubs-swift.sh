@@ -401,6 +401,12 @@ with_timeout(){
 OPT_CRIT=0
 OPT_WARN=0
 OPT_INFO=0
+SWIFT_OPTIONAL_ERRORS=""
+
+swift_optional_error(){
+  SWIFT_OPTIONAL_ERRORS="${SWIFT_OPTIONAL_ERRORS:+$SWIFT_OPTIONAL_ERRORS; }$1"
+}
+
 opt_push_counts(){
   if [[ "${UBS_INCLUDE_OPTIONALS_IN_TOTALS:-0}" -ne 1 ]]; then return 0; fi
   local sev="$1" cnt="$2"
@@ -413,59 +419,90 @@ opt_push_counts(){
 
 run_swiftlint(){
   print_subheader "SwiftLint"
-  if command -v swiftlint >/dev/null 2>&1; then
-    local tmp; tmp="$(mktemp 2>/dev/null || mktemp -t ubs_swiftlint.XXXXXX)"
-    cleanup_add "$tmp"
-    if [[ -d "$PROJECT_DIR" ]]; then
-      (cd "$PROJECT_DIR" && with_timeout swiftlint --reporter json --strict >"$tmp" 2>/dev/null || true)
-    else
-      (cd "$(dirname "$PROJECT_DIR")" && with_timeout swiftlint --reporter json --strict "$(basename "$PROJECT_DIR")" >"$tmp" 2>/dev/null || true)
-    fi
-    if [[ -s "$tmp" ]] && command -v python3 >/dev/null 2>&1; then
-      local errs warns files
-      read -r errs warns files <<<"$(python3 - "$tmp" <<'PY'
-import json, sys
-try:
-  arr=json.load(open(sys.argv[1],'r',encoding='utf-8'))
-except: print("0 0 0"); sys.exit(0)
-e=w=0; files=set()
-for it in arr:
-  lvl=(it.get("severity") or "").lower()
-  files.add(it.get("file") or "?")
-  if lvl in ("error","serious"): e+=1
-  elif lvl in ("warning",): w+=1
-print(f"{e} {w} {len(files)}")
-PY
-)"
-      if [[ "${warns:-0}" -gt 0 || "${errs:-0}" -gt 0 ]]; then
-        say " ${YELLOW}${WARN} SwiftLint suggestions:${RESET} ${WHITE}errors=${errs} warnings=${warns}${RESET}"
-        opt_push_counts warning "$((warns))"
-        opt_push_counts critical "$((errs))"
-      else
-        say " ${GREEN}${CHECK} No SwiftLint findings${RESET}"
-      fi
-    fi
-  else
+  if ! command -v swiftlint >/dev/null 2>&1; then
     say " ${GRAY}${INFO} SwiftLint not installed${RESET}"
+    return 0
+  fi
+  local tmp rc=0 counts errs warns invalid
+  tmp="$(mktemp 2>/dev/null || mktemp -t ubs_swiftlint.XXXXXX)" || {
+    swift_optional_error "SwiftLint could not allocate its report"; return 0
+  }
+  cleanup_add "$tmp"
+  if [[ -d "$PROJECT_DIR" ]]; then
+    (cd "$PROJECT_DIR" && with_timeout swiftlint --reporter json --strict) >"$tmp" 2>/dev/null || rc=$?
+  else
+    (cd "$(dirname "$PROJECT_DIR")" && with_timeout swiftlint --reporter json --strict "$(basename "$PROJECT_DIR")") >"$tmp" 2>/dev/null || rc=$?
+  fi
+  if ! counts="$(python3 - "$tmp" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as report:
+        rows = json.load(report)
+    if not isinstance(rows, list):
+        raise ValueError("expected a list of violations")
+except (OSError, ValueError, RecursionError):
+    sys.exit(1)
+
+errors = warnings = invalid = 0
+for row in rows:
+    severity = row.get("severity") if isinstance(row, dict) else None
+    level = severity.lower() if isinstance(severity, str) else ""
+    if level in ("error", "serious"):
+        errors += 1
+    elif level == "warning":
+        warnings += 1
+    else:
+        invalid += 1
+print(errors, warnings, invalid)
+PY
+)"; then
+    swift_optional_error "SwiftLint returned no valid JSON report (exit $rc)"
+    return 0
+  fi
+  read -r errs warns invalid <<<"$counts"
+  if (( errs + warns > 0 )); then
+    say " ${YELLOW}${WARN} SwiftLint suggestions:${RESET} ${WHITE}errors=${errs} warnings=${warns}${RESET}"
+    opt_push_counts warning "$warns"
+    opt_push_counts critical "$errs"
+  fi
+  # SwiftLint --strict uses exit 2 for serious violations in a completed report.
+  if (( rc != 0 && (rc != 2 || errs + warns == 0) )); then
+    swift_optional_error "SwiftLint did not complete (exit $rc)"
+  elif (( invalid > 0 )); then
+    swift_optional_error "SwiftLint returned $invalid invalid violation record(s) (exit $rc)"
+  elif (( errs + warns == 0 )); then
+    say " ${GREEN}${CHECK} No SwiftLint findings${RESET}"
   fi
 }
 
 run_swiftformat(){
   print_subheader "SwiftFormat (lint mode)"
-  if command -v swiftformat >/dev/null 2>&1; then
-    local tmp; tmp="$(mktemp 2>/dev/null || mktemp -t ubs_swiftformat.XXXXXX)"
-    cleanup_add "$tmp"
-    with_timeout swiftformat "$PROJECT_DIR" --lint --quiet >"$tmp" 2>/dev/null || true
-    local c; c=$(wc -l <"$tmp" | awk '{print $1+0}')
-    if [[ "$c" -gt 0 ]]; then
-      say " ${YELLOW}${WARN} SwiftFormat suggestions:${RESET} ${WHITE}${c}${RESET}"
-      opt_push_counts info "$c"
-    else
-      say " ${GREEN}${CHECK} No SwiftFormat findings${RESET}"
-    fi
-  else
+  if ! command -v swiftformat >/dev/null 2>&1; then
     say " ${GRAY}${INFO} SwiftFormat not installed${RESET}"
+    return 0
   fi
+  local tmp rc=0 c
+  tmp="$(mktemp 2>/dev/null || mktemp -t ubs_swiftformat.XXXXXX)" || {
+    swift_optional_error "SwiftFormat could not allocate its report"; return 0
+  }
+  cleanup_add "$tmp"
+  with_timeout swiftformat "$PROJECT_DIR" --lint --quiet >"$tmp" 2>/dev/null || rc=$?
+  case "$rc" in
+    0) say " ${GREEN}${CHECK} No SwiftFormat findings${RESET}" ;;
+    1)
+      # Lint mode signals formatting differences even when --quiet emits no lines.
+      c=$(wc -l <"$tmp" | awk '{print $1+0}')
+      if (( c > 0 )); then
+        say " ${YELLOW}${WARN} SwiftFormat suggestions:${RESET} ${WHITE}${c}${RESET}"
+        opt_push_counts info "$c"
+      else
+        say " ${YELLOW}${WARN} SwiftFormat reported formatting differences${RESET}"
+      fi
+      ;;
+    *) swift_optional_error "SwiftFormat did not complete (exit $rc)" ;;
+  esac
 }
 
 run_periphery(){
@@ -719,17 +756,31 @@ generate(Path('$ast_rule_dir'), Path('$USER_RULE_DIR') if '$USER_RULE_DIR' else 
   validate_v2_completion_swift "$sink" "$list_file" "$exit_code" "$completion_out" \
     "$v2_json_out" "$text_out" "$blocked" || exit_code=2
 
-  if [[ -n "$text_out" && "$FORMAT" == "text" ]]; then
-    cat "$text_out" 2>/dev/null || true
+  local optional_out=""
+  if [[ "$FORMAT" == "text" && "$exit_code" -le 1 ]]; then
+    if optional_out="$(mktemp 2>/dev/null || mktemp -t ubs-swv2-optionals.XXXXXX)"; then
+      cleanup_add "$optional_out"
+      {
+        print_header "OPTIONAL ANALYZERS (if installed)"
+        resolve_timeout || true
+        run_swiftlint
+        run_swiftformat
+        run_periphery
+        run_xcodebuild_analyze
+      } >"$optional_out"
+    else
+      swift_optional_error "Could not allocate the optional Swift analyzers' output"
+    fi
+    if [[ -n "$SWIFT_OPTIONAL_ERRORS" ]]; then
+      exit_code=2
+      validate_v2_completion_swift "$sink" "$list_file" "$exit_code" "$completion_out" \
+        "$v2_json_out" "$text_out" "$SWIFT_OPTIONAL_ERRORS" || exit_code=2
+    fi
   fi
 
-  if [[ "$FORMAT" == "text" && "$exit_code" -le 1 ]]; then
-    print_header "OPTIONAL ANALYZERS (if installed)"
-    resolve_timeout || true
-    run_swiftlint
-    run_swiftformat
-    run_periphery
-    run_xcodebuild_analyze
+  if [[ -n "$text_out" ]]; then
+    cat "$text_out" 2>/dev/null || true
+    if [[ -n "$optional_out" ]]; then cat "$optional_out"; fi
   fi
 
   local crit warn infos

@@ -109,7 +109,7 @@ UBS_RELEASE_GENERATIONS=1
 UBS_RELEASE_PUBKEY="RWS+jJ7psytzl3v4znpraY9VWBQrICXBFmT3VwvxpTzbuV2Q/CBTDmVJ"
 # The optional service is a release executable, not a command trusted via PATH.
 # scripts/update_checksums.py keeps this pin in sync with ubs-daemon.
-UBS_DAEMON_SHA256="cb843273d63a3177e5487f988eba2fe3871f9514fd8cd7402432367073cd8fa4"
+UBS_DAEMON_SHA256="2472cdc27f1e67aaf6ce27436686bbba62bf3c1acd05ae092aaab54ff28309cf"
 
 # Route service commands before scan setup, dependency probes or self-updates.
 # Execute the exact bytes checked below, not a path that can change after hashing.
@@ -1649,7 +1649,7 @@ NEW_ONLY=0
 REPORT_JSON_PATH=""
 PYTHON_PATTERN_COUNTS_PATH=""
 HTML_REPORT_PATH=""
-GIT_MODE=""  # staged, diff, or empty
+GIT_MODE=""  # staged, diff, changed, or empty
 INDEX_CONTEXT_DIR=""  # immutable index context for staged Cargo/manifest checks
 INDEX_CONTEXT_ERROR=""
 SCAN_FILES=()  # explicit target list from --files or multiple positional args (files and/or directories)
@@ -2250,6 +2250,7 @@ Options:
   --cache-dir=DIR         Directory for scan cache (default: \$XDG_CACHE_HOME/ubs or ~/.cache/ubs)
   --staged                Scan only files staged for commit (git index)
   --diff, --git-diff      Scan only modified files (working tree vs HEAD)
+  --changed               Scan working tree changes plus non-ignored untracked files
   --files=F1,F2,...       Scan only the listed files (comma or space separated)
   -h, --help              Show this help
 
@@ -2366,6 +2367,7 @@ cat <<'JSON'
       {"name": "--files", "args": "F1,F2", "example": "--files=a.js,b.py", "description": "Scan only the listed files (comma or space separated)."},
       {"name": "--staged", "args": null, "example": "--staged", "description": "Scan only files staged in the git index."},
       {"name": "--diff", "args": null, "example": "--diff", "description": "Scan only files modified in the working tree (alias --git-diff)."},
+      {"name": "--changed", "args": null, "example": "--changed", "description": "Scan working tree changes and non-ignored untracked files, including before the first commit."},
       {"name": "--list-categories", "args": null, "example": "--list-categories", "description": "Print each selected module's category numbers/names and exit 0."},
       {"name": "--jobs", "args": "N", "example": "--jobs=4", "description": "Parallelism hint passed to modules that support it."},
       {"name": "--ignore-file", "args": "PATH", "example": "--ignore-file=.ubsignore.ci", "description": "Extra ignore globs (default: PROJECT/.ubsignore when present)."},
@@ -3348,6 +3350,7 @@ else
       --no-auto-update) export UBS_NO_AUTO_UPDATE=1; shift;;
       --staged) GIT_MODE="staged"; shift;;
       --diff|--git-diff) GIT_MODE="diff"; shift;;
+      --changed) GIT_MODE="changed"; shift;;
       --files=*) IFS=',' read -r -a _f < <(printf '%s\n' "${1#*=}"); SCAN_FILES+=("${_f[@]}"); SCAN_FILES_OPTION=1; shift;;
       --files)
         if [[ $# -lt 2 ]]; then usage; exit 2; fi
@@ -4139,7 +4142,10 @@ list_scan_files(){
   need_cmd python3 || return 1
   ensure_ignore_matcher
   raw="$out.raw"
-  if need_cmd rg; then
+  if [[ -n "${8:-}" ]]; then
+    raw="$8"
+    mode="candidates"
+  elif need_cmd rg; then
     local -a rg_args=(--files -0 --hidden --no-ignore --no-messages) globs
     mapfile -t globs < <(ignore_globs_for_rg "$GLOBAL_EXCLUDE_PATTERNS")
     local g
@@ -4389,6 +4395,8 @@ else:
     with open(raw, "rb") as fh:
         entries = fh.read().split(b"\0")
 entries = [e[2:] if e.startswith(b"./") else e for e in entries if e]
+if mode == "candidates":
+    entries = list(dict.fromkeys(e for e in entries if not excluded(e)))
 # Files grouped under every scoped directory (any depth) for the bin/ rule.
 under: dict[bytes, set[bytes]] = {}
 if scoped:
@@ -4424,7 +4432,7 @@ for rel in entries:
     try:
         st = os.lstat(path)
         if stat.S_ISLNK(st.st_mode):
-            if mode == "retry-rg":
+            if mode in ("retry-rg", "candidates"):
                 continue  # rg --files does not follow file symlinks.
             try:
                 target_mode = os.stat(path).st_mode
@@ -5233,28 +5241,63 @@ prepare_git_workspace(){
   # backslashes or non-ASCII bytes (e.g. systemd mount-unit names like
   # var-tmp-ai\x2dmachine.mount), and the quoted record then poisons the
   # rsync --files-from list with a nonexistent path (issue #98).
-  local raw_files=() file
+  local file base=HEAD
+  local -a pathspecs=(.)
+  if [[ "$mode" == "changed" ]]; then
+    if [[ ${#SCAN_FILES[@]} -gt 0 ]]; then
+      pathspecs=("${SCAN_FILES[@]}")
+      # ls-files can return ../other for a path outside the scan directory.
+      # Bound both Git inventories to the same root before copying files.
+      if ! python3 - "$scan_root" "${pathspecs[@]}" <<'PYSCOPE'
+import os
+import sys
+
+root = sys.argv[1]
+for target in sys.argv[2:]:
+    path = os.path.join(root, target)
+    if not target or not os.path.exists(path) or os.path.commonpath((root, os.path.abspath(path))) != root:
+        sys.exit(f"Changed-file target is missing or outside the selected directory: {target!r}")
+PYSCOPE
+      then
+        refuse_scan "invalid-target" "Cannot resolve the requested --changed targets inside the scan directory" ""
+      fi
+    elif [[ "$SCAN_FILES_OPTION" -eq 1 ]]; then
+      refuse_scan "invalid-target" "An empty --files selection cannot be used with --changed" ""
+    fi
+  fi
   local raw_list="$TMPDIR_RUN/git_changes.0" git_err="$TMPDIR_RUN/git_changes.err"
-  if ! git -C "$repo_root" diff --name-only -z --no-ext-diff --diff-filter=ACMRT HEAD -- >"$raw_list" 2>"$git_err"; then
+  # Before the first commit every added file is a candidate. Comparing the
+  # worktree to Git's empty tree also excludes staged files since deleted.
+  if [[ "$mode" == "changed" ]] && ! git -C "$repo_root" rev-parse --verify HEAD >/dev/null 2>&1; then
+    base="$(git -C "$repo_root" hash-object -t tree --stdin </dev/null)" ||
+      refuse_scan "git-diff-failed" "Could not compute the empty Git tree" ""
+  fi
+  if ! git -C "$scan_root" --literal-pathspecs diff --relative --name-only -z --no-renames --no-ext-diff --diff-filter=ACMRT "$base" -- "${pathspecs[@]}" >"$raw_list" 2>"$git_err"; then
     report_copy_failure git 2 "$git_err"
     refuse_scan "git-diff-failed" "Could not enumerate changes against HEAD" ""
   fi
-  while IFS= read -r -d '' file; do [[ -n "$file" ]] && raw_files+=("$file"); done < "$raw_list"
-
   local files=()
-  if [[ -n "$scan_rel" ]]; then
-    for file in "${raw_files[@]}"; do
-      if [[ "$file" == "$scan_rel/"* ]]; then
-        files+=("${file#"$scan_rel"/}")
-      fi
-    done
-  else
-    files=("${raw_files[@]}")
+  if [[ "$mode" == "changed" ]]; then
+    if ! git -C "$scan_root" --literal-pathspecs ls-files --others --exclude-standard -z -- "${pathspecs[@]}" >>"$raw_list" 2>"$git_err"; then
+      report_copy_failure git 2 "$git_err"
+      refuse_scan "git-diff-failed" "Could not enumerate untracked files" ""
+    fi
+    local candidates="$TMPDIR_RUN/changed_files.0" stats changed_bytes
+    # Apply directory, data and size exclusions before copying untracked
+    # files. A new archive or virtualenv should never fill the scan scratch.
+    stats="$(list_scan_files "$scan_root" "$candidates" "${DETECTION_CONTRACT_FILE:-}" "" "$ONLY_LANGS" "$EXCLUDE_LANGS" "$INCLUDE_EXT" "$raw_list")" ||
+      refuse_scan "git-diff-failed" "Could not inspect changed files" ""
+    read -r _ changed_bytes _ <<< "$stats"
+    if [[ "$SKIP_SIZE_CHECK" -eq 0 && "$MAX_DIR_SIZE_MB" -gt 0 && "$changed_bytes" -gt $((MAX_DIR_SIZE_MB * 1024 * 1024)) ]]; then
+      refuse_scan "directory-too-large" "Changed files exceed the ${MAX_DIR_SIZE_MB}MB scan limit" ""
+    fi
+    raw_list="$candidates"
   fi
+  while IFS= read -r -d '' file; do files+=("$file"); done < "$raw_list"
 
   # Apply .ubsignore / GLOBAL_EXCLUDE_PATTERNS filtering to the staged file list
   # so that ignored paths are never copied into the shadow workspace.
-  if [[ -n "$GLOBAL_EXCLUDE_PATTERNS" && ${#files[@]} -gt 0 ]] && need_cmd python3; then
+  if [[ "$mode" == "diff" && -n "$GLOBAL_EXCLUDE_PATTERNS" && ${#files[@]} -gt 0 ]] && need_cmd python3; then
     local filtered_list="$TMPDIR_RUN/git_filtered.0"
     ensure_ignore_matcher
     if ! printf '%s\0' "${files[@]}" | UBS_IGNORE_MATCHER_DIR="$IGNORE_MATCHER_DIR" python3 -c "

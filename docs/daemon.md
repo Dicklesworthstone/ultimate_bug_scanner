@@ -140,14 +140,16 @@ truncated clean report. Requests and retained report memory are also bounded.
 ./ubs-daemon client --repo /path/to/project src/
 ./ubs-daemon client --repo /path/to/project --staged --fail-on-warning
 ./ubs-daemon client --repo /path/to/project --diff
+./ubs-daemon client --repo /path/to/project --changed
 ```
 
-The service forwards a directory or `--staged` / `--diff` to the ordinary
+The service forwards a directory or `--staged`, `--diff`, or `--changed` to the ordinary
 scanner; it does not construct a competing file list, copy worktree files over
 index contents, or implement its own ignore/language policy. Staged scans use
-the scanner's index semantics, and diff scans use its working-tree semantics.
+the scanner's index semantics. Diff scans use tracked working-tree changes.
+Changed scans include those changes and non-ignored untracked files.
 All existing format/profile/failure-policy options, cancellation, admission
-limits and missing-daemon fallback apply. A no-target result keeps exit 3.
+limits and missing-daemon fallback apply. An empty Git change set exits 0.
 
 A directory request accepts exactly one existing directory within `--repo`.
 Mixed files/directories and escaping symlinks are rejected. Git requests take

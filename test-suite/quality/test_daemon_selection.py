@@ -415,6 +415,33 @@ class RealSelectionTests(SelectionFixture, unittest.TestCase):
         self.assertEqual(code, 1, report)
         self.assertTrue(any(item['rule_id'] == 'python.taint.eval' for item in report['findings']))
 
+    def test_real_changed_scan_includes_an_untracked_source(self):
+        self.source.write_text('value = 1\n')
+        self.init_git()
+        (self.root / 'new.py').write_text('eval(input())\n')
+        self.start(scanner=ROOT / 'ubs')
+        code, report = self.compare_real(['--changed'], ['--changed'])
+        self.assertEqual(code, 1, report)
+        self.assertEqual(report['totals']['files'], 1)
+        self.assertTrue(any(item['rule_id'] == 'python.taint.eval'
+                            and Path(item['file']).name == 'new.py' for item in report['findings']))
+
+    def test_changed_without_a_socket_matches_service_scan(self):
+        self.source.write_text('eval(input())\n')  # Already in HEAD, outside the change set.
+        self.init_git()
+        (self.root / 'new.py').write_text('value = 2\n')
+        scanner = ROOT / 'ubs'
+        fallback = self.cli('client', '--changed', scanner=scanner)
+        self.assertEqual(fallback.returncode, 0, fallback.stdout + fallback.stderr)
+        report = json.loads(fallback.stdout)
+        self.assertEqual(report['totals']['files'], 1)
+        self.assertEqual(report['status'], 'ok')
+        service = daemon.ScanService(self.root, scanner, 120, 4 * 1024 * 1024)
+        handled = service.handle(self.request('changed', [], scanner=str(scanner)))
+        self.assertFalse(handled['cached'])
+        self.assertEqual(handled['exit_code'], fallback.returncode, handled)
+        self.assertEqual(json.loads(handled['stdout'])['totals'], report['totals'])
+
 
 if __name__ == '__main__':
     unittest.main()

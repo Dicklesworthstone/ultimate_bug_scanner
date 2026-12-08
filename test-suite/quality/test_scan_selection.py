@@ -762,6 +762,49 @@ class GitIndexSelectionTest(unittest.TestCase):
         self.assertIn("HEAD", details)
         self.assertNotIn("No changed files to scan", details)
 
+    def test_changed_uses_scoped_worktree_with_untracked_files(self) -> None:
+        self.initial_commit({"scope/modified.py": self.CLEAN, "scope/stable.py": self.CLEAN,
+                             ".gitignore": "ignored.py\n", "scope/.ubsignore": "skip.py\n"})
+        for name in ("scope/modified.py", "scope/new\nfile.py", "scope/ignored.py",
+                     "scope/skip.py", "scope/node_modules/pkg.py", "outside.py"):
+            self.write(name, FINDING_SOURCE)
+        self.write("scope/added.py", FINDING_SOURCE)
+        self.git("add", "scope/added.py")
+        self.write("scope/added.py", self.CLEAN)
+        expected = ["scope/modified.py", "scope/new\nfile.py"]
+        self.assert_report(self.scan(mode="--changed", target="scope"),
+                           files=[*expected, "scope/added.py"], buggy=expected)
+        self.assert_report(self.scan(mode="--diff", target="scope"),
+                           files=["scope/modified.py", "scope/added.py"], buggy=["scope/modified.py"])
+
+    def test_changed_before_first_commit(self) -> None:
+        empty = self.scan(mode="--changed")
+        self.assertEqual(empty.returncode, 0, empty.stderr)
+        self.assertEqual(scanned_count(empty), 0)
+        self.assertEqual(summary(empty)["scanners"], [])
+        self.write("staged.py", self.CLEAN)
+        self.git("add", "staged.py")
+        self.write("new.py", FINDING_SOURCE)
+        self.assert_report(self.scan(mode="--changed"), files=["staged.py", "new.py"], buggy=["new.py"])
+
+    def test_changed_pathspecs_are_literal_and_stay_in_scope(self) -> None:
+        self.initial_commit({"scope/name[1].py": self.CLEAN, "scope/name1.py": self.CLEAN})
+        for name in ("scope/name[1].py", "scope/name1.py", "outside.py"):
+            self.write(name, FINDING_SOURCE)
+        self.assert_report(self.scan(mode="--changed", target="scope/name[1].py"),
+                           files=["scope/name[1].py"], buggy=["scope/name[1].py"])
+        outside = self.scan(mode="--changed", target="../outside.py", cwd=self.root / "scope")
+        self.assertEqual(outside.returncode, 2, outside.stderr)
+        self.assertIn("invalid-target", outside.stdout)
+
+    def test_changed_checks_combined_size_before_copy(self) -> None:
+        self.initial_commit()
+        for name in ("new1.py", "new2.py"):
+            self.write(name, "#" * (600 * 1024))
+        result = self.scan(mode="--changed", env={"UBS_MAX_DIR_SIZE_MB": "1"})
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("directory-too-large", result.stdout)
+
 
 class ExternalTargetTest(unittest.TestCase):
     """Targets outside the scan root are staged, scanned and named correctly."""

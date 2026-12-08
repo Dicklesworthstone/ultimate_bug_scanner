@@ -689,6 +689,7 @@ ubs . --include-ext=js,ts,vue,svelte
 # Git-aware quick scans (changed files only)
 ubs --staged    # Scan files staged for commit
 ubs --diff      # Scan working tree changes vs HEAD
+ubs --changed   # Include new, non-ignored files before git add
 
 # Strictness profiles
 ubs --profile=strict   # Fail on warnings, enforce high standards
@@ -1498,6 +1499,7 @@ Core Options:
 Git Integration:
   --staged                 Scan only files staged for commit
   --diff, --git-diff       Scan only modified files (working tree vs HEAD)
+  --changed                Scan working tree changes and non-ignored untracked files
 
 Output Control:
   --format=FMT             Output format: text|json|jsonl|sarif|toon (default: text)

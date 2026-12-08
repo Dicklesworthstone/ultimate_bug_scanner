@@ -609,6 +609,34 @@ class GitIndexSelectionTest(unittest.TestCase):
             self.assertEqual(doc["totals"]["critical"], 0, details)
             self.assertEqual(doc["totals"]["warning"], 0, details)
 
+    def test_staged_literal_paths_select_index_even_if_worktree_file_was_moved(self) -> None:
+        self.initial_commit()
+        for name in ("scope/name[1].py", "scope/name1.py", "outside.py"):
+            self.write(name, FINDING_SOURCE)
+        self.git("add", "-A")
+        (self.root / "scope/name[1].py").rename(self.root / "moved.txt")
+        for keep in ("0", "1"):
+            with self.subTest(keep=keep):
+                result = self.scan("literal-" + keep, target="name[1].py", cwd=self.root / "scope",
+                                   env={"UBS_KEEP_TEMP": keep})
+                self.assert_report(result, files=["scope/name[1].py"], buggy=["scope/name[1].py"])
+
+    def test_diff_literal_path_excludes_neighbor_changes(self) -> None:
+        self.initial_commit({"scope/name[1].py": self.CLEAN, "scope/name1.py": self.CLEAN})
+        self.write("scope/name[1].py", "clean = 2\n")
+        self.write("scope/name1.py", FINDING_SOURCE)
+        result = self.scan("literal-diff", mode="--diff", target="scope/name[1].py")
+        self.assert_report(result, files=["scope/name[1].py"])
+
+    def test_staged_multiple_file_and_directory_targets_keep_their_union(self) -> None:
+        self.initial_commit()
+        for name in ("scope/a.py", "b.py", "other.py"):
+            self.write(name, FINDING_SOURCE)
+        self.git("add", "-A")
+        result = run_ubs(["--ci", "--only=python", "--staged", "--files=scope,b.py"], self.root,
+                         {"UBS_NO_CACHE": "1"})
+        self.assert_report(result, files=["scope/a.py", "b.py"], buggy=["scope/a.py", "b.py"])
+
     def test_staged_hazard_survives_unstaged_fix(self) -> None:
         self.initial_commit()
         self.write("sample.py", FINDING_SOURCE)

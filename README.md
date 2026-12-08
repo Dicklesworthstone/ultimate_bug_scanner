@@ -690,6 +690,8 @@ ubs . --include-ext=js,ts,vue,svelte
 ubs --staged    # Scan files staged for commit
 ubs --diff      # Scan working tree changes vs HEAD
 ubs --changed   # Include new, non-ignored files before git add
+ubs --staged src/app.py src/lib   # Scan the indexed changes in these paths
+ubs --diff src/app.py            # Scan the working tree changes in this file
 
 # Strictness profiles
 ubs --profile=strict   # Fail on warnings, enforce high standards

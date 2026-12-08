@@ -5061,7 +5061,7 @@ prepare_index_workspace(){
   ensure_dir "$dest"
   count=$(UBS_IGNORE_MATCHER_DIR="$IGNORE_MATCHER_DIR" python3 - \
     "$repo_root" "$scan_rel" "$raw" "$dest" "$GLOBAL_EXCLUDE_PATTERNS" \
-    "$entries" "$context" <<'PY' 2>"$err"
+    "$entries" "$context" "${@:3}" <<'PY' 2>"$err"
 import os
 import subprocess
 import sys
@@ -5069,8 +5069,19 @@ import sys
 sys.path.insert(0, os.environ['UBS_IGNORE_MATCHER_DIR'])
 from ubs_ignore import IgnoreMatcher
 
-repo, scope, raw_path, dest, excludes, entries_path, context = sys.argv[1:]
-matcher = IgnoreMatcher(excludes, os.path.join(repo, scope))
+repo, scope, raw_path, dest, excludes, entries_path, context, *targets = sys.argv[1:]
+root = os.path.join(repo, scope)
+matcher = IgnoreMatcher(excludes, root)
+selected_paths = {os.path.relpath(os.path.join(root, target), root) for target in targets}
+
+def requested(path):
+    if '.' in selected_paths:
+        return True
+    while path:
+        if path in selected_paths:
+            return True
+        path = os.path.dirname(path)
+    return False
 
 def safe_path(raw):
     path = os.fsdecode(raw)
@@ -5122,7 +5133,7 @@ try:
             if not path.startswith(scope + '/'):
                 continue
             path = path[len(scope) + 1:]
-        if not matcher.excluded(path):
+        if requested(path) and not matcher.excluded(path):
             selected.append((path, mode, oid))
 
     if selected:
@@ -5234,39 +5245,36 @@ prepare_git_workspace(){
     exit 2
   fi
 
-  if [[ "$mode" == "staged" ]]; then
-    prepare_index_workspace "$repo_root" "$scan_rel"
-    return
-  fi
-
-  # Read NUL-separated names (-z): plain --name-only C-quotes paths with
-  # backslashes or non-ASCII bytes (e.g. systemd mount-unit names like
-  # var-tmp-ai\x2dmachine.mount), and the quoted record then poisons the
-  # rsync --files-from list with a nonexistent path (issue #98).
   local file base=HEAD
   local -a pathspecs=(.)
-  if [[ "$mode" == "changed" ]]; then
-    if [[ ${#SCAN_FILES[@]} -gt 0 ]]; then
-      pathspecs=("${SCAN_FILES[@]}")
-      # ls-files can return ../other for a path outside the scan directory.
-      # Bound both Git inventories to the same root before copying files.
-      if ! python3 - "$scan_root" "${pathspecs[@]}" <<'PYSCOPE'
+  if [[ ${#SCAN_FILES[@]} -gt 0 ]]; then
+    pathspecs=("${SCAN_FILES[@]}")
+    # Git may return ../outside for a pathspec outside the current directory.
+    # A staged file can be missing from the working tree and still be scanned.
+    if ! python3 - "$scan_root" "$mode" "${pathspecs[@]}" <<'PYSCOPE'
 import os
 import sys
 
-root = sys.argv[1]
-for target in sys.argv[2:]:
-    path = os.path.join(root, target)
-    if not target or not os.path.exists(path) or os.path.commonpath((root, os.path.abspath(path))) != root:
-        sys.exit(f"Changed-file target is missing or outside the selected directory: {target!r}")
+root, mode, *targets = sys.argv[1:]
+for target in targets:
+    path = os.path.abspath(os.path.join(root, target))
+    if not target or os.path.commonpath((root, path)) != root:
+        sys.exit(f"Git scan target is outside the selected directory: {target!r}")
+    if mode == "changed" and not os.path.exists(path):
+        sys.exit(f"Changed-file target is missing: {target!r}")
 PYSCOPE
-      then
-        refuse_scan "invalid-target" "Cannot resolve the requested --changed targets inside the scan directory" ""
-      fi
-    elif [[ "$SCAN_FILES_OPTION" -eq 1 ]]; then
-      refuse_scan "invalid-target" "An empty --files selection cannot be used with --changed" ""
+    then
+      refuse_scan "invalid-target" "Cannot resolve the requested --$mode targets inside the scan directory" ""
     fi
+  elif [[ "$SCAN_FILES_OPTION" -eq 1 ]]; then
+    refuse_scan "invalid-target" "An empty --files selection cannot be used with --$mode" ""
   fi
+
+  if [[ "$mode" == "staged" ]]; then
+    prepare_index_workspace "$repo_root" "$scan_rel" "${pathspecs[@]}"
+    return
+  fi
+
   local raw_list="$TMPDIR_RUN/git_changes.0" git_err="$TMPDIR_RUN/git_changes.err"
   # Before the first commit every added file is a candidate. Comparing the
   # worktree to Git's empty tree also excludes staged files since deleted.

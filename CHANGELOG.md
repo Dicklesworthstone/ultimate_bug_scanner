@@ -10,6 +10,14 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Follow proven native Python `argparse` command-line text through parser
+  aliases, captured methods and selected configuration or factory helpers.
+  Preserve separate Namespace fields, chosen defaults and constants, boolean
+  controls, explicit trusted argument lists and `parse_known_args` leftovers.
+  Literal parse failures stop the normal path. Unsupported grammar, custom
+  conversions, mutable values and ownership escapes remain explicitly partial
+  while retaining earlier findings.
+
 - Track native JavaScript `Map` entries through typed primitive keys, shallow
   aliases, selected helpers, saved methods and ordered mutations. Keep clean
   overwrites, deleted entries, counts and ordinary object properties separate

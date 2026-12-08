@@ -109,6 +109,342 @@ class SinkArgumentTests(SourceTest):
         self.assert_rules('eval(event["body"])\n', 'eval')
 
 
+class ArgparseSourceTests(SourceTest):
+    def test_ambient_text_reaches_all_sink_domains(self):
+        for sink, rule in (("cursor.execute(value)", 'sql'), ('os.system(value)', 'command'),
+                           ('eval(value)', 'eval'), ('HttpResponse(value)', 'xss'),
+                           ('requests.get(value)', 'ssrf')):
+            with self.subTest(rule=rule):
+                self.assert_rules('import argparse, os, requests\n'
+                                  'parser=argparse.ArgumentParser()\n'
+                                  'parser.add_argument("--value")\n'
+                                  'value=parser.parse_args().value\n' + sink + '\n', rule)
+
+    def test_import_aliases_positionals_and_destinations(self):
+        cases = (
+            ('import argparse as cli\np=cli.ArgumentParser()\n', 'p.add_argument("query")\n', 'query'),
+            ('from argparse import ArgumentParser as Parser\np=Parser()\n',
+             'p.add_argument("-q","--query",dest="sql",required=True)\n', 'sql'),
+        )
+        for prefix, configuration, field in cases:
+            with self.subTest(field=field):
+                self.assert_rules(prefix + configuration + 'args=p.parse_args()\n'
+                                  + f'cursor.execute(args.{field})\n', 'sql')
+
+    def test_boolean_and_constant_fields_do_not_inherit_text_provenance(self):
+        findings = self.assert_rules('''
+            import argparse
+            p=argparse.ArgumentParser()
+            p.add_argument('--query')
+            p.add_argument('--yes',action='store_true')
+            p.add_argument('--no',action='store_false')
+            p.add_argument('--mode',action='store_const',const='fixed')
+            args=p.parse_args(args=None)
+            cursor.execute(args.query)
+            cursor.execute(args.yes)
+            cursor.execute(args.no)
+            cursor.execute(args.mode)
+        ''', 'sql')
+        self.assertEqual([finding['line'] for finding in findings], [8])
+
+    def test_fixed_argv_and_bound_sql_parameters_are_clean(self):
+        self.assert_rules('''
+            import argparse
+            p=argparse.ArgumentParser()
+            p.add_argument('--query')
+            p.add_argument('--flag',action='store_true')
+            args=p.parse_args(('--query','fixed','--flag'))
+            cursor.execute(args.query)
+            cursor.execute(args.flag)
+            cursor.execute('SELECT ?', (p.parse_args().query,))
+        ''')
+
+    def test_explicit_none_still_reads_ambient_text(self):
+        for arguments in ('None', 'args=None'):
+            with self.subTest(arguments=arguments):
+                self.assert_rules('import argparse\np=argparse.ArgumentParser()\n'
+                                  'p.add_argument("--query")\n'
+                                  f'cursor.execute(p.parse_args({arguments}).query)\n', 'sql')
+
+    def test_default_is_captured_and_only_flows_when_selected(self):
+        findings = self.assert_rules('''
+            import argparse
+            default=input()
+            p=argparse.ArgumentParser()
+            p.add_argument('--query',default=default)
+            default='fixed'
+            cursor.execute(p.parse_args([]).query)
+            cursor.execute(p.parse_args(['--query','fixed']).query)
+        ''', 'sql')
+        self.assertEqual([finding['line'] for finding in findings], [6])
+
+    def test_boolean_actions_retain_custom_defaults(self):
+        for action, flag in (('store_true', True), ('store_false', False)):
+            with self.subTest(action=action):
+                findings = self.assert_rules('import argparse\np=argparse.ArgumentParser()\n'
+                    + f'p.add_argument("--flag",action={action!r},default=input())\n'
+                    + 'cursor.execute(p.parse_args([]).flag)\n'
+                    + 'cursor.execute(p.parse_args(["--flag"]).flag)\n', 'sql')
+                self.assertEqual([finding['line'] for finding in findings], [4])
+
+    def test_tainted_store_const_is_separate_from_a_clean_default(self):
+        findings = self.assert_rules('''
+            import argparse
+            p=argparse.ArgumentParser()
+            p.add_argument('--use',dest='query',action='store_const',const=input(),default='fixed')
+            cursor.execute(p.parse_args(['--use']).query)
+            cursor.execute(p.parse_args([]).query)
+        ''', 'sql')
+        self.assertEqual([finding['line'] for finding in findings], [4])
+
+    def test_parser_alias_and_captured_method_observe_later_configuration(self):
+        self.assert_rules('''
+            import argparse
+            p=argparse.ArgumentParser()
+            alias=p
+            parse=p.parse_args
+            alias.add_argument('--query')
+            p=None
+            cursor.execute(parse().query)
+        ''', 'sql')
+
+    def test_configuration_helpers_update_the_original_parser(self):
+        findings = self.assert_rules('''
+            import argparse
+            def configure(parser):
+                parser.add_argument('--query',required=True)
+                parser.add_argument('--verbose',action='store_true')
+            parser=argparse.ArgumentParser()
+            configure(parser)
+            args=parser.parse_args()
+            cursor.execute(args.query)
+            cursor.execute(args.verbose)
+        ''', 'sql')
+        self.assertEqual([finding['line'] for finding in findings], [8])
+
+    def test_factory_calls_keep_distinct_default_cells(self):
+        findings = self.assert_rules('''
+            import argparse
+            def make(default):
+                parser=argparse.ArgumentParser()
+                parser.add_argument('--query',default=default)
+                return parser
+            unsafe=make(input())
+            clean=make('fixed')
+            cursor.execute(unsafe.parse_args([]).query)
+            cursor.execute(clean.parse_args([]).query)
+        ''', 'sql')
+        self.assertEqual([finding['line'] for finding in findings], [8])
+
+    def test_namespace_and_parser_helpers_keep_field_provenance(self):
+        self.assert_rules('''
+            import argparse
+            def read(parser):
+                return parser.parse_args().query
+            def value(args):
+                return args.query
+            p=argparse.ArgumentParser()
+            p.add_argument('--query')
+            cursor.execute(read(p))
+            cursor.execute(value(p.parse_args()))
+        ''', 'sql', 'sql')
+
+    def test_known_args_keeps_namespace_and_extra_tokens_separate(self):
+        findings = self.assert_rules('''
+            import argparse
+            p=argparse.ArgumentParser()
+            p.add_argument('--query')
+            p.add_argument('--flag',action='store_true')
+            args,extras=p.parse_known_args()
+            cursor.execute(args.query)
+            cursor.execute(extras[0])
+            cursor.execute(args.flag)
+        ''', 'sql', 'sql')
+        self.assertEqual([finding['line'] for finding in findings], [6, 7])
+
+    def test_fixed_known_args_remainder_and_index_projection_are_clean(self):
+        self.assert_rules('''
+            import argparse
+            p=argparse.ArgumentParser()
+            p.add_argument('--query')
+            result=p.parse_known_args(['--query','fixed','remaining'])
+            cursor.execute(result[0].query)
+            cursor.execute(result[1][0])
+            args,extras=p.parse_known_args(['--query','fixed','remaining'])
+            cursor.execute(args.query)
+            cursor.execute(extras[0])
+        ''')
+
+    def test_literal_parse_failures_stop_the_normal_path(self):
+        for argv in ('[]', '["--unknown"]', '["--query"]'):
+            with self.subTest(argv=argv):
+                self.assert_rules('import argparse\np=argparse.ArgumentParser()\n'
+                    'p.add_argument("--query",required=True)\ntry:\n'
+                    + f'    p.parse_args({argv})\n'
+                    + '    cursor.execute(input())\nexcept SystemExit:\n    pass\n'
+                    + 'cursor.execute("fixed")\n')
+
+    def test_literal_help_exit_does_not_read_host_arguments_or_write_output(self):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            self.assert_rules('import argparse\np=argparse.ArgumentParser()\n'
+                              'p.add_argument("--query")\np.parse_args(["--help"])\n'
+                              'cursor.execute(input())\n')
+        self.assertEqual(stdout.getvalue(), '')
+        self.assertEqual(stderr.getvalue(), '')
+
+    def test_empty_namespace_has_no_input_text(self):
+        self.assert_rules('import argparse\np=argparse.ArgumentParser()\np.parse_args([])\n'
+                          'cursor.execute("fixed")\n')
+
+    def test_unsupported_grammar_and_value_protocols_are_explicit(self):
+        configurations = (
+            "p.add_argument('--query',type=int)",
+            "p.add_argument('--query',choices=('fixed',))",
+            "p.add_argument('--query',nargs='+')",
+            "p.add_argument('--query',action='append')",
+            "p.add_argument('--query',action='count')",
+            "p.add_argument('--query',action=custom_action)",
+            "p.add_argument('--query',default={'text':'fixed'})",
+            "p.add_argument('--query',default=opaque())",
+        )
+        for configuration in configurations:
+            with self.subTest(configuration=configuration), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan('import argparse\np=argparse.ArgumentParser()\n' + configuration + '\n'
+                          'cursor.execute(p.parse_args().query)\n')
+
+    def test_metadata_formatting_failure_is_an_explicit_boundary(self):
+        sources = (
+            'import argparse\np=argparse.ArgumentParser(usage="%(missing)s")\n',
+            'import argparse\np=argparse.ArgumentParser()\n'
+            'p.add_argument("--query",help="%(missing)s")\n',
+        )
+        for source in sources:
+            with self.subTest(source=source), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan(source + 'try:\n p.parse_args(["--help"])\n'
+                          'except (KeyError,ValueError):\n cursor.execute(input())\n')
+
+    def test_dynamic_argv_namespace_and_file_expansion_are_explicit(self):
+        sources = (
+            'import argparse\np=argparse.ArgumentParser(fromfile_prefix_chars="@")\n',
+            'import argparse\np=argparse.ArgumentParser()\np.add_argument("--query")\n'
+            'p.parse_args(["--query",input()])\n',
+            'import argparse\np=argparse.ArgumentParser()\np.parse_args(namespace=external)\n',
+        )
+        for source in sources:
+            with self.subTest(source=source), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan(source)
+
+    def test_parser_action_and_namespace_mutation_or_escape_are_explicit(self):
+        prefix = 'import argparse\np=argparse.ArgumentParser()\naction=p.add_argument("--query")\n'
+        for statement in ('p.parse_args=other', 'action.default=input()', 'unknown(p)',
+                          'items=[p]', 'args=p.parse_args(); args.query=input()'):
+            with self.subTest(statement=statement), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan(prefix + statement + '\ncursor.execute(p.parse_args().query)\n')
+
+    def test_ambient_argv_replacement_and_alias_access_are_explicit(self):
+        prefix = 'import argparse,sys\np=argparse.ArgumentParser()\np.add_argument("--query")\n'
+        for statement in ('sys.argv=["program","--query","fixed"]',
+                          'args=sys.argv; args[:]=["program","--query","fixed"]',
+                          'system=sys; system.argv.clear()'):
+            with self.subTest(statement=statement), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan(prefix + statement + '\ncursor.execute(p.parse_args().query)\n')
+
+    def test_known_namespace_unpack_to_a_container_keeps_the_escape_boundary(self):
+        with self.assertRaises(taint_py.AnalysisLimit):
+            self.scan('import argparse\nbox={}\np=argparse.ArgumentParser()\n'
+                      'p.add_argument("--query")\nbox["args"],extras=p.parse_known_args()\n'
+                      'cursor.execute(box["args"].query)\n')
+
+    def test_whole_namespace_protocols_do_not_erase_field_provenance(self):
+        prefix = ('import argparse\np=argparse.ArgumentParser()\np.add_argument("--query")\n'
+                  'args=p.parse_args()\n')
+        for use in ('cursor.execute(f"{args}")', 'cursor.execute(str(args))',
+                    'if args:\n cursor.execute(input())', 'for value in args:\n cursor.execute(value)',
+                    'cursor.execute(f"{p.parse_args()}")'):
+            with self.subTest(use=use), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan(prefix + use + '\n')
+
+    def test_qualified_configuration_exception_remains_explicit(self):
+        with self.assertRaises(taint_py.AnalysisLimit):
+            self.scan('import argparse\np=argparse.ArgumentParser()\np.add_argument("--query")\n'
+                      'try:\n p.add_argument("--query")\nexcept Exception:\n cursor.execute(input())\n')
+
+    def test_namespace_metadata_and_reserved_destinations_are_explicit(self):
+        prefix = 'import argparse\np=argparse.ArgumentParser()\np.add_argument("--query")\n'
+        for expression in ('p.parse_args().__dict__["query"]', 'p.parse_args()._get_kwargs()',
+                           'p.parse_args().__class__'):
+            with self.subTest(expression=expression), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan(prefix + f'cursor.execute({expression})\n')
+        for destination in ('__dict__', '__class__', '_get_kwargs'):
+            with self.subTest(destination=destination), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan('import argparse\np=argparse.ArgumentParser()\n'
+                          + f'p.add_argument("--query",dest={destination!r})\n')
+
+    def test_replaced_native_namespace_does_not_retain_native_authority(self):
+        for replacement in ('argparse.ArgumentParser=other', 'argparse.ArgumentParser.parse_args=other'):
+            with self.subTest(replacement=replacement), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan('import argparse\n' + replacement + '\np=argparse.ArgumentParser()\n'
+                          'p.add_argument("--query")\ncursor.execute(p.parse_args().query)\n')
+
+    def test_independent_findings_survive_an_unsupported_parser(self):
+        with temporary_directory(prefix='ubs-argparse-partial-') as directory:
+            path = Path(directory) / 'view.py'
+            path.write_text('import argparse\ncursor.execute(input())\n'
+                            'p=argparse.ArgumentParser()\np.add_argument("--query",type=int)\n', encoding='utf-8')
+            findings = []
+            with self.assertRaises(taint_py.AnalysisLimit):
+                findings.extend(taint_py.run(RunContext(lang='python', files=[path])))
+            self.assertEqual([(f['rule'], f['line']) for f in findings], [('python.taint.sql', 2)])
+
+    def test_shadowed_and_relative_constructors_do_not_gain_native_identity(self):
+        self.assert_rules('from . import argparse\np=argparse.ArgumentParser()\n'
+                          'p.add_argument("--query")\ncursor.execute(p.parse_args().query)\n')
+        self.assert_rules('from argparse import ArgumentParser\n'
+                          'ArgumentParser=lambda: None\np=ArgumentParser()\n'
+                          'cursor.execute("fixed")\n')
+
+    def test_cpython_argparse_witnesses_defaults_aliases_and_parse_exits(self):
+        from test_keep_temp import prevent_child_deletion
+        witness = '''
+import argparse, contextlib, io, json, sys
+events=[]
+p=argparse.ArgumentParser(prog='fixture')
+parse=p.parse_args
+p.add_argument('--query', default='TAINT')
+p.add_argument('--flag', action='store_true', default='TAINT')
+p.add_argument('--mode', action='store_const', const='TAINT', default='fixed')
+absent=parse([])
+present=parse(['--query','fixed','--flag','--mode'])
+events.append([absent.query,absent.flag,absent.mode,present.query,present.flag,present.mode])
+known,extras=p.parse_known_args(['--query','fixed','remaining'])
+events.append([known.query,extras])
+def make(default):
+    parser=argparse.ArgumentParser(prog='fixture')
+    parser.add_argument('--query', default=default)
+    return parser
+events.append([make('TAINT').parse_args([]).query,make('fixed').parse_args([]).query])
+required=argparse.ArgumentParser(prog='fixture')
+required.add_argument('--query', required=True)
+for argv in ([],['--unknown'],['--query']):
+    with contextlib.redirect_stderr(io.StringIO()):
+        try:
+            required.parse_args(argv)
+            events.append('unreachable')
+        except SystemExit as exc:
+            events.append(exc.code)
+sys.argv=['fixture','--query','TAINT']
+events.append(p.parse_args().query)
+print(json.dumps(events))
+'''
+        result = subprocess.run([sys.executable, '-B', '-c', witness], capture_output=True,
+                                text=True, timeout=15, preexec_fn=prevent_child_deletion)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [
+            ['TAINT', 'TAINT', 'fixed', 'fixed', True, 'TAINT'],
+            ['fixed', ['remaining']], ['TAINT', 'fixed'], 2, 2, 2, 'TAINT'])
+
+
 class PathlibReadTests(SourceTest):
     def test_native_text_reads_feed_generator_predicates(self):
         for setup, expression in (
@@ -5251,6 +5587,58 @@ class RunnerIntegrationTests(unittest.TestCase):
                 self.assertIn(partial_label, json.dumps(invocation))
         self.assertEqual(sites, expected, report)
         return report
+
+    def test_argparse_module_and_runner_preserve_sites_selection_and_partial_findings(self):
+        prefix = 'import argparse\np=argparse.ArgumentParser()\np.add_argument("--query")\n'
+        cases = (
+            ('ambient', prefix + 'cursor.execute(p.parse_args().query)\n', [(4, 1)], False),
+            ('clean', prefix + 'cursor.execute(p.parse_args(["--query","fixed"]).query)\n', [], False),
+            ('known', prefix + 'args,extras=p.parse_known_args()\n'
+             'cursor.execute(args.query)\ncursor.execute(extras[0])\n', [(5, 1), (6, 1)], False),
+            ('partial', 'import argparse\ncursor.execute(input())\np=argparse.ArgumentParser()\n'
+             'p.add_argument("--query",type=int)\n', [(2, 1)], True),
+        )
+        artifacts = ROOT / 'test-suite/artifacts/python-argparse-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='formats-', dir=artifacts))
+        for name, source, expected, partial in cases:
+            project = scratch / name
+            project.mkdir()
+            target = project / 'view.py'
+            target.write_text(source, encoding='utf-8')
+            (project / 'unselected.py').write_text('cursor.execute(input())\n', encoding='utf-8')
+            for meta in (False, True):
+                for output in ('json', 'sarif'):
+                    with self.subTest(case=name, meta=meta, output=output):
+                        self.zip_public_report(target, project / f'{meta}-{output}', meta=meta,
+                            output=output, expected=expected, partial=partial, partial_label='argparse')
+
+    def test_argparse_cache_edits_suppression_and_partial_nonreuse(self):
+        artifacts = ROOT / 'test-suite/artifacts/python-argparse-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='cache-', dir=artifacts))
+        target = scratch / 'view.py'
+        prefix = 'import argparse\np=argparse.ArgumentParser()\np.add_argument("--query")\n'
+        unsafe = prefix + 'cursor.execute(p.parse_args().query)\n'
+        clean = prefix + 'cursor.execute(p.parse_args(["--query","fixed"]).query)\n'
+        suppressed = prefix + 'cursor.execute(p.parse_args().query)  # ubs:ignore[python.taint.sql]\n'
+        for index, (source, expected, hits) in enumerate((
+                (unsafe, [(4, 1)], 0), (unsafe, [(4, 1)], 1), (clean, [], 0), (suppressed, [], 0))):
+            with self.subTest(index=index):
+                target.write_text(source, encoding='utf-8')
+                report = self.zip_public_report(target, scratch / f'cache-{index}', meta=True,
+                    output='json', expected=expected, cache=True, partial_label='argparse')
+                self.assertEqual(report['profile']['cache_hits'], hits, report)
+        entries = set((scratch / 'cache').glob('*/files/**/*.json'))
+        self.assertTrue(entries, 'Completed argparse scans must create reusable cache entries')
+        target.write_text('import argparse\ncursor.execute(input())\np=argparse.ArgumentParser()\n'
+                          'p.add_argument("--query",type=int)\n', encoding='utf-8')
+        for index in range(2):
+            with self.subTest(partial=index):
+                self.zip_public_report(target, scratch / f'partial-{index}', meta=True, output='json',
+                    expected=[(2, 1)], partial=True, cache=True, partial_label='argparse')
+                self.assertEqual(set((scratch / 'cache').glob('*/files/**/*.json')), entries,
+                                 'An incomplete argparse scan must not enter the completed cache')
 
     def test_while_precision_module_and_runner_keep_exact_sites_and_partial_findings(self):
         cases = (

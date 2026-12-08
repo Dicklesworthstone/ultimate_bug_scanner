@@ -29,6 +29,7 @@ Emit dialects:
 """
 from __future__ import annotations
 
+import argparse
 import ast
 import builtins
 import operator
@@ -106,6 +107,14 @@ _PATHLIB_CARRIERS = (frozenset({'pathlib', 'io', 'io.open', 'io.text_encoding', 
                      | frozenset(f'{owner}.{method}' for owner in _PATHLIB_CONSTRUCTORS
                                  for method in ('open', 'read_text', 'read_bytes')))
 _PATHLIB_HANDLE = '@pathlib.path'
+_ARGPARSE_APIS = frozenset({'argparse', 'argparse.ArgumentParser', 'argparse.Namespace'})
+_ARGPARSE_METHODS = frozenset({'add_argument', 'parse_args', 'parse_known_args'})
+_ARGPARSE_MEMBERS = _ARGPARSE_METHODS | frozenset({
+    'ArgumentParser', 'Namespace', 'Action', '_actions', '_defaults', '_registries',
+    '_option_string_actions', '_parse_known_args', '_parse_optional', '_get_value',
+    '_get_values', '_check_value', 'register', 'set_defaults', 'error', 'exit',
+    '__new__', '__init__', '__call__', '__dict__', '__code__', '__defaults__',
+    '__kwdefaults__', '__globals__'})
 _ENV_PATH_CALLS = frozenset({'os.get_exec_path', 'os.path.expandvars', 'posixpath.expandvars', 'ntpath.expandvars'})
 _POSIX_VARIABLE = re.compile(r'\$(\w+|\{[^}]*\}?)', re.ASCII)
 # Single quotes, $$, %% and unterminated percent/braced fields are consumed
@@ -117,6 +126,8 @@ _SOURCE_MEMBERS = {'os': frozenset({'getenv', 'getenvb', 'environ', 'environb', 
                    'builtins': frozenset({'iter', 'list', 'tuple', 'next', 'zip', 'enumerate', 'filter', 'map', 'len', 'bytearray'}),
                    'json': frozenset({'load', 'loads', 'JSONDecoder', '_default_decoder'}),
                    'tomllib': frozenset({'load', 'loads'}),
+                   'argparse': frozenset({'ArgumentParser', 'Namespace', 'Action'}),
+                   'argparse.ArgumentParser': _ARGPARSE_MEMBERS,
                    'itertools': frozenset({'chain', 'islice', 'starmap', 'compress', 'takewhile', 'dropwhile',
                                           'pairwise', 'batched', 'zip_longest'}),
                    'itertools.chain': frozenset({'from_iterable'}),
@@ -489,6 +500,54 @@ class _BoundCallable:
 class _HTTPClient:
     """Finite native receiver identity; only its captured base carries data."""
     kind: str
+
+
+@dataclass(frozen=True)
+class _ArgparseParser:
+    """A native parser aliases its live configuration through a lexical cell."""
+    grammar: object
+
+
+@dataclass(frozen=True)
+class _ArgparseArgument:
+    flags: tuple
+    dest: str
+    action: str
+    required: bool
+    default: object
+    const: object
+
+
+@dataclass(frozen=True)
+class _ArgparseGrammar:
+    arguments: tuple = ()
+    add_help: bool = True
+
+
+@dataclass(frozen=True)
+class _ArgparseRecord:
+    """Namespace fields and parse_known_args slots retain separate facts."""
+    fields: tuple
+
+
+def _argparse_contract(value):
+    return (isinstance(value, _BoundCallable)
+            and isinstance(value.receiver_binding, (_ArgparseParser, _ArgparseRecord)))
+
+
+class _ArgparseExit(Exception):
+    """Analyzer-owned literal parsing never exits or writes to a host stream."""
+
+
+class _ArgparseLiteralParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise _ArgparseExit(2)
+
+    def exit(self, status=0, message=None):
+        raise _ArgparseExit(status)
+
+    def _print_message(self, message, file=None):
+        return None
 
 
 @dataclass(frozen=True)
@@ -1103,6 +1162,7 @@ def _native_text_source_escapes(nodes, parents, *, borrowed_streams=frozenset())
     """
     carriers = set(_TEXT_SOURCE_CARRIERS | _STDIN_STREAMS | _STDIN_API_NAMES | {'sys', 'codecs'})
     carriers.update(_PATHLIB_CARRIERS)
+    carriers.update(_ARGPARSE_APIS)
     carriers.update({'input', 'builtins', 'builtins.input'})
     sanitizer_carriers = _NATIVE_MAP_SANITIZERS | {'html', 'shlex'}
     carriers.update(sanitizer_carriers)
@@ -1169,6 +1229,8 @@ def _native_text_source_escapes(nodes, parents, *, borrowed_streams=frozenset())
             # Internal modules, class dictionaries and saved descriptors can
             # replace Path's implementation without a direct read_text store.
             escaped.add('pathlib')
+        if any(name.startswith('argparse.') and name not in _ARGPARSE_APIS for name in names):
+            escaped.add('argparse')
         if any(name in {'os.path', 'posixpath', 'ntpath'}
                or name.startswith(('os.path.', 'posixpath.', 'ntpath.')) for name in names):
             # Path's parser modules are mutable implementation dependencies.
@@ -1200,6 +1262,37 @@ def _native_text_source_escapes(nodes, parents, *, borrowed_streams=frozenset())
             continue
         escaped.update(name.split('.', 1)[0] for name in protected)
     return frozenset(escaped)
+
+
+def _argparse_argv_exposed(tree):
+    """Ambient parsing cannot assume argv survived arbitrary source access.
+
+    Direct replacement is also rejected by the stdlib-member write guard.
+    This finite alias inventory covers slice writes and escaped aliases;
+    even a read takes the explicit boundary until argv ownership is modeled.
+    """
+    nodes = tuple(ast.walk(tree))
+    aliases = {'sys'}
+    dependents = defaultdict(list)
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == 'sys':
+                    aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == 'sys' and not node.level:
+            if any(alias.name == 'argv' for alias in node.names):
+                return True
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.Name):
+            targets = node.targets if isinstance(node, ast.Assign) else (node.target,)
+            dependents[node.value.id].extend(target.id for target in targets if isinstance(target, ast.Name))
+    pending = deque(aliases)
+    while pending:
+        for name in dependents.get(pending.popleft(), ()):
+            if name not in aliases:
+                aliases.add(name)
+                pending.append(name)
+    return any(isinstance(node, ast.Attribute) and node.attr == 'argv'
+               and isinstance(node.value, ast.Name) and node.value.id in aliases for node in nodes)
 
 
 def _direct_generator_yields(function):
@@ -1446,6 +1539,8 @@ def _without_object_contract(binding):
     for value in _binding_choices(binding):
         if _http_contract(value):
             raise AnalysisLimit('HTTP client mutation or escape is unresolved; analysis is incomplete')
+        if _argparse_contract(value):
+            raise AnalysisLimit('argparse object mutation or escape is unresolved; analysis is incomplete')
         if _pathlib_contract(value):
             raise AnalysisLimit('pathlib receiver mutation or escape is unresolved; analysis is incomplete')
         if isinstance(value, _CsvReader):
@@ -2107,7 +2202,7 @@ def _qualified(node: ast.AST, aliases: dict[str, object]) -> str:
         # Network clients and stream parsers require real import identities.
         # An unresolved relative import or local shadow cannot recover one
         # merely because its receiver has the standard library's spelling.
-        if node.id in {'requests', 'httpx', 'aiohttp', 'urllib', 'urllib3', 'json', 'tomllib', 'csv'}:
+        if node.id in {'requests', 'httpx', 'aiohttp', 'urllib', 'urllib3', 'json', 'tomllib', 'csv', 'argparse'}:
             return ''
         return node.id
     if isinstance(node, ast.Attribute):
@@ -2974,6 +3069,8 @@ class _Flow:
         for value in _binding_choices(binding):
             if isinstance(value, (_LocalInstance, _BoundInstanceMethod)):
                 raise AnalysisLimit('local instance storage or opaque escape is unresolved; analysis is incomplete')
+            if _argparse_contract(value):
+                raise AnalysisLimit('argparse object storage or escape is unresolved; analysis is incomplete')
             if _http_contract(value):
                 raise AnalysisLimit('HTTP client storage or escape is unresolved; analysis is incomplete')
             if isinstance(value, _BoundCallable) and (
@@ -5418,6 +5515,20 @@ class _Flow:
                                                           map_objects=map_objects), value.owner,
                                     map_objects(value.references) if map_objects else value.references,
                                     value.receiver, value.valid)
+            elif _argparse_contract(value):
+                value = replace(value, receiver_binding=self.map_cell_bindings(
+                    value.receiver_binding, map_ref, memo, map_objects=map_objects),
+                    references=map_objects(value.references) if map_objects else value.references)
+            elif isinstance(value, _ArgparseParser):
+                value = replace(value, grammar=map_ref(value.grammar))
+            elif isinstance(value, _ArgparseGrammar):
+                self.engine.budget.spend(len(value.arguments))
+                value = replace(value, arguments=tuple(replace(argument,
+                    default=map_ref(argument.default), const=map_ref(argument.const))
+                    for argument in value.arguments))
+            elif isinstance(value, _ArgparseRecord):
+                self.engine.budget.spend(len(value.fields))
+                value = replace(value, fields=tuple((name, map_ref(ref)) for name, ref in value.fields))
             elif isinstance(value, _BoundCallable) and map_objects is not None:
                 value = _BoundCallable(value.name, map_objects(value.references), value.receiver,
                                        value.namespace_proven, value.producer_unproved, value.receiver_binding)
@@ -5642,6 +5753,8 @@ class _Flow:
                 return
             raise AnalysisLimit('native zip row unpacking is unresolved; analysis is incomplete')
         # Stores still use the existing mutation and escape policy.
+        if any(_argparse_contract(value) for value in _binding_choices(binding)):
+            self.escape_literal_mapping(binding, references, state)
         self.assign(target, fact, state)
 
     def assign(self, target, fact, state, value=None, *, target_references=None, deleting=False):
@@ -5653,6 +5766,18 @@ class _Flow:
             self.write_name(state, target.id, _advance(fact, target.id), self.expression_bindings.get(value),
                             self.expression_references.get(value, NO_REFERENCES))
         elif isinstance(target, (ast.Tuple, ast.List)):
+            argparse_results = _binding_choices(self.expression_bindings.get(value))
+            if any(_argparse_contract(result) for result in argparse_results):
+                if (len(target.elts) != 2 or any(isinstance(item, ast.Starred) for item in target.elts)
+                        or not all(_argparse_contract(result) and result.name == '@argparse.known'
+                                   for result in argparse_results)):
+                    raise AnalysisLimit('argparse result unpacking is unsupported; analysis is incomplete')
+                for index, item in enumerate(target.elts):
+                    records = [self.argparse_field(value, state, result, str(index)) for result in argparse_results]
+                    self.assign_captured(item, join_facts(*(record.fact for record in records)),
+                        _join_bindings(*(record.binding for record in records)),
+                        frozenset().union(*(record.references for record in records)), state)
+                return
             if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
                 for item, expression in zip(target.elts, value.elts):
                     self.assign(item, self.expression_facts.get(expression, CLEAN), state, expression)
@@ -5716,6 +5841,8 @@ class _Flow:
                 if isinstance(target, ast.Subscript):
                     self.expr(target.slice, state)
             namespace = self.expression_bindings.get(target.value)
+            if any(_argparse_contract(choice) for choice in _binding_choices(namespace)):
+                raise AnalysisLimit('argparse object attribute mutation is unresolved; analysis is incomplete')
             if any(isinstance(choice, _OpaqueInstance) for choice in _binding_choices(namespace)):
                 raise AnalysisLimit('local instance custom attribute mutation is unresolved; analysis is incomplete')
             instances = [choice for choice in _binding_choices(namespace) if isinstance(choice, _LocalInstance)]
@@ -9338,6 +9465,9 @@ class _Flow:
             # stream/callable identity. Refuse this boundary before packing
             # a known stdin handle into a vector that would silently erase it.
             surplus = positions if expanded else positions[len(positional):]
+            if any(_argparse_contract(value) for _expression, _fact, binding, _refs in surplus
+                   for value in _binding_choices(binding)):
+                raise AnalysisLimit('argparse handles through variadic arguments are unsupported; analysis is incomplete')
             opaque_stdin = any(self.stdin_identity(value)
                 for _expression, _fact, binding, _refs in surplus
                 for value in _binding_choices(binding))
@@ -9710,6 +9840,18 @@ class _Flow:
                     tuple((name, cell_map.get(ref, ref)) for name, ref in target.cells)))
             elif isinstance(target, _SymbolicValue):
                 choices.append(values.get(target.parameter))
+            elif isinstance(target, _ArgparseParser):
+                choices.append(replace(target, grammar=(cells or {}).get(target.grammar, target.grammar)))
+            elif isinstance(target, _ArgparseGrammar):
+                self.engine.budget.spend(len(target.arguments))
+                choices.append(replace(target, arguments=tuple(replace(argument,
+                    default=(cells or {}).get(argument.default, argument.default),
+                    const=(cells or {}).get(argument.const, argument.const))
+                    for argument in target.arguments)))
+            elif isinstance(target, _ArgparseRecord):
+                self.engine.budget.spend(len(target.fields))
+                choices.append(replace(target, fields=tuple(
+                    (name, (cells or {}).get(ref, ref)) for name, ref in target.fields)))
             elif isinstance(target, _ZipIterator):
                 actual = frozenset().union(*(
                     self._lookup_refs(references, ref) if isinstance(ref, str) else frozenset({node})
@@ -10809,11 +10951,447 @@ class _Flow:
         self.possible_exception(state)
         return CLEAN
 
+    def argparse_factory(self, node, target, state):
+        """Prove the complete straight-line parser factory owns inert values.
+
+        The ordinary summary validates every native operation and transports
+        its cell effects. This additional proof covers discarded locals and
+        supplied/default arguments, rather than trusting only the return type.
+        """
+        captured = target if isinstance(target, _FunctionValue) else None
+        function = captured.function if captured is not None else target
+        if (not isinstance(function, ast.FunctionDef) or self.engine.owner(function) is not self.engine
+                or function.decorator_list or function.returns is not None
+                or function in self.engine.generators or self.engine.closures.get(function)
+                or not self.engine.generator_helper_identity(function)):
+            return False
+        signature = function.args
+        positional = [*signature.posonlyargs, *signature.args]
+        if (signature.vararg or signature.kwarg or len(node.args) > len(positional)
+                or any(isinstance(value, ast.Starred) for value in node.args)
+                or any(argument.annotation is not None for argument in (*positional, *signature.kwonlyargs))):
+            return False
+        values = {argument.arg: self.expression_bindings.get(value, value)
+                  for argument, value in zip(positional, node.args)}
+        accepted = {argument.arg for argument in (*signature.args, *signature.kwonlyargs)}
+        for keyword in node.keywords:
+            if keyword.arg not in accepted or keyword.arg in values:
+                return False
+            values[keyword.arg] = self.expression_bindings.get(keyword.value, keyword.value)
+
+        def owned(value):
+            choices = _binding_choices(value)
+            return bool(choices) and all(
+                _argparse_contract(choice) and not choice.producer_unproved
+                    and not choice.references & state.mutated
+                or isinstance(choice, str) and choice in _ARGPARSE_APIS
+                or self.materialized_generator_binding(choice, NO_REFERENCES, state)
+                for choice in choices)
+
+        defaults = (dict(captured.values) if captured is not None
+                    else self.definition_table('default_bindings', function))
+        default_refs = (dict(captured.references) if captured is not None
+                        else self.definition_table('default_references', function))
+        for name, value in defaults.items():
+            if (default_refs.get(name, NO_REFERENCES) & state.mutated or not owned(value)):
+                return False
+            values.setdefault(name, value)
+        if (set(values) != {argument.arg for argument in (*positional, *signature.kwonlyargs)}
+                or not all(owned(value) for value in values.values())):
+            return False
+
+        def resolve(expression):
+            self.engine.budget.spend()
+            if isinstance(expression, ast.Constant):
+                return expression if type(expression.value) in {
+                    str, bytes, int, float, complex, bool, type(None)} else None
+            if isinstance(expression, ast.Name):
+                if expression.id in values:
+                    return values[expression.id]
+                contents = self.global_contents(expression.id, state)
+                return contents.binding
+            if isinstance(expression, ast.Attribute):
+                base = resolve(expression.value)
+                if isinstance(base, str) and base in _ARGPARSE_APIS:
+                    name = base + '.' + expression.attr
+                    return name if name in _ARGPARSE_APIS else None
+                if _argparse_contract(base):
+                    if base.name == '@argparse.parser' and expression.attr in _ARGPARSE_METHODS:
+                        return replace(base, name=base.name + '.' + expression.attr)
+                    if base.name == '@argparse.namespace' and not expression.attr.startswith('_'):
+                        # Native field existence/value is proved by the actual
+                        # summary. Every admitted field owns an inert scalar.
+                        return _GeneratorString()
+                return None
+            if isinstance(expression, (ast.Tuple, ast.List)):
+                children = [resolve(value) for value in expression.elts]
+                return _ArgumentVector(tuple((value, CLEAN) for value in children)) if all(
+                    owned(value) and not _argparse_contract(value) for value in children) else None
+            if not isinstance(expression, ast.Call):
+                return None
+            arguments = [resolve(value) for value in expression.args]
+            arguments.extend(resolve(keyword.value) for keyword in expression.keywords)
+            if (any(isinstance(value, ast.Starred) for value in expression.args)
+                    or any(keyword.arg is None for keyword in expression.keywords)
+                    or not all(owned(value) and not _argparse_contract(value) for value in arguments)):
+                return None
+            callee = resolve(expression.func)
+            if callee == 'argparse.ArgumentParser':
+                return _BoundCallable('@argparse.parser', NO_REFERENCES, namespace_proven=True,
+                                      receiver_binding=_ArgparseParser(None))
+            if _argparse_contract(callee):
+                if callee.name == '@argparse.parser.add_argument':
+                    return replace(callee, name='@argparse.action')
+                if callee.name in {'@argparse.parser.parse_args', '@argparse.parser.parse_known_args'}:
+                    return _BoundCallable('@argparse.namespace' if callee.name.endswith('.parse_args')
+                                          else '@argparse.known', NO_REFERENCES, namespace_proven=True,
+                                          receiver_binding=_ArgparseRecord(()))
+            return None
+
+        returned = False
+        for statement in function.body:
+            if returned:
+                break
+            if isinstance(statement, ast.Pass) or (
+                    isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant)):
+                continue
+            if isinstance(statement, (ast.Assign, ast.AnnAssign)):
+                if isinstance(statement, ast.AnnAssign):
+                    return False
+                value = resolve(statement.value)
+                if not owned(value) or not all(isinstance(target, ast.Name) for target in statement.targets):
+                    return False
+                for assigned in statement.targets:
+                    values[assigned.id] = value
+            elif isinstance(statement, ast.Expr):
+                if not owned(resolve(statement.value)):
+                    return False
+            elif isinstance(statement, ast.Return):
+                if statement.value is not None and not owned(resolve(statement.value)):
+                    return False
+                returned = True
+            else:
+                return False
+        return returned
+
+    def argparse_stable(self, node, state, target):
+        if (isinstance(target, _BoundCallable) and (
+                target.producer_unproved or target.references & state.mutated)
+                or any('argparse' in engine.native_text_source_escapes
+                       for engine in self.engine.generator_peers)
+                or not self.stdin_parser_stable(node, members=_ARGPARSE_MEMBERS | {'argv'})):
+            raise AnalysisLimit('argparse native identity or receiver ownership is unresolved; analysis is incomplete')
+
+    def argparse_cell(self, node, state, name, contents):
+        ref = _CellRef(self.scope, '@argparse:' + name, (node,))
+        cells = state.cell_state()
+        if ref in cells.contents:
+            cells.multiple.add(ref)
+            raise AnalysisLimit('argparse repeated allocation needs instance separation; analysis is incomplete')
+        state.put_cell(ref, contents, written=True)
+        return ref
+
+    def argparse_scalar(self, expression, state, fact=CLEAN, *, default=None):
+        if expression is None:
+            key = (self.scope, 'argparse-scalar', type(default), default)
+            nodes = self.engine.generator_literal_elements.get(key)
+            if nodes is None:
+                nodes = (ast.Constant(value=default),)
+                self.engine.generator_literal_elements[key] = nodes
+            return _CellContents(binding=nodes[0])
+        binding = self.expression_bindings.get(expression, expression)
+        self.require_value(binding)
+        choices = _binding_choices(binding)
+        if any(isinstance(value, _SymbolicValue) for value in choices):
+            return None  # Revisit this helper with its demanded value context.
+        if not choices or not all(
+                isinstance(value, (_LiteralString, _GeneratorString)) and value.format_safe
+                or isinstance(value, ast.Constant) and type(value.value) in {
+                    str, bytes, int, float, complex, bool, type(None)} for value in choices):
+            raise AnalysisLimit('argparse captured value has an unresolved object protocol; analysis is incomplete')
+        # Primitive defaults and consts are captured now. Rebinding their old
+        # names cannot change these immutable values or their separate facts.
+        return _CellContents(fact, NO_REFERENCES, binding)
+
+    def argparse_literal(self, expression, state, allowed):
+        contents = self.argparse_scalar(expression, state)
+        if contents is None:
+            return _MISSING
+        values = []
+        for value in _binding_choices(contents.binding):
+            literal = value.value if isinstance(value, (_LiteralString, ast.Constant)) else _MISSING
+            if type(literal) not in allowed:
+                raise AnalysisLimit('argparse grammar requires a proven literal; analysis is incomplete')
+            values.append(literal)
+        if len(values) != 1:
+            raise AnalysisLimit('argparse grammar alternatives are unresolved; analysis is incomplete')
+        return values[0]
+
+    def argparse_failure(self, state, exception_type):
+        self.pending.append(_Completion('raise', state.copy(), exception_type=exception_type))
+        state.reachable = False
+        return CLEAN
+
+    def argparse_constructor(self, node, state, target, inputs):
+        self.argparse_stable(node, state, target)
+        if (node.args or inputs.keyword_nodes.keys() - {'prog', 'description', 'epilog', 'usage', 'add_help'}):
+            raise AnalysisLimit('argparse constructor configuration is unsupported; analysis is incomplete')
+        add_help = True
+        for name, expression in inputs.keyword_nodes.items():
+            value = self.argparse_literal(expression, state, {bool} if name == 'add_help' else {str, type(None)})
+            if value is _MISSING:
+                return CLEAN
+            if isinstance(value, str) and '%' in value:
+                raise AnalysisLimit('argparse metadata formatting is unsupported; analysis is incomplete')
+            if name == 'add_help':
+                add_help = value
+        grammar = self.argparse_cell(node, state, 'grammar',
+                                     _CellContents(binding=_ArgparseGrammar(add_help=add_help)))
+        references = frozenset({node})
+        self.expression_bindings[node] = _BoundCallable(
+            '@argparse.parser', references, namespace_proven=True, receiver_binding=_ArgparseParser(grammar))
+        self.expression_references[node] = references
+        self.possible_exception(state)
+        return CLEAN
+
+    def argparse_grammar(self, node, state, target):
+        self.argparse_stable(node, state, target)
+        parser = target.receiver_binding
+        if not isinstance(parser, _ArgparseParser):
+            raise AnalysisLimit('argparse operation requires a native parser; analysis is incomplete')
+        contents = self.cell_contents(parser.grammar, state)
+        if (contents.bound is not True or not isinstance(contents.binding, _ArgparseGrammar)
+                or state.cells is None or parser.grammar in state.cells.multiple):
+            raise AnalysisLimit('argparse configuration alternatives are unresolved; analysis is incomplete')
+        return contents.binding
+
+    def argparse_probe(self, grammar):
+        # This parser receives only analyzer-owned primitives and sentinels.
+        # It cannot consume the host argv, open argument files, or invoke a
+        # source program's Action, converter, formatter or namespace object.
+        parser = _ArgparseLiteralParser(prog='ubs-argument-probe', add_help=grammar.add_help)
+        captured = {}
+        for argument in grammar.arguments:
+            self.engine.budget.spend(1 + len(argument.flags))
+            default, const = object(), object()
+            captured[default] = argument.default
+            captured[const] = argument.const
+            keywords = {'action': argument.action, 'default': default}
+            optional = argument.flags[0].startswith('-')
+            if optional:
+                keywords.update(dest=argument.dest, required=argument.required)
+            if argument.action == 'store_const':
+                keywords['const'] = const
+            parser.add_argument(*argument.flags, **keywords)
+        return parser, captured
+
+    def argparse_add_argument(self, node, state, target, inputs):
+        grammar = self.argparse_grammar(node, state, target)
+        allowed = {'action', 'default', 'const', 'dest', 'required', 'help', 'metavar'}
+        if (not node.args or len(node.args) > _MAX_VECTOR_CONTEXT
+                or any(isinstance(value, ast.Starred) for value in node.args)
+                or inputs.keyword_nodes.keys() - allowed or len(grammar.arguments) >= _MAX_VECTOR_CONTEXT):
+            raise AnalysisLimit('argparse action or argument shape is unsupported; analysis is incomplete')
+        flags = []
+        for expression in node.args:
+            value = self.argparse_literal(expression, state, {str})
+            if value is _MISSING:
+                return CLEAN
+            flags.append(value)
+        self.engine.budget.spend(sum(len(value) for value in flags))
+        options = {}
+        for name, expression in inputs.keyword_nodes.items():
+            if name in {'default', 'const'}:
+                continue
+            value = self.argparse_literal(expression, state, {bool} if name == 'required' else {str, type(None)})
+            if value is _MISSING:
+                return CLEAN
+            if name in {'help', 'metavar'} and isinstance(value, str) and '%' in value:
+                raise AnalysisLimit('argparse metadata formatting is unsupported; analysis is incomplete')
+            options[name] = value
+        action = options.get('action', 'store')
+        if action not in {'store', 'store_true', 'store_false', 'store_const'}:
+            raise AnalysisLimit('argparse action callback or converter is unsupported; analysis is incomplete')
+        if 'const' in inputs.keyword_nodes and action != 'store_const':
+            return self.argparse_failure(state, 'TypeError')
+        default = self.argparse_scalar(inputs.keyword_nodes.get('default'), state,
+            inputs.keywords.get('default', CLEAN), default=(False if action == 'store_true'
+                                                         else True if action == 'store_false' else None))
+        const = self.argparse_scalar(inputs.keyword_nodes.get('const'), state,
+                                    inputs.keywords.get('const', CLEAN))
+        if default is None or const is None:
+            return CLEAN
+        # Native grammar validation retains duplicate-option and bad-signature
+        # failures without executing anything supplied by analyzed code.
+        try:
+            probe, _captured = self.argparse_probe(grammar)
+            keywords = dict(options, default=object())
+            if action == 'store_const':
+                keywords['const'] = object()
+            native = probe.add_argument(*flags, **keywords)
+        except argparse.ArgumentError as exc:
+            # This qualified class is not a builtin exception identity. The
+            # general handler matcher must not be handed a fabricated builtin.
+            raise AnalysisLimit('argparse configuration exception needs native class matching; analysis is incomplete') from exc
+        except (TypeError, ValueError) as exc:
+            return self.argparse_failure(state, type(exc).__name__)
+        if not native.option_strings and action != 'store':
+            raise AnalysisLimit('argparse positional flag action is unsupported; analysis is incomplete')
+        if native.dest.startswith('_'):
+            raise AnalysisLimit('argparse destination uses a native object protocol; analysis is incomplete')
+        if any(argument.dest == native.dest for argument in grammar.arguments):
+            raise AnalysisLimit('argparse shared destination actions need ordering analysis; analysis is incomplete')
+        index = len(grammar.arguments)
+        default_ref = self.argparse_cell(node, state, 'default:' + str(index), default)
+        const_ref = self.argparse_cell(node, state, 'const:' + str(index), const)
+        argument = _ArgparseArgument(tuple(flags), native.dest, action, native.required, default_ref, const_ref)
+        state.put_cell(target.receiver_binding.grammar,
+                       _CellContents(binding=replace(grammar, arguments=(*grammar.arguments, argument))), written=True)
+        self.expression_bindings[node] = replace(target, name='@argparse.action')
+        self.expression_references[node] = target.references
+        self.possible_exception(state)
+        return CLEAN
+
+    def argparse_record(self, node, state, name, fields):
+        stored = tuple((key, self.argparse_cell(node, state, name + ':' + str(index), contents))
+                       for index, (key, contents) in enumerate(fields))
+        references = frozenset({node})
+        return _BoundCallable('@argparse.' + name, references, namespace_proven=True,
+                              receiver_binding=_ArgparseRecord(stored))
+
+    def argparse_parse(self, node, state, target, inputs):
+        grammar = self.argparse_grammar(node, state, target)
+        if (len(node.args) > 1 or any(isinstance(value, ast.Starred) for value in node.args)
+                or inputs.keyword_nodes.keys() - {'args'} or node.args and 'args' in inputs.keyword_nodes):
+            raise AnalysisLimit('argparse argv or namespace binding is unsupported; analysis is incomplete')
+        expression = node.args[0] if node.args else inputs.keyword_nodes.get('args')
+        binding = self.expression_bindings.get(expression, expression)
+        self.require_value(binding)
+        if any(isinstance(value, _SymbolicValue) for value in _binding_choices(binding)):
+            return CLEAN
+        ambient = expression is None or (isinstance(binding, ast.Constant) and binding.value is None)
+        known = target.name == '@argparse.parser.parse_known_args'
+        fields, extras = [], _CellContents()
+        if ambient:
+            for engine in self.engine.generator_peers:
+                if not hasattr(engine, 'argparse_argv_exposed'):
+                    self.engine.budget.spend(sum(1 for _ in ast.walk(engine.tree)))
+                    engine.argparse_argv_exposed = _argparse_argv_exposed(engine.tree)
+                if engine.argparse_argv_exposed or 'sys' in engine.native_text_source_escapes:
+                    raise AnalysisLimit('argparse ambient argv ownership is unresolved; analysis is incomplete')
+            source = 'argparse.' + ('parse_known_args' if known else 'parse_args') + '(sys.argv)'
+            incoming = frozenset({TaintTrace(source, path=(source,))})
+            for argument in grammar.arguments:
+                self.engine.budget.spend()
+                default = self.cell_contents(argument.default, state)
+                const = self.cell_contents(argument.const, state)
+                if argument.action == 'store':
+                    supplied = _CellContents(incoming, binding=_GeneratorString())
+                elif argument.action in {'store_true', 'store_false'}:
+                    supplied = self.argparse_scalar(None, state, default=argument.action == 'store_true')
+                else:
+                    supplied = const
+                fields.append((argument.dest, supplied if argument.required else _join_cells(default, supplied)))
+            extras = _CellContents(incoming, frozenset({node}), _NativeSequence(_GeneratorString()))
+            # Unknown argv can contain help, unknown options or missing values.
+            self.pending.append(_Completion('raise', state.copy(), exception_type='SystemExit'))
+        else:
+            vector = self.command_vector(expression)
+            if (not isinstance(vector, _ArgumentVector) or len(vector.operands) > 4 * _MAX_VECTOR_CONTEXT
+                    or self.expression_references.get(expression, NO_REFERENCES) & state.mutated):
+                raise AnalysisLimit('argparse explicit argv routing is unresolved; analysis is incomplete')
+            argv = []
+            for operand, fact in vector.operands:
+                if not isinstance(operand, _LiteralString) or not operand.format_safe or fact:
+                    raise AnalysisLimit('argparse explicit argv needs fixed native strings; analysis is incomplete')
+                argv.append(operand.value)
+            self.engine.budget.spend(1 + sum(len(value) for value in argv))
+            try:
+                probe, captured = self.argparse_probe(grammar)
+                if known:
+                    namespace, remaining = probe.parse_known_args(argv)
+                else:
+                    namespace, remaining = probe.parse_args(argv), []
+            except _ArgparseExit:
+                return self.argparse_failure(state, 'SystemExit')
+            except (TypeError, ValueError, argparse.ArgumentError) as exc:
+                raise AnalysisLimit('argparse literal replay rejected a proved grammar; analysis is incomplete') from exc
+            for name, value in vars(namespace).items():
+                if value in captured:
+                    contents = self.cell_contents(captured[value], state)
+                elif type(value) is str:
+                    contents = _CellContents(binding=_LiteralString(value))
+                elif type(value) is bool:
+                    contents = self.argparse_scalar(None, state, default=value)
+                else:
+                    raise AnalysisLimit('argparse literal result protocol is unsupported; analysis is incomplete')
+                fields.append((name, contents))
+            extras = _CellContents(binding=_ArgumentVector(tuple((_LiteralString(value), CLEAN) for value in remaining)))
+        namespace = self.argparse_record(node, state, 'namespace', fields)
+        result = (self.argparse_record(node, state, 'known', (
+                    ('0', _CellContents(references=namespace.references, binding=namespace)), ('1', extras)))
+                  if known else namespace)
+        self.expression_bindings[node] = result
+        self.expression_references[node] = result.references
+        self.possible_exception(state)
+        return CLEAN
+
+    def argparse_usage(self, node, binding):
+        if not any(_argparse_contract(value) for value in _binding_choices(binding)):
+            return
+        parent = self.engine.parents.get(node)
+        protocol = isinstance(parent, (ast.FormattedValue, ast.BinOp, ast.UnaryOp, ast.Compare,
+                                       ast.BoolOp, ast.Await, ast.Yield, ast.YieldFrom,
+                                       ast.withitem, ast.AugAssign, ast.Match, ast.ClassDef))
+        protocol = protocol or isinstance(parent, (ast.If, ast.While, ast.Assert, ast.IfExp)) and parent.test is node
+        protocol = protocol or isinstance(parent, (ast.For, ast.AsyncFor, ast.comprehension)) and parent.iter is node
+        protocol = protocol or isinstance(parent, ast.comprehension) and node in parent.ifs
+        protocol = protocol or isinstance(parent, ast.Subscript) and parent.slice is node
+        if protocol:
+            raise AnalysisLimit('argparse whole-object protocol is unsupported; analysis is incomplete')
+
+    def argparse_field(self, node, state, target, name):
+        if target.name == '@argparse.namespace' and name.startswith('_'):
+            raise AnalysisLimit('argparse namespace metadata protocol is unsupported; analysis is incomplete')
+        if (target.producer_unproved or target.references & state.mutated
+                or not isinstance(target.receiver_binding, _ArgparseRecord)):
+            raise AnalysisLimit('argparse result ownership is unresolved; analysis is incomplete')
+        fields = dict(target.receiver_binding.fields)
+        if name not in fields:
+            self.argparse_failure(state, 'AttributeError' if target.name == '@argparse.namespace' else 'IndexError')
+            return _CellContents()
+        ref = fields[name]
+        contents = self.cell_contents(ref, state)
+        if contents.bound is not True or state.cells is None or ref in state.cells.multiple:
+            raise AnalysisLimit('argparse result alternatives are unresolved; analysis is incomplete')
+        return contents
+
+    def argparse_subscript(self, node, state):
+        choices = _binding_choices(self.expression_bindings.get(node.value))
+        if not any(_argparse_contract(value) for value in choices):
+            return None
+        selected = self.expression_bindings.get(node.slice, node.slice)
+        self.require_value(selected)
+        if (not all(_argparse_contract(value) and value.name == '@argparse.known' for value in choices)
+                or not isinstance(selected, ast.Constant) or type(selected.value) is not int):
+            raise AnalysisLimit('argparse result indexing is unsupported; analysis is incomplete')
+        index = selected.value + 2 if selected.value < 0 else selected.value
+        records = [self.argparse_field(node, state, value, str(index)) for value in choices]
+        return (join_facts(*(record.fact for record in records)),
+                _join_bindings(*(record.binding for record in records)),
+                frozenset().union(*(record.references for record in records)))
+
     def invoke(self, node, state, callee, inputs, *, resumed=None, native_callback=False,
                native_callback_exceptions=False):
         target, fallback_name = callee.binding, callee.fallback_name
         receiver, receiver_refs = callee.receiver, callee.references
         arguments, keywords, keyword_nodes = inputs.arguments, inputs.keywords, inputs.keyword_nodes
+        if _argparse_contract(target):
+            if target.name == '@argparse.parser.add_argument':
+                return self.argparse_add_argument(node, state, target, inputs)
+            if target.name in {'@argparse.parser.parse_args', '@argparse.parser.parse_known_args'}:
+                return self.argparse_parse(node, state, target, inputs)
+            raise AnalysisLimit('argparse native object called through an unsupported protocol; analysis is incomplete')
         if isinstance(target, _ZipIterator):
             raise AnalysisLimit('native zip iterator called as a function; analysis is incomplete')
         if _http_contract(target, _HTTPClient):
@@ -10824,6 +11402,10 @@ class _Flow:
             raise AnalysisLimit('prepared HTTP request called as a function; analysis is incomplete')
         native_name = (target if isinstance(target, str) else target.name
                        if isinstance(target, _BoundCallable) and target.namespace_proven else None)
+        if native_name == 'argparse.ArgumentParser':
+            return self.argparse_constructor(node, state, target, inputs)
+        if native_name and native_name.startswith('argparse.'):
+            raise AnalysisLimit('argparse native API is unsupported; analysis is incomplete')
         path_value = self.pathlib_value(node, target, state)
         if path_value is not None:
             self.expression_bindings[node] = path_value
@@ -11552,6 +12134,12 @@ class _Flow:
                 zip_return = any(isinstance(value, _ZipIterator)
                     or isinstance(value, _BoundCallable) and isinstance(value.receiver_binding, _ZipIterator)
                     for value in _binding_choices(summary.returned_binding))
+                argparse_return = any(_argparse_contract(value)
+                                      for value in _binding_choices(summary.returned_binding))
+                if not format_frame_inert and argparse_return:
+                    format_frame_inert = self.argparse_factory(node, captured_defaults or target, state)
+                    if not format_frame_inert:
+                        raise AnalysisLimit('argparse factory frame ownership is unresolved; analysis is incomplete')
                 if not format_frame_inert and (csv_return or stdin_iterator_return or zip_return):
                     format_frame_inert = self.csv_parser_factory(node, captured_defaults or target, state)
                 if not format_frame_inert and all(
@@ -11598,6 +12186,9 @@ class _Flow:
                     self._lookup_refs(references, parameter) for parameter in summary.yielded_references))
                 return substitute(summary.yielded)
             return returned
+        if any(_argparse_contract(value) for expression in (*node.args, *keyword_nodes.values())
+               for value in _binding_choices(self.expression_bindings.get(expression))):
+            raise AnalysisLimit('argparse object passed to an unresolved consumer; analysis is incomplete')
         http_pending = [value for expression in (*node.args, *keyword_nodes.values())
                         for value in _binding_choices(self.expression_bindings.get(expression))
                         if _http_contract(value, _HTTPPending)]
@@ -12034,6 +12625,7 @@ class _Flow:
                 parent = self.engine.parents.get(node)
                 if isinstance(parent, (ast.withitem, ast.AugAssign, ast.Match, ast.ClassDef)):
                     raise AnalysisLimit('native zip used by an unmodeled statement protocol; analysis is incomplete')
+            self.argparse_usage(node, binding)
             return fact
         # Callable identity belongs to the point before its arguments execute:
         # Query(alias := other) still constructs the originally bound marker.
@@ -12101,7 +12693,7 @@ class _Flow:
             if node.attr in {'join', 'strip', 'lstrip', 'rstrip', 'lower', 'upper',
                              'capitalize', 'casefold', 'swapcase', 'title', 'replace',
                              'removeprefix', 'removesuffix', 'startswith', 'endswith',
-                             'full_url', 'get_full_url', 'read_text'}:
+                             'full_url', 'get_full_url', 'read_text', 'add_argument', 'parse_args', 'parse_known_args'}:
                 # A helper's symbolic receiver otherwise erases the scalar
                 # producer contract before its bound method is captured.
                 self.require_value(self.expression_bindings.get(node.value))
@@ -12126,6 +12718,18 @@ class _Flow:
                 function = base.function if isinstance(base, (_FunctionValue, _ClosureValue)) else base
                 native = (base if isinstance(base, str) else base.name
                           if isinstance(base, _BoundCallable) and base.namespace_proven else None)
+                if _argparse_contract(base):
+                    if base.name == '@argparse.parser' and node.attr in _ARGPARSE_METHODS:
+                        self.argparse_grammar(node, state, base)
+                        candidates.append(replace(base, name=base.name + '.' + node.attr))
+                    elif base.name == '@argparse.namespace':
+                        contents = self.argparse_field(node, state, base, node.attr)
+                        fact = join_facts(fact, contents.fact)
+                        candidates.append(contents.binding)
+                        self.expression_references[node] = contents.references
+                    else:
+                        raise AnalysisLimit('argparse object attribute protocol is unsupported; analysis is incomplete')
+                    continue
                 if _pathlib_contract(base) and base.name == _PATHLIB_HANDLE and node.attr == 'read_text':
                     if base.references & state.mutated:
                         raise AnalysisLimit('pathlib receiver changed before reading; analysis is incomplete')
@@ -12339,7 +12943,9 @@ class _Flow:
         elif isinstance(node, ast.Starred):
             binding = self.expression_bindings.get(node.value)
         elif isinstance(node, ast.Subscript):
-            projected = self.vector_subscript(node, state)
+            projected = self.argparse_subscript(node, state)
+            if projected is None:
+                projected = self.vector_subscript(node, state)
             if projected is not None:
                 fact, binding, refs = projected
                 self.expression_references[node] = refs
@@ -12451,6 +13057,7 @@ class _Flow:
                 binding = markers
             else:
                 binding = self.command_vector(node)
+        self.argparse_usage(node, binding)
         self.expression_bindings[node] = binding
         if isinstance(node, (ast.Attribute, ast.Subscript, ast.Starred)):
             self.expression_references.setdefault(node, self.expression_references.get(node.value, NO_REFERENCES))
@@ -14944,7 +15551,8 @@ class _Analysis:
             elif isinstance(value, _InstanceScalar) and (captured or name in value_parameters):
                 pass
             elif not isinstance(value, (str, _LocalInstance, _OpaqueClass, _OpaqueInstance, _LiteralMapping,
-                                        _ProcessInput, _CsvReader, _StdinCallableIterator, _ZipCursor, _ByteBuffer, ast.FunctionDef, ast.AsyncFunctionDef,
+                                        _ProcessInput, _CsvReader, _StdinCallableIterator, _ZipCursor, _ByteBuffer,
+                                        _ArgparseParser, _ArgparseGrammar, _ArgparseRecord, ast.FunctionDef, ast.AsyncFunctionDef,
                                         ast.Lambda, ast.ClassDef)):
                 value = _SymbolicValue(name) if captured else None
             choices.append(value)

@@ -945,6 +945,30 @@ class SwiftOptionalCacheTests(unittest.TestCase):
         self.assertEqual(changed['stdout'], 'issue\n')
         self.assertEqual((self.work / 'scans').read_text(), 'scan\nscan\n')
 
+    def test_bash_provided_analyzer_cannot_replay_an_earlier_clean_report(self):
+        bash = shutil.which('bash', path=self.host_path)
+        self.assertIsNotNone(bash)
+        # Bash can run this analyzer without any executable on PATH. Its
+        # unchanged definition reads policy outside the repository snapshot.
+        body = ('() { local state; IFS= read -r state < "$OPTIONAL_POLICY"; '
+                'printf "%s\\n" "$state"; [[ "$state" == clean ]] || return 2; }')
+        init = self.work / 'bash-init'
+        init.write_text('swiftlint' + body + '\n')
+        self.scanner.write_text(f'#!{bash}\n'
+                                'if command -v swiftlint >/dev/null; then swiftlint; else echo clean; fi\n')
+        for context in ({'BASH_ENV': str(init)}, {'BASH_FUNC_swiftlint%%': body}):
+            with self.subTest(environment=list(context)), patch.dict(os.environ, context):
+                service = self.service()
+                request = self.request(['a.swift'], format='text')
+                self.policy.write_text('clean\n')
+                self.assertEqual(service.handle(request)['exit_code'], 0)
+                self.policy.write_text('issue\n')
+                changed = service.handle(request)
+                self.assertEqual(changed['exit_code'], 2, changed)
+                self.assertEqual(changed['stdout'], 'issue\n')
+                self.assertFalse(changed['cached'])
+                self.assertEqual(service.cache_size, 0)
+
     def test_same_path_optional_tool_replacement_cannot_replay_clean(self):
         selected = self.tool('swiftlint', fixed='clean')
         service = self.service()

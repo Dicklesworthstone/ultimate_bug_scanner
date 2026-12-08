@@ -301,6 +301,8 @@ def snapshot(root: Path, scanner: Path, *, cancel: threading.Event | None = None
     check_cancelled(cancel)
     if any(os.environ.get(name) for name in ('UBS_MODULE_DIR', 'UBS_VERIFIED_ASSET_DIR', 'UBS_HELPERS_DIR')):
         return None  # The override can select runtime assets outside this graph.
+    if os.environ.get('BASH_ENV'):
+        return None  # An external Bash startup script can change tools or policy on every invocation.
     if os.environ.get('UBS_RULES', '').strip(':'):
         return None  # Custom rules may depend on bytes outside the served root.
     if any(name.startswith('GIT_') for name in os.environ):
@@ -349,6 +351,10 @@ def snapshot(root: Path, scanner: Path, *, cancel: threading.Event | None = None
         candidates = {name: shutil.which(name, path=search_path) for name in
                       ('bash', 'python3', 'python', 'py', 'git', 'jq', 'rg', 'ast-grep', 'sg',
                        'node', 'go', 'ruff', 'semgrep', 'shellcheck', 'typos', *external_tools)}
+        # Bash resolves imported functions ahead of PATH executables. Even a
+        # stable function body can read live policy outside the snapshot.
+        if any(f'BASH_FUNC_{name}%%' in os.environ for name in candidates):
+            return None
         # ast-grep discovery can reject the first executable and select a later
         # compatible engine, including sg. Observe candidates and their absence
         # without executing untrusted tools during cache lookup.

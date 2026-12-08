@@ -197,6 +197,19 @@ class SwiftProductionCompletenessTests(unittest.TestCase):
                 self.assertIn('swift.memory.timers', rules)
                 self.assertIn('swift.taint.analysis-limited', rules)
 
+    def test_lab_view_memberwise_storage_has_no_independent_upload_input(self):
+        target = FIXTURES / 'ios/Sources/LabView.swift'
+        source = target.read_text(encoding='utf-8')
+        for policy in ('path', 'redirect', 'header', 'outbound'):
+            with self.subTest(policy=policy):
+                findings = flow_findings(target, source, policy, recover=True)
+                limited = {item['line'] for item in findings if item['rule'] == 'swift.taint.analysis-limited'}
+                self.assertNotIn(1520, limited, findings)  # struct HtmlDocumentFile: Transferable
+                if policy == 'path':
+                    self.assertEqual({item['line'] for item in findings
+                                      if item['rule'] == 'swift.taint.request_path_traversal'},
+                                     {1495, 1529, 1542})
+
     def test_model_store_client_request_completes_with_ordinary_findings(self):
         target = FIXTURES / 'ios/Sources/ModelStore.swift'
         source = target.read_text(encoding='utf-8')

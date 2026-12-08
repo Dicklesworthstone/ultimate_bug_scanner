@@ -428,6 +428,7 @@ class SwiftParser:
                 self.aliased_types.add(token.value)
             previous = token
         self.synthetic_initializers = set()
+        self.memberwise_stores = set()
         body = self.block(self.tokens, (), (), declarations=True)
         self.synthesize_initializers()
         self.functions[-1] = SwiftFunction(-1, '<script>', (), (), (), body)
@@ -640,13 +641,15 @@ class SwiftParser:
         Inheritance, wrappers, lazy storage and conditional field declarations
         are deliberately outside this bounded layout model.
         """
+        opaque_owners = {owner for owner, _ in self.opaque_fields}
         for owner, (kind, token, header) in self.type_declarations.items():
             if kind not in {'struct', 'class', 'actor'} or any(
                     function.name == 'init' and function.owner == owner
                     for function in self.functions.values()):
                 continue
+            fields = self.stored_fields.get(owner, {})
             parameters, body = [], []
-            for name, (declaration, default, mutable, field_token, reason) in self.stored_fields.get(owner, {}).items():
+            for name, (declaration, default, mutable, field_token, reason) in fields.items():
                 if reason:
                     continue
                 if kind != 'struct' or (default and not mutable):
@@ -659,6 +662,21 @@ class SwiftParser:
             key = token.start
             self.functions[key] = SwiftFunction(key, 'init', owner, (), tuple(parameters), tuple(body))
             self.synthetic_initializers.add(key)
+            if (kind == 'struct' and len(fields) == len(parameters)
+                    and owner not in self.initialization_limits and owner not in opaque_owners
+                    and not any('<' in part for part in owner) and not self.type_attributes.get(owner)
+                    and all(not default and not self.field_attributes.get((owner, name))
+                            for name, _label, _declaration, default in parameters)):
+                self.memberwise_stores.add(key)
+
+    def request_entry(self, function):
+        if any(re.fullmatch(r'(?:Vapor\.)?Request\??', item[2]) for item in function.parameters):
+            return True
+        # A compiler-generated "self.filename = filename" copies a caller's
+        # value. Selecting it as an independent entry invents unknown inputs
+        # for other fields. Real calls still evaluate the complete initializer.
+        return (function.key not in self.memberwise_stores
+                and swift_source_tokens(swift_statement_tokens(function.body), self.suppressed))
 
     def limitation(self, reason, tokens, owner):
         offset = tokens[0].start if tokens else 0
@@ -1892,9 +1910,7 @@ class SwiftEngine:
                             'Swift request-derived global state needs capture analysis', statement.tokens[0].start))
         receiver_entries = self.receiver_source_entries()
         for function in tuple(self.parser.functions.values()):
-            request_parameter = any(re.fullmatch(r'(?:Vapor\.)?Request\??', item[2]) for item in function.parameters)
-            if (function.key == -1 or request_parameter or function.key in receiver_entries
-                    or swift_source_tokens(swift_statement_tokens(function.body), self.parser.suppressed)):
+            if function.key == -1 or function.key in receiver_entries or self.parser.request_entry(function):
                 if self.parser.obligation is not None and _swift_observer_obligation(swift_statement_tokens(function.body), self.parser.obligation):
                     self.limitation('Swift property observer with a sink needs assignment binding analysis', function.key)
                 self.context(function, tuple(CLEAN for _ in function.parameters), entry=True)
@@ -2077,8 +2093,7 @@ class SwiftEngine:
                     for _name, _label, declaration, _default in function.parameters)):
                 if not function.scope:
                     schedule(function, {}, {}, function.key)
-            if (any(re.fullmatch(r'(?:Vapor\.)?Request\??', item[2]) for item in function.parameters)
-                    or swift_source_tokens(swift_statement_tokens(function.body), parser.suppressed)):
+            if parser.request_entry(function):
                 selected.add(function.key)
 
         while pending:

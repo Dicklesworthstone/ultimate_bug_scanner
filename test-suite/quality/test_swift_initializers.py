@@ -873,6 +873,48 @@ class SwiftInitializerTests(unittest.TestCase):
         self.assertTrue(any(row['rule'] == 'swift.taint.request_path_traversal'
                             for row in findings), findings)
 
+    def test_memberwise_storage_binds_filename_and_external_array_at_the_call(self):
+        model = textwrap.dedent('''\
+            import External
+            struct Draft {
+                let filename: String
+                let sections: [External.Section]
+            }
+        ''')
+        self.check(model, suffix='-unused')
+        handler = textwrap.dedent('''\
+            func route(_ req: Request) throws {
+                let draft = Draft(filename: req.query["path"]!, sections: %s)
+                _ = try String(contentsOfFile: draft.filename) // unsafe
+            }
+        ''')
+        self.check(model + handler % '[]', suffix='-known-inputs')
+        source = model + handler % 'externallyLoaded()'
+        findings = self.unsupported(source, 'incoming array element', '-unknown-input')
+        self.assertEqual([item['line'] for item in findings
+                          if item['rule'] == 'swift.taint.request_path_traversal'],
+                         [next(line for line, text in enumerate(source.splitlines(), 1) if '// unsafe' in text)])
+
+    def test_explicit_request_and_executable_initializers_keep_entry_obligations(self):
+        model = textwrap.dedent('''\
+            import External
+            public struct Draft {
+                let filename: String
+                let sections: [External.Section]
+                %s
+            }
+        ''')
+        cases = {
+            'public': 'public init(filename: String, sections: [External.Section]) {\n'
+                      '    self.filename = filename\n    self.sections = sections\n}',
+            'request': 'let source: Request',
+            'default': 'let audit = record()',
+            'wrapper': '@Wrapped var state = 0',
+        }
+        for name, field in cases.items():
+            with self.subTest(case=name):
+                self.unsupported(model % field, 'incoming array element', '-' + name)
+
     def test_memberwise_fields_are_independent_for_all_policies(self):
         sinks = {
             'path': '_ = String(contentsOfFile: input.%s)',

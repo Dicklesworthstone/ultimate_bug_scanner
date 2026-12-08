@@ -402,6 +402,31 @@ CASES = (
 
 
 class ElixirScopedFlowTests(LoggedCase):
+    def test_native_term_comparisons_select_reachable_request_sinks(self):
+        conditions = (
+            ('number_is_not_true', '1 != true', True),
+            ('nil_is_not_false', 'nil !== false', True),
+            ('equal_binary_values', '"x" <> "y" === "xy"', True),
+            ('membership_keeps_atom_type', ':ok in ["ok"]', False),
+            ('membership_keeps_boolean_type', '1 in [true]', False),
+            ('same_boolean_atom', ':true in [true]', True),
+            ('nil_atom_equality', ':nil == nil', True),
+            ('false_atom_branch', ':false', False),
+            ('nil_atom_branch', ':nil', False),
+            ('empty_list_is_truthy', '[]', True),
+            ('unresolved_value_may_differ_from_true', 'params["flag"] != true', True),
+            ('predicate_result_is_a_boolean', '(1 == 2) == false', True),
+            ('value_missing_from_empty_list', 'params["flag"] in []', False),
+        )
+        for name, condition, reaches_sink in conditions:
+            with self.subTest(name=name):
+                case = Case('elixir', 'path', name,
+                            f'def handle(conn, params) do\n  if {condition} do\n'
+                            '    File.read!(params["name"])\n  end\nend', (3,) if reaches_sink else ())
+                rows = self.observe(case)
+                self.assertEqual([(row['rule'], row['line']) for row in rows],
+                                 [(case.rule, line) for line in case.lines])
+
     def test_scoped_annotation_aliases_remain_sink_specific(self):
         for case in annotation_cases():
             with self.subTest(case=case.name):

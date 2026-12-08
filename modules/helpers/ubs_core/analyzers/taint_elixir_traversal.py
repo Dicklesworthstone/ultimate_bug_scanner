@@ -1540,6 +1540,23 @@ class ElixirEngine:
         return updated
 
     @staticmethod
+    def scalar_term(value):
+        """Return an exact scalar with its Elixir type, when known."""
+        if value.fact:
+            return None
+        if value.kind == 'nil':
+            return ('atom', 'nil')
+        if value.kind == 'bool':
+            return ('atom', 'true' if value.literal else 'false')
+        if value.literal is None:
+            return None
+        if value.kind in {'string', 'concat', 'path'}:
+            return ('binary', value.literal)
+        if value.kind in {'number', 'atom'}:
+            return (value.kind, value.literal)
+        return None
+
+    @staticmethod
     def constants(value):
         values = value.items if value.kind in {'list', 'set'} else (value,)
         if all(item.kind in {'string', 'atom', 'number', 'bool', 'concat', 'path'} and item.literal is not None and not item.fact for item in values):
@@ -1561,7 +1578,7 @@ class ElixirEngine:
         self.budget.spend()
         if predicate.kind == 'bool':
             return [state.copy()] if bool(predicate.literal) == truth else []
-        if predicate.kind == 'nil':
+        if predicate.kind == 'nil' or (predicate.kind == 'atom' and predicate.literal in {'nil', 'false'}):
             return [] if truth else [state.copy()]
         if predicate.kind in {'string', 'number', 'atom', 'tuple', 'list', 'map', 'conn', 'upload', 'uri', 'path', 'concat', 'task', 'pid'}:
             return [state.copy()] if truth else []
@@ -1574,34 +1591,44 @@ class ElixirEngine:
         if operation in {'!=', '!=='}:
             return self.refine(Value('test', test=('==', first, second)), state, not truth)
         if operation in {'==', '==='}:
-            if first.kind == 'bool':
-                return self.refine(second, state, truth == bool(first.literal))
-            if second.kind == 'bool':
-                return self.refine(first, state, truth == bool(second.literal))
-            known_first, known_second = self.constants(first), self.constants(second)
-            if known_first and known_second and first.kind not in {'list', 'set'} and second.kind not in {'list', 'set'}:
-                return [state.copy()] if (first.kind == second.kind and first.literal == second.literal) == truth else []
+            left, right = self.scalar_term(first), self.scalar_term(second)
+            if left is not None and right is not None:
+                return [state.copy()] if (left == right) == truth else []
+            # Equality to a boolean is a truth test only when the other
+            # operand is itself a predicate. Any other truthy term differs
+            # from true, and nil differs from false.
+            if first.kind == 'test' and right in {('atom', 'true'), ('atom', 'false')}:
+                return self.refine(first, state, truth == (right[1] == 'true'))
+            if second.kind == 'test' and left in {('atom', 'true'), ('atom', 'false')}:
+                return self.refine(second, state, truth == (left[1] == 'true'))
             if first.identity and first.identity == second.identity:
                 return [state.copy()] if truth else []
-            if first.kind in {'uri_scheme', 'uri_host'} and known_second and truth:
+            if first.kind in {'uri_scheme', 'uri_host'} and right and right[0] == 'binary' and truth:
                 return [self.mark(state, first.items[0], (first.kind, str(second.literal)))]
-            if second.kind in {'uri_scheme', 'uri_host'}:
+            if second.kind in {'uri_scheme', 'uri_host'} and left and left[0] == 'binary':
                 return self.refine(Value('test', test=(operation, second, first)), state, truth)
             if truth and first.kind == second.kind == 'path' and not second.fact:
                 return [self.mark(state, first, ('bounded', second.identity))]
             if truth and second.kind == 'path' and first.kind == 'path' and not first.fact:
                 return [self.mark(state, second, ('bounded', first.identity))]
-            if truth and known_second and not second.fact:
-                return [self.mark(state, first, ('literal', str(second.literal)))]
+            if truth and right is not None:
+                return [self.mark(state, first, ('literal', str(right[1])))]
             return [state.copy()]
         if operation == 'in':
-            constants = self.constants(second)
-            if constants and first.kind in {'uri_scheme', 'uri_host'} and truth:
+            if second.kind not in {'list', 'set'} or not second.finite:
+                return [state.copy()]
+            self.budget.spend(len(second.items))
+            terms = tuple(self.scalar_term(item) for item in second.items)
+            if None in terms:
+                return [state.copy()]
+            term = self.scalar_term(first)
+            if term is not None or not terms:
+                return [state.copy()] if (term in terms) == truth else []
+            if first.kind in {'uri_scheme', 'uri_host'} and truth and all(kind == 'binary' for kind, _ in terms):
+                constants = tuple(value for _, value in terms)
                 if first.kind == 'uri_scheme' and not set(constants) <= {'http', 'https'}:
                     return [state.copy()]
                 return [self.mark(state, first.items[0], (first.kind, '|'.join(map(str, constants))))]
-            if self.constants(first) and constants:
-                return [state.copy()] if (first.literal in constants) == truth else []
             return [state.copy()]
         if operation in {'prefix', 'contains'}:
             constants = self.constants(second)

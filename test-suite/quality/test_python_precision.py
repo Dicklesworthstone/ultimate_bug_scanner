@@ -753,6 +753,52 @@ class OpenMissingWithTests(unittest.TestCase):
         '''})
         self.assertEqual(len(hits), 2, hits)
 
+    def test_private_handles_need_a_close_on_their_own_receiver(self) -> None:
+        import gzip
+        from unittest.mock import patch
+
+        header = 'import gzip\ndef read_header(path):\n    handle = gzip.open(path, "rt", encoding="utf-8")\n'
+        sibling = '\ndef close_attachment(handle):\n    return handle.close()\n'
+        read = '    return handle.readline()\n'
+        read_finally = '    try:\n        return handle.readline()\n    finally:\n        {}\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'header.gz'
+            path.write_bytes(gzip.compress(b'header\n'))
+            native_open = gzip.open
+            for label, body, helper, closed in (
+                    ('only-sibling', read, sibling, False),
+                    ('same-function', read_finally.format('handle.close()'), '', True),
+                    ('passed-to-helper', read_finally.format('close_attachment(handle)'), sibling, True),
+                    ('captured', '    def release():\n        handle.close()\n' +
+                     read_finally.format('release()'), '', True)):
+                with self.subTest(case=label), native_open(path, "rt", encoding="utf-8") as stream:
+                    source = header + body + helper
+                    namespace = {}
+                    exec(source, namespace)
+                    with patch.object(gzip, 'open', return_value=stream):
+                        self.assertEqual(namespace['read_header'](path), 'header\n')
+                    self.assertEqual(stream.closed, closed)
+                    hits = run_detector(io_open_checks, {label + '.py': source})
+                    self.assertEqual([row[1] for row in hits], [] if closed else [3])
+
+    def test_local_close_evidence_distinguishes_names_from_attribute_tails(self) -> None:
+        cases = (
+            ('other-receiver', 'def read(path, other):\n    handle = open(path)\n'
+             '    other.handle.close()\n    return handle.read()\n', [2]),
+            ('async-sibling', 'async def read(path):\n    handle = open(path)\n    return handle.read()\n'
+             'async def cleanup(handle):\n    handle.close()\n', [2]),
+            ('global-owner', 'def acquire(path):\n    global handle\n    handle = open(path)\n'
+             'def cleanup():\n    handle.close()\n', []),
+            ('object-owner', 'class Reader:\n    def acquire(self, path):\n        self.handle = open(path)\n'
+             '    def close(self):\n        self.handle.close()\n', []),
+            ('annotated', 'def read(path):\n    handle: object = open(path)\n    return handle.read()\n'
+             'def unrelated(handle):\n    handle.close()\n', [2]),
+        )
+        for label, source, expected in cases:
+            with self.subTest(case=label):
+                hits = run_detector(io_open_checks, {label + '.py': source})
+                self.assertEqual([row[1] for row in hits], expected)
+
     def test_exitstack_owns_the_exact_os_descriptor(self) -> None:
         for imports, allocation, close, stack in (
             ('import os, contextlib', 'os.open', 'os.close', 'contextlib.ExitStack'),

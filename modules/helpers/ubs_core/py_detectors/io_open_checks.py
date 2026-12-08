@@ -26,15 +26,15 @@ or ``.open()`` on a path — that is not managed, where managed means any of:
 - it is (inside) the context expression of a ``with`` item, including through
   an owning wrapper (``contextlib.closing(...)``, ``ExitStack.enter_context``);
 - it is assigned to a name (or attribute) that has ``.close()`` called on it
-  somewhere in the file;
+  in its owning scope, or there is a possible shared owner;
 - an integer descriptor from resolved ``os.open`` is immediately registered
   with a live ``ExitStack``, transferred to a resolved ``os.fdopen`` context,
   or closed by an immediate ``os.close`` or an unconditional ``finally``.
 
 Passing the handle straight to another call does *not* manage it:
-``json.load(open(p))`` leaks the file object and is still reported. The
-``.close()`` search is file-wide rather than scope-aware on purpose — a missed
-close would be a false positive, and this rule is a warning.
+``json.load(open(p))`` leaks the file object and is still reported. A private
+local handle requires a close on the same receiver. Handles passed elsewhere,
+captured by a closure, or stored on objects retain the shared-owner check.
 
 Ratio semantics are preserved: when nothing is unmanaged the detector is
 silent and the "File usage appears context-managed" good finding is rendered
@@ -78,21 +78,67 @@ def _owning_wrapper(node: ast.AST) -> bool:
     return name in _OWNING_WRAPPERS
 
 
-def _closed_names(scope: ast.AST) -> set[str]:
-    """Names (and attribute tails) with a `.close()` call anywhere in `scope`."""
-    closed: set[str] = set()
-    for node in ast.walk(scope):
-        if not isinstance(node, ast.Call):
+def _explicitly_closed(tree: ast.AST, parents: dict[ast.AST, ast.AST],
+                       scopes: dict[ast.AST, ast.AST]) -> set[ast.Call]:
+    """Match close calls to private local bindings, retaining possible ownership transfers."""
+    functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+    closed, direct = set(), set()
+    for node, scope in scopes.items():
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == 'close'):
             continue
-        func = node.func
-        if not (isinstance(func, ast.Attribute) and func.attr == "close"):
-            continue
-        target = func.value
+        target = node.func.value
         if isinstance(target, ast.Name):
+            direct.add((scope, target.id))
             closed.add(target.id)
         elif isinstance(target, ast.Attribute):
             closed.add(target.attr)
-    return closed
+    if not closed:
+        return set()
+
+    shared, dynamic = set(), set()
+    frames_exposed = False
+    for node, scope in scopes.items():
+        if isinstance(node, ast.Attribute) and node.attr in {'f_locals', 'currentframe', '_getframe'}:
+            # Frame inspection can transfer another scope's local without a named read.
+            frames_exposed = True
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            shared.update((scope, name) for name in node.names)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            if node.id in {'locals', 'vars', 'eval', 'exec'}:
+                dynamic.add(scope)
+            if node.id not in closed:
+                continue
+            parent = parents[node]
+            call = parents.get(parent)
+            if not (isinstance(parent, ast.Attribute) and parent.value is node
+                    and isinstance(call, ast.Call) and call.func is parent):
+                # Passing, returning or aliasing the handle can give another
+                # function responsibility for its close.
+                shared.add((scope, node.id))
+            # A nested function, callback or comprehension can capture it.
+            while scope is not tree:
+                scope = scopes[scope]
+                shared.add((scope, node.id))
+
+    owned = set()
+    for node, scope in scopes.items():
+        if not _is_open_call(node):
+            continue
+        parent = parents[node]
+        targets = (parent.targets if isinstance(parent, ast.Assign) else
+                   (parent.target,) if isinstance(parent, (ast.AnnAssign, ast.NamedExpr)) else ())
+        for target in targets:
+            if isinstance(target, ast.Attribute):
+                if target.attr in closed:
+                    owned.add(node)
+            elif isinstance(target, ast.Name) and target.id in closed:
+                private = (isinstance(scope, functions) and not frames_exposed and scope not in dynamic
+                           and (scope, target.id) not in shared and len(targets) == 1
+                           and not isinstance(parent, ast.NamedExpr))
+                if not private or (scope, target.id) in direct:
+                    owned.add(node)
+    return owned
 
 
 def _owned_descriptors(tree: ast.AST) -> tuple[set[int], set[int]]:
@@ -390,7 +436,7 @@ def _owned_descriptors(tree: ast.AST) -> tuple[set[int], set[int]]:
 
 
 def _managed(node: ast.Call, parents: dict[ast.AST, ast.AST],
-             with_contexts: set[int], closed: set[str]) -> bool:
+             with_contexts: set[int], closed: set[ast.Call]) -> bool:
     # Inside a `with` context expression (possibly wrapped in closing(...)).
     child: ast.AST = node
     while True:
@@ -405,21 +451,7 @@ def _managed(node: ast.Call, parents: dict[ast.AST, ast.AST],
             if id(parent) not in with_contexts:
                 break
         child = parent
-    # Assigned to a name that is closed somewhere in the file.
-    parent = parents.get(node)
-    if isinstance(parent, ast.Assign):
-        for target in parent.targets:
-            label = target.id if isinstance(target, ast.Name) else (
-                target.attr if isinstance(target, ast.Attribute) else None)
-            if label and label in closed:
-                return True
-    elif isinstance(parent, (ast.AnnAssign, ast.NamedExpr)):
-        target = parent.target
-        label = target.id if isinstance(target, ast.Name) else (
-            target.attr if isinstance(target, ast.Attribute) else None)
-        if label and label in closed:
-            return True
-    return False
+    return node in closed
 
 
 def find(files: Sequence[Path]) -> Iterable[tuple[Path, int, int, str]]:
@@ -436,15 +468,20 @@ def find(files: Sequence[Path]) -> Iterable[tuple[Path, int, int, str]]:
         lines = text.splitlines()
         index = suppressions.index(path, text)
         parents: dict[ast.AST, ast.AST] = {}
+        scopes = {tree: tree}
+        boundaries = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef,
+                      ast.ListComp, ast.DictComp, ast.SetComp, ast.GeneratorExp)
         for parent in ast.walk(tree):
+            child_scope = parent if isinstance(parent, boundaries) else scopes[parent]
             for child in ast.iter_child_nodes(parent):
                 parents[child] = parent
+                scopes[child] = child_scope
         with_contexts: set[int] = set()
         for node in ast.walk(tree):
             if isinstance(node, (ast.With, ast.AsyncWith)):
                 for item in node.items:
                     with_contexts.add(id(item.context_expr))
-        closed = _closed_names(tree)
+        closed = _explicitly_closed(tree, parents, scopes)
         descriptors, managed_descriptors = _owned_descriptors(tree)
         seen: set[int] = set()  # legacy counted matching LINES, not calls
         for node in ast.walk(tree):

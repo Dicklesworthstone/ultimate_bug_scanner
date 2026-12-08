@@ -28,6 +28,7 @@ SQL_ADAPTERS = frozenset({'Ecto.Adapters.Postgres', 'Ecto.Adapters.MyXQL', 'Ecto
 APPLIED_ARITIES = {
     'Kernel.apply': {2, 3}, ':erlang.apply': {2, 3},
     'Enum.each': {2}, 'Enum.map': {2}, 'Enum.reduce': {3},
+    'Enum.filter': {2}, 'Enum.reject': {2}, 'Enum.any?': {1, 2}, 'Enum.all?': {1, 2},
     'Phoenix.Controller.redirect': {2}, 'Phoenix.Controller.send_download': {2, 3},
     'Plug.Conn.put_resp_header': {3}, 'Plug.Conn.put_resp_headers': {2},
     'Plug.Conn.send_file': {3, 4, 5}, 'Plug.Conn.get_req_header': {2},
@@ -908,7 +909,7 @@ class ElixirEngine:
         """An unmatched anonymous clause raises and has no normal continuation."""
         return []
 
-    def invoke_callback(self, expr, callback, args, state):
+    def invoke_callback(self, expr, callback, args, state, *, iteration=None):
         if callback.kind != 'callback' or callback.identity not in self.closures:
             raise ElixirSyntaxError(f'Unknown Elixir callback dispatch at line {expr.token.line}; analysis is incomplete')
         if self.callback_depth >= 24:
@@ -916,6 +917,8 @@ class ElixirEngine:
         clauses, captured, owner, scope, context = self.closures[callback.identity]
         previous = self.owner, self.function_scope, self.context
         self.owner, self.function_scope, self.context = owner, scope, (*context, 'callback', expr.token.offset)
+        if iteration is not None:
+            self.context += ('item', iteration)
         self.callback_depth += 1
         pending, outputs = [state], []
         try:
@@ -1048,7 +1051,7 @@ class ElixirEngine:
         if len(args) not in allowed:
             raise ElixirSyntaxError(f'Unmodeled Elixir apply export {canonical}/{len(args)} at line '
                                     f'{expr.token.line}; analysis is incomplete')
-        if canonical in {'Enum.each', 'Enum.map', 'Enum.reduce'} and (args[0].kind != 'list' or not args[0].finite):
+        if module == 'Enum' and (args[0].kind != 'list' or not args[0].finite):
             raise ElixirSyntaxError(f'Unresolved Elixir applied enumeration at line {expr.token.line}; analysis is incomplete')
         keyword_index = (1 if canonical == 'Phoenix.Controller.redirect' else
                          2 if canonical == 'Phoenix.Controller.send_download' and len(args) == 3 else None)
@@ -1691,6 +1694,53 @@ class ElixirEngine:
             return any(self.has_callback(item) for item in value.items)
         return False
 
+    def predicate_enumeration(self, expr, name, args, state):
+        """Enumerate finite lists and stop each path at its first decisive result."""
+        quantifier = name in {'any?', 'all?'}
+        if (len(args) not in ({1, 2} if quantifier else {2})
+                or args[0].kind != 'list' or not args[0].finite):
+            raise ElixirSyntaxError(f'Unresolved Elixir Enum.{name} enumeration at line {expr.token.line}; analysis is incomplete')
+        callback = args[1] if len(args) == 2 else None
+        if callback is not None:
+            closure = self.closures.get(callback.identity) if callback.kind == 'callback' else None
+            if closure is None or any(len(parameters) != 1 for parameters, _ in closure[0]):
+                raise ElixirSyntaxError(f'Unknown unary Elixir Enum.{name} callback at line {expr.token.line}; analysis is incomplete')
+        pending, finished = [(state, None)], []
+        for index, item in enumerate(args[0].items):
+            if not pending:
+                break
+            following = []
+            for before, kept in pending:
+                self.budget.spend()
+                outcomes = (self.invoke_callback(expr, callback, (item,), before, iteration=index)
+                            if callback is not None else [(before, item)])
+                for after, predicate in outcomes:
+                    for truth in (False, True):
+                        for branch in self.refine(predicate, after, truth):
+                            if quantifier and truth == (name == 'any?'):
+                                finished.append((branch, Value('bool', truth)))
+                            elif not quantifier and truth == (name == 'filter'):
+                                # Branches share their immutable selection prefix.
+                                following.append((branch, (item, kept)))
+                            else:
+                                following.append((branch, kept))
+                            if len(following) + len(finished) > 512:
+                                raise AnalysisLimit('Elixir enumeration state limit exceeded; analysis is incomplete')
+            pending = following
+        for after, kept in pending:
+            if quantifier:
+                value = Value('bool', name == 'all?')
+            else:
+                selected = []
+                while kept is not None:
+                    self.budget.spend()
+                    item, kept = kept
+                    selected.append(item)
+                items = tuple(reversed(selected))
+                value = self.derive(expr, items, 'list', items=items)
+            finished.append((after, value))
+        return self.outcomes(finished)
+
     def enumerate_callback(self, expr, name, args, state):
         if name == 'reduce':
             if len(args) != 3 or args[0].kind != 'list' or not args[0].finite:
@@ -1768,6 +1818,8 @@ class ElixirEngine:
                 options.extend(value.items)
         keywords = {value.literal: value.items[0] for value in options}
         positional = tuple(value for value in args if value.kind != 'pair')
+        if canonical in {'Enum.filter', 'Enum.reject', 'Enum.any?', 'Enum.all?'} and module not in self.attributes:
+            return self.predicate_enumeration(expr, name, args, state)
         if canonical in {'Enum.each', 'Enum.map', 'Enum.reduce'} and module not in self.attributes:
             return self.enumerate_callback(expr, name, args, state)
         if canonical in {'then', 'Kernel.then', 'tap', 'Kernel.tap'} and (not qualified or module not in self.attributes):

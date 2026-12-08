@@ -201,6 +201,105 @@ BOUNDARIES = (
     '''), partial=True),
 )
 
+PREDICATE_CASES = (
+    Case("enum_quantifier_evaluates_a_fresh_predicate_per_item", "path", module('''
+        Enum.any?([:first, :second], fn item ->
+          keep = Gates.keep?(item)
+          if keep and item == :second do
+            File.read!(params["path"]) # @flow File.read!
+          end
+          keep
+        end)
+    ''')),
+    Case("enum_filter_validates_the_selected_item", "path", module('''
+        clean = Enum.filter([params["name"]], fn file -> file == "/public" end)
+        Enum.each(clean, fn file -> File.read!(file) end)
+    ''')),
+    Case("enum_filter_keeps_values_not_predicate_results", "path", module('''
+        files = Enum.filter([params["file"], "/public"], fn _ -> :keep end)
+        File.read!(hd(files)) # @flow File.read!
+    ''')),
+    Case("enum_reject_keeps_first_remaining_input", "redirect", module('''
+        files = Enum.reject([nil, params["next"]], fn item -> item == nil end)
+        Phoenix.Controller.redirect(conn, external: hd(files)) # @flow Phoenix.Controller.redirect
+    ''')),
+    Case("enum_filter_removes_all_request_values", "path", module('''
+        clean = Enum.filter([params["file"]], fn _ -> nil end)
+        Enum.each(clean, fn path -> File.read!(path) end)
+    ''')),
+    Case("enum_reject_runs_effect_even_for_dropped_item", "path", module('''
+        Enum.reject([params["file"]], fn file ->
+          File.read!(file) # @flow File.read!
+          true
+        end)
+    ''')),
+    Case("enum_any_stops_after_first_truthy", "path", module('''
+        Enum.any?([true, params["file"]], fn item ->
+          if item == true do
+            :ok
+          else
+            File.read!(item)
+          end
+        end)
+    ''')),
+    Case("enum_all_continues_to_falsy_operand", "path", module('''
+        Enum.all?([true, params["file"]], fn item ->
+          if item == true do
+            :ok
+          else
+            File.read!(item) # @flow File.read!
+            nil
+          end
+        end)
+    ''')),
+    Case("enum_all_stops_after_nil", "path", module('''
+        Enum.all?([nil, params["file"]], fn item ->
+          if item == nil do
+            false
+          else
+            File.read!(item)
+          end
+        end)
+    ''')),
+    Case("enum_empty_quantifier_defaults", "path", module('''
+        if Enum.any?([]) do
+          File.read!(params["no"])
+        end
+        if Enum.all?([]) do
+          File.read!(params["yes"]) # @flow File.read!
+        end
+    ''')),
+    Case("enum_quantifiers_use_elixir_truth", "path", module('''
+        if Enum.any?([:false, nil, 0]) do
+          File.read!(params["file"]) # @flow File.read!
+        end
+        if Enum.all?([[], :nil]) do
+          File.read!(params["never"])
+        end
+    ''')),
+    Case("enum_applied_filter_selects_callback", "sql", module('''
+        kept = apply(Enum, :filter, [[params["q"]], fn _ -> true end])
+        Ecto.Adapters.SQL.query!(ApplicationRepo, hd(kept), []) # @flow Ecto.Adapters.SQL.query!
+    ''')),
+    Case("enum_local_alias_keeps_user_defined_body", "path", '''defmodule LocalEnum do
+  def any?(_values, _callback), do: false
+end
+defmodule Handler do
+  alias LocalEnum, as: Enum
+  def handle(conn, params) do
+    Enum.any?([params["name"]], fn path -> File.read!(path) end)
+  end
+end
+'''),
+    Case("enum_predicate_unresolved_input_is_partial", "path", module('''
+        Enum.filter(params["files"], fn item -> File.read!(item) end)
+    '''), partial=True),
+    Case("enum_predicate_unresolved_callable_is_partial", "path", module('''
+        Enum.any?([params["file"]], callback)
+        File.read!("/public")
+    ''', parameters="conn, params, callback"), partial=True),
+)
+
 REVIEW_CASES = (
     Case("same_closure_site_keeps_distinct_captures", "sql", module('''
         callbacks = Enum.map([params["sql"], "SELECT 1"], fn sql -> fn -> sql end end)
@@ -923,7 +1022,7 @@ class ElixirCallbackNativeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.directory = ARTIFACTS / ("native-" + uuid.uuid4().hex[:12])
-        cls.paths = materialize(cls.directory, CASES + BOUNDARIES + REVIEW_CASES + APPLY_CASES + APPLY_BOUNDARIES
+        cls.paths = materialize(cls.directory, CASES + PREDICATE_CASES + BOUNDARIES + REVIEW_CASES + APPLY_CASES + APPLY_BOUNDARIES
                                 + PROCESS_CASES + PROCESS_BOUNDARIES)
 
     def check_case(self, case):
@@ -1061,7 +1160,7 @@ class ElixirCallbackNativeTests(unittest.TestCase):
                 print(f'[elixir-apply-helper:{case.name}] PASS ({time.monotonic() - started:.3f}s)', flush=True)
 
 
-for _case in CASES + BOUNDARIES + REVIEW_CASES:
+for _case in CASES + BOUNDARIES + REVIEW_CASES + PREDICATE_CASES:
     def _test(self, case=_case):
         self.check_case(case)
     setattr(ElixirCallbackNativeTests, "test_" + _case.name, _test)

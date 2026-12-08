@@ -4581,7 +4581,7 @@ class SwiftEngine:
                 self.budget.spend()
                 opaque[offset] = str(error).removesuffix('; analysis is incomplete')
 
-    def _graph(self, function, outer_scope, opaque):
+    def _graph(self, function, outer_scope, opaque, *, guard_fragment=False):
         actions, edges = {}, {}
         enclosing = [self.parser.functions[key] for key in function.scope if key in self.parser.functions]
         # Named local helpers retain the lexical bindings visible at their
@@ -4757,20 +4757,6 @@ class SwiftEngine:
                 # An inherited member may shadow the global primitive.
                 return False
             return True
-
-        def terminates(statements, bindings):
-            local = dict(bindings)
-            for statement in statements:
-                assignment = self.parser.assignment(statement.tokens) if statement.kind == 'simple' else None
-                if assignment and assignment[-1] and assignment[0]:
-                    local[assignment[0]] = assignment[0]
-                if statement.kind in {'return', 'throw', 'break', 'continue'}:
-                    return True
-                if statement.kind == 'if' and terminates(statement.body, local) and terminates(statement.alternate, local):
-                    return True
-                if statement.kind == 'simple' and process_exit(statement.tokens, local):
-                    return True
-            return False
 
         def pattern_names(tokens):
             """Bind case/catch payloads without claiming their pattern matched.
@@ -5051,10 +5037,8 @@ class SwiftEngine:
                                fallthrough_to)
                     following = condition(tokens, yes, no, yes_scope, local, exit_target)
                 elif kind == 'guard':
-                    if not terminates(statement.body, before):
-                        raise ValueError('Swift guard else does not exit its enclosing scope; analysis is incomplete')
-                    failure = block(statement.body, following, before, break_to, continue_to, exit_target,
-                                    fallthrough_to)
+                    failure = checked_guard(statement.body, before, break_to, continue_to, exit_target,
+                                            fallthrough_to)
                     following = condition(tokens, following, failure, local, before, exit_target)
                 elif kind == 'while':
                     loop = node('branch')
@@ -5196,7 +5180,36 @@ class SwiftEngine:
                     following = node(kind, tokens, local, (following,) + throw_targets, reads=before)
             return following
 
-        return block(function.body, exit_node, scope), actions, edges
+        def checked_guard(body, bindings, break_to, continue_to, exit_to, fallthrough_to):
+            # Give the normal end its own node. An inner switch break may
+            # reach it, while a return, throw, or break to an outer loop exits
+            # the guard. The same edges model catches, defer, and #if arms.
+            end = node('branch')
+            entry = block(body, end, bindings, break_to, continue_to, exit_to, fallthrough_to)
+            pending, visited = [entry], set()
+            while pending:
+                current = pending.pop()
+                if current == end:
+                    raise ValueError('Swift guard else does not exit its enclosing scope; analysis is incomplete')
+                if current < end or current in visited:
+                    continue
+                self.budget.spend()
+                visited.add(current)
+                pending.extend(edges[current])
+            return entry
+
+        if guard_fragment:
+            # The fragment's surrounding loop (if any) lies outside the guard.
+            entry = checked_guard(function.body, scope, exit_node, exit_node, exit_node, None)
+        else:
+            entry = block(function.body, exit_node, scope)
+        return entry, actions, edges
+
+    @classmethod
+    def guard_body_exits(cls, text):
+        engine = cls('.', text, parser=SwiftParser(text, recover=True))
+        engine._graph(engine.parser.functions[-1], None, {}, guard_fragment=True)
+        return True
 
     def transfer(self, action, state):
         if not state.get('@reachable'):

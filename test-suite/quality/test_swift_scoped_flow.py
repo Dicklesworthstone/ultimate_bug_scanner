@@ -77,6 +77,20 @@ class SwiftScopedFlowTests(unittest.TestCase):
             }
         ''', (3,))
 
+    def test_guard_else_can_exit_through_switch_and_catch(self):
+        for body in (
+            'switch mode { case 1: fallthrough; default: return }',
+            'do { try validate(); return } catch { return }',
+            'repeat { return } while ready',
+        ):
+            with self.subTest(body=body):
+                self.check(f'''
+                    func handle(req: Request, mode: Int) {{
+                        guard allowed(req) else {{ {body} }}
+                        _ = String(contentsOfFile: req.query["file"])
+                    }}
+                ''', (3,), 'path')
+
     def test_native_vision_requests_are_not_web_request_sources(self):
         sources = ('''
             import Vision
@@ -2096,6 +2110,15 @@ class SwiftNarrowingOperators(unittest.TestCase):
             ('let report = preconditionFailure', True),
             ('RETURN()', True),
             ('warn(); Swift.preconditionFailure("missing")', False),
+            ('switch mode { case 1: return; default: break }', True),
+            ('switch mode { case 1: if ready { break }; return; default: return }', True),
+            ('switch mode { case 1: fallthrough; default: return }', False),
+            ('switch mode { case 1: break; default: return }; return', False),
+            ('do { try validate(); return } catch { log() }', True),
+            ('do { try validate(); return } catch { throw Missing() }', False),
+            ('repeat { if ready { return } } while false', True),
+            ('repeat { return } while ready', False),
+            ('defer { items.forEach { _ in return } }', True),
         )
         for body, unsafe in cases:
             for prefix, rule, site in (
@@ -2149,6 +2172,9 @@ class SwiftNarrowingOperators(unittest.TestCase):
             ('conditional-nil', 'if value == nil, ready { return }\nuse(value!)', [2]),
             ('function-reference', 'if value == nil { let report = preconditionFailure }\nuse(value!)', [2]),
             ('exhaustive-exit', 'if value == nil { if ready { return } else { throw Missing() } }\nuse(value!)', []),
+            ('switch-local-break', 'if value == nil { switch mode { case 1: return; default: break } }\nuse(value!)', [2]),
+            ('caught-error', 'if value == nil { do { try validate(); return } catch { record() } }\nuse(value!)', [2]),
+            ('switch-fallthrough', 'if value == nil { switch mode { case 1: fallthrough; default: return } }\nuse(value!)', []),
         ))
         for name, source, lines in sources:
             target = artifact / (name + '.swift')

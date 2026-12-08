@@ -101,37 +101,12 @@ def guard_body_exits(text: str, code: str, start: int, end: int) -> bool:
         return True
     # Even a flat body can mention an exit function as a value or member.
     # Use the same statement check for both flat and nested guard bodies.
-    from ubs_core.analyzers.taint_swift_traversal import SwiftParser
+    from ubs_core.analyzers.taint_swift_traversal import SwiftEngine
 
-    body = text[start:end]
     try:
-        statements = SwiftParser(body, recover=True).functions[-1].body
+        return SwiftEngine.guard_body_exits(text[start:end])
     except ValueError:
         return False
-
-    def exits(block):
-        for statement in block:
-            if statement.kind in {"return", "throw", "break", "continue"}:
-                return True
-            if statement.kind == "if":
-                if exits(statement.body) and exits(statement.alternate):
-                    return True
-            elif statement.kind == "simple":
-                tokens = statement.tokens
-                name = tuple(t.value for t in tokens[:4])
-                if (name[:2] in {("fatalError", "("), ("preconditionFailure", "(")}
-                        or name in {("Swift", ".", "fatalError", "("),
-                                    ("Swift", ".", "preconditionFailure", "(")}):
-                    return True
-            elif statement.kind not in {"for", "while", "guard", "definition"} and statement.tokens:
-                # Keep the prior handling for constructs such as do/catch or
-                # exhaustive switch. Their exits have different targets.
-                first, last = statement.tokens[0], statement.tokens[-1]
-                if EXIT_PATTERN.search(code, start + first.start, start + last.end):
-                    return True
-        return False
-
-    return exits(statements)
 
 
 def scan_text(path: Path, text: str) -> list[tuple[str, Path, int, int, str]]:

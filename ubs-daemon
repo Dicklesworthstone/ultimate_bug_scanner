@@ -48,6 +48,7 @@ QUEUE_TIMEOUT = 3.0
 FORMATS = {'text', 'json', 'jsonl', 'sarif'}
 TRANSIENT_ENV = {'_', 'SHLVL', 'PWD', 'OLDPWD', 'TERM', 'COLUMNS', 'LINES'}
 SWIFT_OPTIONAL_TOOLS = ('swiftlint', 'swiftformat', 'periphery', 'xcodebuild')
+RUBY_OPTIONAL_TOOLS = ('bundle', 'rubocop', 'brakeman', 'bundle-audit', 'bundler-audit', 'reek', 'fasterer')
 
 
 class ServiceError(Exception):
@@ -270,33 +271,25 @@ def default_module_cache(root: Path) -> Path:
     return data / 'ubs' / 'modules'
 
 
-def live_swift_optionals(root: Path, paths: list[Path], format_: str) -> bool:
-    """Swift text tools can consume external configuration and build state.
-
-    Explicit files do not make those tools source-only: the module can use
-    project context even with a selected file list. Keep native scanner caches,
-    but never certify their whole report from repository bytes alone.
-    """
-    if format_ != 'text':
-        return False
-    extensions = {'.swift', '.mm', '.m', '.metal', '.plist', '.xib', '.storyboard', '.xcconfig'}
-    manifests = {'Podfile', '.swiftlint.yml'}
-    if not any(path.suffix.lower() in extensions or path.name in manifests
-               or path.name == 'project.pbxproj' and path.parent.suffix == '.xcodeproj'
-               or path.name == 'contents.xcworkspacedata' and path.parent.suffix == '.xcworkspace'
-               for path in paths):
-        return False
-    try:
-        # Match the scanner's cwd, including empty or relative PATH entries.
-        directories = [str(root / directory) if not os.path.isabs(directory) else directory
-                       for directory in os.get_exec_path()]
-        search_path = os.pathsep.join(directories)
-        return any(shutil.which(name, path=search_path) for name in SWIFT_OPTIONAL_TOOLS)
-    except (OSError, ValueError):
-        return True  # Discovery uncertainty belongs to the ordinary scanner.
+def external_report_tools(paths: list[Path], format_: str) -> tuple[str, ...]:
+    """These tools can consult live advisory, gem, build or policy state."""
+    tools = ()
+    ruby_extensions = {'.rb', '.rake', '.ru', '.gemspec', '.erb', '.haml', '.slim', '.rbi', '.rbs', '.jbuilder'}
+    ruby_names = {'Gemfile', 'Gemfile.lock', 'Rakefile', 'Guardfile', 'Vagrantfile', 'Capfile'}
+    if any(path.suffix.lower() in ruby_extensions or path.name in ruby_names for path in paths):
+        tools = RUBY_OPTIONAL_TOOLS
+    swift_extensions = {'.swift', '.mm', '.m', '.metal', '.plist', '.xib', '.storyboard', '.xcconfig'}
+    if format_ == 'text' and any(
+            path.suffix.lower() in swift_extensions or path.name in {'Podfile', '.swiftlint.yml'}
+            or path.name == 'project.pbxproj' and path.parent.suffix == '.xcodeproj'
+            or path.name == 'contents.xcworkspacedata' and path.parent.suffix == '.xcworkspace'
+            for path in paths):
+        tools += SWIFT_OPTIONAL_TOOLS
+    return tools
 
 
-def snapshot(root: Path, scanner: Path, *, cancel: threading.Event | None = None) -> str | None:
+def snapshot(root: Path, scanner: Path, *, cancel: threading.Event | None = None,
+             external_tools: tuple[str, ...] = ()) -> str | None:
     """Conservative bounded content snapshot, not an mtime-only clean shortcut.
 
     Include the entire repository and runtime, even ignored project files. Git
@@ -354,7 +347,7 @@ def snapshot(root: Path, scanner: Path, *, cancel: threading.Event | None = None
         search_path = os.pathsep.join(directories)
         candidates = {name: shutil.which(name, path=search_path) for name in
                       ('bash', 'python3', 'python', 'py', 'git', 'jq', 'rg', 'ast-grep', 'sg',
-                       'node', 'go', 'ruff', 'semgrep', 'shellcheck', 'typos', *SWIFT_OPTIONAL_TOOLS)}
+                       'node', 'go', 'ruff', 'semgrep', 'shellcheck', 'typos', *external_tools)}
         # ast-grep discovery can reject the first executable and select a later
         # compatible engine, including sg. Observe candidates and their absence
         # without executing untrusted tools during cache lookup.
@@ -416,7 +409,7 @@ def snapshot(root: Path, scanner: Path, *, cancel: threading.Event | None = None
         candidates = selected_tools()
     except (OSError, ValueError):
         return None
-    if candidates is None:
+    if candidates is None or any(candidates[name] for name in external_tools):
         return None
     for name, executable in candidates.items():
         digest.update(os.fsencode(name) + b'\0' + os.fsencode(executable or '') + b'\0')
@@ -696,8 +689,8 @@ class ScanService:
         # are not source-only. Keep the scanner's own incremental cache, but
         # do not reuse whole reports or silently disable the caller's tools.
         source_only = request.get('selection', 'files') == 'files'
-        live_swift = live_swift_optionals(self.root, paths, request.get('format', 'json'))
-        reuse = self.cache_bytes and not live_audit and not live_swift and source_only
+        external_tools = external_report_tools(paths, request.get('format', 'json'))
+        reuse = self.cache_bytes and not live_audit and source_only
         if reuse:
             try:
                 # Ordinary scans create this directory even with checkout
@@ -707,7 +700,7 @@ class ScanService:
             except OSError:
                 # Let the ordinary scanner report any filesystem error.
                 reuse = False
-        before = snapshot(self.root, self.scanner, cancel=cancellation) if reuse else None
+        before = snapshot(self.root, self.scanner, cancel=cancellation, external_tools=external_tools) if reuse else None
         check_cancelled(cancellation)
         key = (tuple(map(str, paths)), tuple(options), before)
         with self._cache_lock:
@@ -722,7 +715,7 @@ class ScanService:
             check_cancelled(cancellation)
             self.check_root()
             # Never cache environment failures or scans spanning a source edit.
-            after = snapshot(self.root, self.scanner, cancel=cancellation) if before is not None else None
+            after = snapshot(self.root, self.scanner, cancel=cancellation, external_tools=external_tools) if before is not None else None
             check_cancelled(cancellation)
             result['cached'] = False
             if before is not None and before == after and result['exit_code'] in (0, 1) and not cancelled():

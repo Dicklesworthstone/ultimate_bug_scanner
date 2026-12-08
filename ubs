@@ -109,7 +109,7 @@ UBS_RELEASE_GENERATIONS=1
 UBS_RELEASE_PUBKEY="RWS+jJ7psytzl3v4znpraY9VWBQrICXBFmT3VwvxpTzbuV2Q/CBTDmVJ"
 # The optional service is a release executable, not a command trusted via PATH.
 # scripts/update_checksums.py keeps this pin in sync with ubs-daemon.
-UBS_DAEMON_SHA256="be446055ce326c765f9939dbe0b223b15c836f88102ef3d7b45e6dac2df7259f"
+UBS_DAEMON_SHA256="cb843273d63a3177e5487f988eba2fe3871f9514fd8cd7402432367073cd8fa4"
 
 # Route service commands before scan setup, dependency probes or self-updates.
 # Execute the exact bytes checked below, not a path that can change after hashing.

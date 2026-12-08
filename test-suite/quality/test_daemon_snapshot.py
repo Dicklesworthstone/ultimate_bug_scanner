@@ -92,6 +92,69 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(first[field], second[field])
         self.assertEqual((self.work / 'scans').read_text(), 'scan\n')
 
+    def test_ruby_analyzer_publication_and_external_policy_invalidate_clean_report(self):
+        # Exercise the scanner subprocess boundary. The analyzer's configuration
+        # lives outside every source/runtime tree observed by the service.
+        source = self.root / 'app.rb'
+        source.write_text('puts 42\n')
+        tools = self.work / 'bin'
+        tools.mkdir()
+        policy = self.work / 'ruby-policy'
+        policy.write_text('clean\n')
+        self.scanner.write_text('#!/bin/sh\nif command -v rubocop >/dev/null; then exec rubocop; fi\necho clean\n')
+        with patch.dict(os.environ, {'PATH': '../bin', 'RUBY_POLICY': str(policy)}):
+            self.service = daemon.ScanService(self.root, self.scanner, 5, 1024 * 1024)
+            request = dict(self.request(), paths=[source.name])
+            self.assertEqual(self.service.handle(request)['stdout'], 'clean\n')
+            self.assertTrue(self.service.handle(request)['cached'])
+            tool = tools / 'rubocop'
+            tool.write_text('#!/bin/sh\nread -r value < "$RUBY_POLICY"\nprintf "%s\\n" "$value"\n[ "$value" = clean ]\n')
+            tool.chmod(0o755)
+            for fmt in ('json', 'jsonl', 'sarif', 'text'):
+                with self.subTest(format=fmt):
+                    request['format'] = fmt
+                    policy.write_text('clean\n')
+                    self.assertEqual(self.service.handle(request)['exit_code'], 0)
+                    policy.write_text('finding\n')
+                    result = self.service.handle(request)
+                    self.assertEqual((result['exit_code'], result['stdout'], result['cached']),
+                                     (1, 'finding\n', False))
+            request.update(paths=[self.source.name], format='json')
+            self.assertFalse(self.service.handle(request)['cached'])
+            self.assertTrue(self.service.handle(request)['cached'])
+
+    @unittest.skipUnless(os.environ.get('UBS_DAEMON_E2E') == '1', 'set UBS_DAEMON_E2E=1 for actual scanner integration')
+    def test_real_ruby_analyzer_appearance_preserves_partial_coverage(self):
+        source = self.root / 'app.rb'
+        source.write_text('# frozen_string_literal: true\nputs 42\n')
+        tools = self.work / 'bin'
+        tools.mkdir()
+        scanner = ROOT / 'ubs'
+        with patch.dict(os.environ, {'PATH': str(tools) + os.pathsep + os.environ['PATH'],
+                                     'RB_TOOLS': 'rubocop', 'UBS_KEEP_TEMP': '1'}):
+            if shutil.which('rubocop'):
+                self.skipTest('requires initially absent RuboCop')
+            service = daemon.ScanService(self.root, scanner, 120, 4 * 1024 * 1024)
+            request = dict(self.request(), scanner=str(scanner), paths=[source.name])
+            first = service.handle(request)
+            self.assertEqual(first['exit_code'], 0, first)
+            self.assertTrue(service.handle(request)['cached'])
+            tool = tools / 'rubocop'
+            tool.write_text('#!/bin/sh\nexit 99\n')  # Retention must refuse the tool before launch.
+            tool.chmod(0o755)
+            changed = service.handle(request)
+            direct = subprocess.run([str(scanner), '--ci', '--no-auto-update', '--no-color',
+                                     '--format=json', '--', str(source)], cwd=self.root,
+                                    capture_output=True, text=True, timeout=120)
+            self.assertEqual(direct.returncode, 2, direct.stdout + direct.stderr)
+            self.assertEqual(changed['exit_code'], direct.returncode, changed)
+            self.assertFalse(changed['cached'], changed)
+            for report in (direct.stdout, changed['stdout']):
+                document = json.loads(report)
+                self.assertEqual(document['status'], 'partial')
+                self.assertIn('cannot retain external Ruby analyzer scratch',
+                              json.dumps(document['failed_modules']))
+
     def test_snapshot_status_and_disabled_report_cache_do_not_initialize_runtime(self):
         cache = self.home / '.local/share/ubs/modules'
         self.assertFalse(cache.exists())

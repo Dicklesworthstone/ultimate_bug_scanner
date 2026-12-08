@@ -528,53 +528,87 @@ run_periphery(){
   fi
 }
 
+swift_xcode_container(){
+  [[ -d "$PROJECT_DIR" ]] || return 0
+  local workspace
+  # Xcode stores an internal project.xcworkspace inside each project bundle.
+  # Only a standalone workspace should take precedence over the project itself.
+  workspace=$(find "$PROJECT_DIR" -maxdepth 6 \( -name '*.xcodeproj' -prune -o \
+    -name '*.xcworkspace' -exec test -d '{}' \; -print -quit \) 2>/dev/null)
+  if [[ -n "$workspace" ]]; then
+    printf '%s\n' "$workspace"
+  else
+    find "$PROJECT_DIR" -maxdepth 6 -name '*.xcodeproj' -exec test -d '{}' \; -print -quit 2>/dev/null
+  fi
+}
+
+show_xcode_diagnostics(){
+  [[ "$QUIET" == 0 ]] || return 0
+  LC_ALL=C awk -v limit="$DETAIL_LIMIT" '/warning:|error:/ {
+    gsub(/[[:cntrl:]]/, " ")
+    print "  " substr($0, 1, 400)
+    if (++shown >= limit) exit
+  }' "$1"
+}
+
 run_xcodebuild_analyze(){
   print_subheader "xcodebuild analyze (Clang static analyzer)"
-  local xcw xcp SCHEME=""
-  xcw=$(find "$PROJECT_DIR" -maxdepth 6 -name "*.xcworkspace" 2>/dev/null | head -n1 || true)
-  xcp=$(find "$PROJECT_DIR" -maxdepth 6 -name "*.xcodeproj" 2>/dev/null | head -n1 || true)
-  # Guard empty-array expansion below for Bash 4.0-4.3 under set -u.
-  local -a sdk_args=()
-  case "$SDK_KIND" in
-    ios) sdk_args=(-sdk iphonesimulator) ;;
-    macos) sdk_args=(-sdk macosx) ;;
-    tvos) sdk_args=(-sdk appletvsimulator) ;;
-    watchos) sdk_args=(-sdk watchsimulator) ;;
-  esac
-  if command -v xcodebuild >/dev/null 2>&1; then
-    if [[ -n "$xcw" ]]; then
-      if command -v python3 >/dev/null 2>&1; then
-        SCHEME=$(xcodebuild -list -json -workspace "$xcw" 2>/dev/null | python3 -c 'import sys,json; d=json.load(sys.stdin); s=(d.get("workspace",{}) or {}).get("schemes") or []; print(s[0] if s else "")' 2>/dev/null || true)
-      fi
-      [[ -z "$SCHEME" ]] && SCHEME="$(basename "$xcw" .xcworkspace)"
-      local tmp; tmp="$(mktemp 2>/dev/null || mktemp -t ubs_xc_analyze.XXXXXX)"
-      cleanup_add "$tmp"
-      with_timeout xcodebuild -workspace "$xcw" -scheme "$SCHEME" analyze ${sdk_args[@]+"${sdk_args[@]}"} >"$tmp" 2>&1 || true
-      local w e; w=$(grep -c "warning:" "$tmp" 2>/dev/null || true); e=$(grep -c "error:" "$tmp" 2>/dev/null || true)
-      if [[ "$w" -gt 0 || "$e" -gt 0 ]]; then
-        say " ${YELLOW}${WARN} Analyzer:${RESET} ${WHITE}${w}${RESET} warnings, ${RED}${e}${RESET} errors"
-        opt_push_counts warning "$w"; opt_push_counts critical "$e"
-      else
-        say " ${GREEN}${CHECK} No analyzer issues surfaced${RESET}"
-      fi
-    elif [[ -n "$xcp" ]]; then
-      if command -v python3 >/dev/null 2>&1; then
-        SCHEME=$(xcodebuild -list -json -project "$xcp" 2>/dev/null | python3 -c 'import sys,json; d=json.load(sys.stdin); s=(d.get("project",{}) or {}).get("schemes") or []; print(s[0] if s else "")' 2>/dev/null || true)
-      fi
-      [[ -z "$SCHEME" ]] && SCHEME="$(basename "$xcp" .xcodeproj)"
-      local tmp; tmp="$(mktemp 2>/dev/null || mktemp -t ubs_xc_analyze.XXXXXX)"
-      cleanup_add "$tmp"
-      with_timeout xcodebuild -project "$xcp" -scheme "$SCHEME" analyze ${sdk_args[@]+"${sdk_args[@]}"} >"$tmp" 2>&1 || true
-      local w e; w=$(grep -c "warning:" "$tmp" 2>/dev/null || true); e=$(grep -c "error:" "$tmp" 2>/dev/null || true)
-      if [[ "$w" -gt 0 || "$e" -gt 0 ]]; then
-        say " ${YELLOW}${WARN} Analyzer:${RESET} ${WHITE}${w}${RESET} warnings, ${RED}${e}${RESET} errors"
-        opt_push_counts warning "$w"; opt_push_counts critical "$e"
-      else
-        say " ${GREEN}${CHECK} No analyzer issues surfaced${RESET}"
-      fi
-    fi
-  else
+  if ! command -v xcodebuild >/dev/null 2>&1; then
     say " ${GRAY}${INFO} xcodebuild not installed${RESET}"
+    return 0
+  fi
+  local container kind=project scheme sdk scratch output rc=0 w e
+  container=$(swift_xcode_container)
+  [[ -n "$container" ]] || return 0
+  [[ "$container" != *.xcworkspace ]] || kind=workspace
+  case "$SDK_KIND" in
+    ios) sdk=iphonesimulator ;;
+    macos) sdk=macosx ;;
+    tvos) sdk=appletvsimulator ;;
+    watchos) sdk=watchsimulator ;;
+  esac
+  scratch="$(mktemp -d 2>/dev/null || mktemp -d -t ubs_xc_analyze.XXXXXX)" || {
+    swift_optional_error "xcodebuild could not allocate its report"; return 0
+  }
+  cleanup_add "$scratch"
+  output="$scratch/diagnostics"
+  with_timeout xcodebuild -list -json "-$kind" "$container" >"$scratch/listing.json" 2>"$output" || rc=$?
+  if (( rc != 0 )); then
+    show_xcode_diagnostics "$output"
+    swift_optional_error "xcodebuild -list did not complete (exit $rc)"
+    return 0
+  fi
+  if ! scheme="$(python3 - "$scratch/listing.json" "$kind" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as report:
+        listing = json.load(report)
+    schemes = listing[sys.argv[2]]["schemes"]
+    if not isinstance(schemes, list) or not schemes or not isinstance(schemes[0], str) or not schemes[0].strip():
+        raise ValueError("no scheme")
+    print(schemes[0])
+except (OSError, ValueError, TypeError, KeyError, RecursionError):
+    sys.exit(1)
+PY
+)"; then
+    swift_optional_error "xcodebuild -list returned no usable $kind scheme"
+    return 0
+  fi
+  with_timeout xcodebuild "-$kind" "$container" -scheme "$scheme" analyze -sdk "$sdk" >"$output" 2>&1 || rc=$?
+  w=$(grep -c 'warning:' "$output" || true)
+  e=$(grep -c 'error:' "$output" || true)
+  if (( w + e > 0 )); then
+    say " ${YELLOW}${WARN} Analyzer:${RESET} ${WHITE}${w}${RESET} warnings, ${RED}${e}${RESET} errors"
+    opt_push_counts warning "$w"
+    opt_push_counts critical "$e"
+    show_xcode_diagnostics "$output"
+  fi
+  if (( rc != 0 )); then
+    swift_optional_error "xcodebuild analyze did not complete (exit $rc)"
+  elif (( w + e == 0 )); then
+    say " ${GREEN}${CHECK} No analyzer issues surfaced${RESET}"
   fi
 }
 
@@ -586,8 +620,7 @@ swift_retention_blockers(){
   if [[ -d "$PROJECT_DIR" ]] && command -v periphery >/dev/null 2>&1; then
     printf '%s\n' periphery
   fi
-  if command -v xcodebuild >/dev/null 2>&1 &&
-     [[ -n "$(find "$PROJECT_DIR" -maxdepth 6 \( -name '*.xcworkspace' -o -name '*.xcodeproj' \) -print -quit 2>/dev/null)" ]]; then
+  if command -v xcodebuild >/dev/null 2>&1 && [[ -n "$(swift_xcode_container)" ]]; then
     printf '%s\n' xcodebuild
   fi
 }

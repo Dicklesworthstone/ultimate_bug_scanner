@@ -101,7 +101,7 @@ if [[ "$UBS_KEEP_TEMP" == "1" ]]; then
   unset _ubs_arg
 fi
 
-UBS_VERSION="5.5.254"
+UBS_VERSION="5.5.255"
 # Installed releases prepare a complete, version-bound cache before publication.
 # This literal marker is parsed as data by the updater, never evaluated remotely.
 UBS_RELEASE_GENERATIONS=1
@@ -229,7 +229,7 @@ declare -A MODULE_CHECKSUMS=(
   [ruby]='71e2caa62a1c56389c57166eaacd57c197c03c2ad807e4cb789ee1b5fd6decb6'
   [rust]='29e4e5b80dba4f53e97c8e94fdced699b9f13aa4f666125d05ff712af6db4b92'
   [sql]='207b978aa6d897cf78b0e92cb7deacfd3a8cb68ee378432c37feb3fec56fd2a3'
-  [swift]='1b1f51ced83cbd8346780ea06fd47b4beaeca053eb3c77f1eca9fc9ff519c7da'
+  [swift]='c2893ddbf854a14ba60fd9202da1d205b38db64b8f0de6e50da65bd17225ec7a'
 )
 
 # Helper assets used by some modules (AST correlation and type narrowing).

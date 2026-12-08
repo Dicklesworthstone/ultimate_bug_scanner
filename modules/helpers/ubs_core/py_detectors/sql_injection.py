@@ -7073,6 +7073,70 @@ class SQLInjectionAnalyzer(ast.NodeVisitor):
                     pending.append(child)
         return frozenset(retained)
 
+    def terminal_literal_sql_append(self, call):
+        """A final append to shared storage cannot change a literal SQL slot.
+
+        The list may escape through earlier calls. Do not grant ownership or
+        propagate an element shape. Reject aliases, returned call results,
+        captures and later observations, which could export the appended data.
+        """
+        if (self._literal_statement_scopes is None or call.func.attr != 'append'
+                or not isinstance(call.func.value, ast.Name) or len(call.args) != 1
+                or isinstance(call.args[0], ast.Starred) or call.keywords):
+            return False
+        bindings = self.ownership_bindings()
+        receiver = call.func.value
+        scope = bindings.scope_of[receiver]
+        owner = scope['node']
+        if (not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef))
+                or not isinstance(bindings.parents.get(owner), ast.Module) or owner.decorator_list
+                or bindings.name_loads.get(owner.name)
+                or bindings.dynamic_namespace or bindings.builtin_namespace
+                or bindings.regex_namespace_escape or receiver.id in bindings.indirect_rebindings
+                or len(scope['names'].get(receiver.id, ())) != 1):
+            return False
+        statement = bindings.parents.get(call)
+        allocation = bindings.literal_assignments.get((owner, receiver.id))
+        if (not isinstance(statement, ast.Expr) or bindings.parents.get(statement) is not owner
+                or not isinstance(allocation, (ast.Assign, ast.AnnAssign))
+                or isinstance(allocation, ast.Assign) and len(allocation.targets) != 1
+                or not isinstance(allocation.value, ast.List)):
+            return False
+        # An opaque observer after the write could use storage retained by
+        # the callback without mentioning the list's local name again.
+        # Admit only a fallthrough or one final literal SQL operation with
+        # inert arguments. Lookups such as db.provider.execute can also
+        # dispatch through application code before reaching the method.
+        if owner.body[-1] is not statement:
+            last = owner.body[-1]
+            if (len(owner.body) < 2 or owner.body[-2] is not statement
+                    or not isinstance(last, (ast.Return, ast.Expr))
+                    or not isinstance(last.value, ast.Call)
+                    or not isinstance(last.value.func, ast.Attribute)
+                    or not isinstance(last.value.func.value, ast.Name)
+                    or not sql_sink_name(last.value, bindings)):
+                return False
+            for argument in [*last.value.args, *(kw.value for kw in last.value.keywords)]:
+                for child in ast.walk(argument):
+                    self.step()
+                    if not isinstance(child, (ast.Constant, ast.Tuple, ast.Load)):
+                        return False
+        parameters = _all_parameters(owner)
+        for reference in bindings.name_loads[receiver.id]:
+            self.step()
+            if reference is receiver or bindings.lexical_owner(reference) is not scope:
+                continue
+            use = bindings.parents.get(reference)
+            if (not isinstance(use, ast.Call) or use.args != [reference] or use.keywords
+                    or not isinstance(use.func, ast.Name) or use.func.id not in parameters
+                    or len(scope['names'][use.func.id]) != 1
+                    or not allocation.lineno < use.lineno < statement.lineno):
+                return False
+            prior = bindings.parents.get(use)
+            if not isinstance(prior, ast.Expr) or bindings.parents.get(prior) is not owner:
+                return False
+        return True
+
     def visit_Call(self, node):
         self._facade_results.discard(node)
         self._completed_predicates.discard(node)
@@ -7254,7 +7318,8 @@ class SQLInjectionAnalyzer(ast.NodeVisitor):
                     and any(any(self.value_facts(argument)[:3])
                             or self._generator_running and self.value_facts(argument)[4] != 'static'
                             and self.fact_kinds(self.value_facts(argument))[0] != 'number'
-                            for argument in node.args)):
+                            for argument in node.args)
+                    and not self.terminal_literal_sql_append(node)):
                 raise SQLFlowLimit('SQL list mutation aliasing is unsupported; analysis is incomplete')
             if isinstance(node.func, ast.Attribute) and not handled:
                 self.escape_lists([node.func.value])

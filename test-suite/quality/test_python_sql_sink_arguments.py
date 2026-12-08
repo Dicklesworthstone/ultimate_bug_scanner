@@ -500,6 +500,46 @@ class SQLSinkArguments(unittest.TestCase):
                                 encoding='utf-8')
                 self.assertEqual(list(detector.find([path])), [])
 
+    def test_last_append_to_shared_list_beside_literal_sql(self):
+        prefix = ('def collect(db, request, share):\n'
+                  '    values = []\n'
+                  '    share(values)\n'
+                  '    values.append("SELECT " + request.args.get("name"))\n')
+        for label, tail in (
+                ('statement', '    return db.execute("SELECT 1")\n'),
+                ('parameters', '    return db.execute("SELECT ?", ("name",))\n')):
+            path = self.artifacts / ('gh216-' + label + '.py')
+            path.write_text(prefix + tail, encoding='utf-8')
+            with self.subTest(case=label):
+                self.assertEqual(list(detector.find([path])), [])
+
+        literal = '    db.execute("SELECT 1")\n'
+        for label, source in (
+                ('computed', prefix + '    return db.execute(values[0])\n'),
+                ('returned', prefix + literal + '    return values\n'),
+                ('later-export', prefix + literal + '    share(values)\n'),
+                ('indirect-observer', prefix + '    notify()\n' + literal),
+                ('indirect-result', prefix + literal + '    return snapshot()\n'),
+                ('indirect-parameter', prefix + '    return db.execute("SELECT ?", (snapshot(),))\n'),
+                ('observing-caller', prefix + literal + 'def run(db, request):\n'
+                 '    saved = []\n    collect(db, request, saved.append)\n    publish(saved)\n'),
+                ('alias', prefix.replace('    share(values)', '    saved = values\n    share(values)')
+                 + literal + '    return saved\n'),
+                ('allocation-alias', prefix.replace('values = []', 'saved = values = []')
+                 + literal + '    return saved\n'),
+                ('indirect-export', prefix.replace('    share(values)', '    saved = []\n    saved.append(values)')
+                 + literal + '    return saved\n'),
+                ('retained-result', prefix.replace('    share(values)', '    saved = share(values)')
+                 + literal + '    return saved\n'),
+                ('capture', prefix.replace('    share(values)', '    def saved():\n        return values\n    share(values)')
+                 + literal + '    return saved\n'),
+                ('saved-statement', prefix + '    run = db.execute\n    run(values[0])\n'),
+                ('other-scope', prefix + literal + 'def run(db, user):\n    db.execute(f"SELECT {user}")\n')):
+            path = self.artifacts / ('gh216-boundary-' + label + '.py')
+            path.write_text(source, encoding='utf-8')
+            with self.subTest(boundary=label), self.assertRaisesRegex(detector.SQLFlowLimit, 'incomplete'):
+                list(detector.find([path]))
+
     def test_reported_unrelated_closure_cells_beside_literal_sql(self):
         # GH #215 (an augmented write to a captured list cell) and GH #217 (a
         # nonlocal rebinding next to a captured list append) used to stop the

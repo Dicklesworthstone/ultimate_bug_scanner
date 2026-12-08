@@ -5260,7 +5260,7 @@ PY
     refuse_scan "git-index-failed" "Failed to prepare staged index workspace" ""
   fi
   if [[ "$count" -eq 0 ]]; then
-    if [[ "$ALL_OCCURRENCES" -eq 1 || "$FORMAT" != "text" ]] || report_outputs_requested; then
+    if [[ "$NEW_ONLY" -eq 1 || "$ALL_OCCURRENCES" -eq 1 || "$FORMAT" != "text" ]] || report_outputs_requested; then
       EMPTY_GIT_SELECTION=1
       FILTERED_PROJECT_DIR="$dest"
       PROJECT_DIR="$dest"
@@ -5389,7 +5389,7 @@ for raw in sys.stdin.buffer.read().split(b'\0'):
   fi
 
   if [[ ${#files[@]} -eq 0 ]]; then
-    if [[ "$ALL_OCCURRENCES" -eq 1 || "$FORMAT" != "text" ]] || report_outputs_requested; then
+    if [[ "$NEW_ONLY" -eq 1 || "$ALL_OCCURRENCES" -eq 1 || "$FORMAT" != "text" ]] || report_outputs_requested; then
       EMPTY_GIT_SELECTION=1
       FILTERED_PROJECT_DIR="$TMPDIR_RUN/git_scan"
       ensure_dir "$FILTERED_PROJECT_DIR"
@@ -8024,7 +8024,7 @@ def check_ready(path: Path, manifest: Manifest, *, complete: bool) -> None:
         check_inventory(path, set(manifest.assets) | {READY_FILE})
 
 
-def snapshot_helpers(manifest: Manifest, source: Path, destination: Path) -> Path:
+def snapshot_helpers(manifest: Manifest, source: Path, destination: Path, only=()) -> Path:
     """Copy only verified helper pins into an exclusively created private tree.
 
     Doctor may inspect a legacy or sibling source tree with additional files.
@@ -8038,6 +8038,10 @@ def snapshot_helpers(manifest: Manifest, source: Path, destination: Path) -> Pat
     destination.mkdir(mode=0o700)
     assets = {name.removeprefix("helpers/"): expected
               for name, expected in manifest.assets.items() if name.startswith("helpers/")}
+    if only:
+        if any(name not in assets for name in only):
+            raise UpdateError("requested helper is missing from the pinned manifest")
+        assets = {name: assets[name] for name in only}
     if not assets:
         raise UpdateError("manifest has no pinned diagnostic helpers")
     for relative, expected in sorted(assets.items()):
@@ -8562,8 +8566,9 @@ def main() -> int:
             result = repair_daemon(Path(installed), version, expected, base, allow_override=override)
         elif command == "snapshot-helpers" and len(args) >= 4:
             source, destination, version, *entries = args
+            only = entries.pop(0).removeprefix("--only=").split(",") if entries[0].startswith("--only=") else ()
             result = snapshot_helpers(manifest_from_arguments(version, entries),
-                                      Path(source), Path(destination))
+                                      Path(source), Path(destination), only)
         elif command in ("prepare-manifest", "repair-manifest", "refresh-manifest") and len(args) >= 4:
             root, version, base, *entries = args
             local_source = None
@@ -11183,7 +11188,42 @@ print(f"Shareable summary written (critical={cur_totals['critical']}, warning={c
 PY
 }
 
+validate_empty_diff_baseline(){
+  # No module runs on this path. Use authenticated helpers before importing
+  # the ledger parser, including on a standalone install with a flat cache.
+  local helpers verified
+  local ledger_package="ubs_core/__init__.py,ubs_core/io.py,ubs_core/lexer.py,ubs_core/findings_merge.py"
+  if [[ ! -f "$COMPARISON_FILE" || ! -r "$COMPARISON_FILE" ]]; then
+    refuse_scan "baseline-unavailable" "Filtering findings requires a readable baseline: $COMPARISON_FILE" \
+      "\"baseline\":\"$(json_escape "$COMPARISON_FILE")\""
+  fi
+  helpers="$(runtime_helpers_dir)"
+  release_manifest_arguments
+  if ! verified="$(release_generation snapshot-helpers "$helpers" "$TMPDIR_RUN/baseline-helpers" \
+      "$UBS_VERSION" "--only=$ledger_package" "${RELEASE_MANIFEST_ARGS[@]}")"; then
+    refuse_scan "baseline-validator-unavailable" "Could not verify the helpers required to compare the baseline" ""
+  fi
+  if ! python3 -I -S -B - "$verified" "$COMPARISON_FILE" <<'PYBASELINE'
+import sys
+
+sys.path.append(sys.argv[1])
+from ubs_core.findings_merge import _BaselineFilter
+
+try:
+    # Construction consumes every record using the merger's streaming reader
+    # and spill-backed allowance checks, even when there are no current rows.
+    _BaselineFilter(sys.argv[2]).close()
+except ValueError as exc:
+    sys.exit(str(exc))
+PYBASELINE
+  then
+    refuse_scan "invalid-baseline" "Could not compare findings against baseline: $COMPARISON_FILE" \
+      "\"baseline\":\"$(json_escape "$COMPARISON_FILE")\""
+  fi
+}
+
 emit_no_langs_result(){
+  if [[ "$NEW_ONLY" -eq 1 ]]; then validate_empty_diff_baseline; fi
   local rc=3
   # All destinations describe one scan snapshot, including an empty selection.
   local NO_SCAN_TIMESTAMP

@@ -59,10 +59,10 @@ class ReportDeliveryTests(unittest.TestCase):
         path.with_name(path.name + ".before").write_bytes(path.read_bytes())
         return path
 
-    def invoke(self, *args, fmt="json", env=None, cwd=None, language="bash", default_policy=True):
+    def invoke(self, *args, fmt="json", env=None, cwd=None, language="bash", default_policy=True, runner=UBS):
         self.calls += 1
         command = [
-            str(UBS), f"--only={language}", "--ci", f"--format={fmt}",
+            str(runner), f"--only={language}", "--ci", f"--format={fmt}",
             "--no-cache", *(("--no-config", "--ignore-file=/dev/null") if default_policy else ()),
             f"--module-dir={ROOT / 'modules'}", *map(str, args),
         ]
@@ -78,7 +78,7 @@ class ReportDeliveryTests(unittest.TestCase):
         result.stderr = prefix.with_suffix(".stderr").read_text(encoding="utf-8")
         prefix.with_suffix(".receipt.json").write_text(json.dumps({
             "command": command, "cwd": str(directory), "exit_code": result.returncode,
-            "ubs_sha256": hashlib.sha256(UBS.read_bytes()).hexdigest(),
+            "ubs_sha256": hashlib.sha256(runner.read_bytes()).hexdigest(),
             "stdout": str(prefix.with_suffix(".stdout")),
             "stderr": str(prefix.with_suffix(".stderr")),
         }, indent=2) + "\n", encoding="utf-8")
@@ -396,6 +396,82 @@ class ReportDeliveryTests(unittest.TestCase):
                 self.assertEqual(payload["baseline"], str(baseline))
                 self.assertFalse(baseline.exists())
 
+    def test_empty_git_diff_only_validates_the_entire_baseline(self):
+        project = self.unchanged_project("baseline-check")
+        baseline = project / ".ubs-baseline.json"
+        invalid = (
+            ("{bad", "json", "--staged"),
+            ('{"status":"partial","findings":[]}', "sarif", "--diff"),
+            ('[{"fingerprint":"id","severity":"invalid"}]', "text", "--staged"),
+            ('{"findings":[],"scanners":[{"status":"error"}]}', "jsonl", "--diff"),
+        )
+        for contents, fmt, selection in invalid:
+            with self.subTest(format=fmt, selection=selection):
+                baseline.write_text(contents, encoding="utf-8")
+                result = self.invoke("--diff-only", selection, project, fmt=fmt)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(baseline.read_text(encoding="utf-8"), contents)
+                if fmt == "text":
+                    self.assertIn(str(baseline), result.stdout + result.stderr)
+                    self.assertNotIn("No changed files to scan", result.stdout)
+                else:
+                    doc = json.loads(result.stdout)
+                    if fmt == "sarif":
+                        invocation = doc["runs"][0]["invocations"][0]
+                        self.assertFalse(invocation["executionSuccessful"])
+                        doc = invocation["properties"]
+                    self.assertEqual((doc["reason"], doc["exit_code"]), ("invalid-baseline", 2))
+
+        # Legacy fingerprint lists and complete reports are both accepted. The
+        # project default is still corrupt when the explicit baseline wins.
+        alternate = self.work / "large-baseline.json"
+        explicit = self.invoke("--new-only", "--baseline", baseline, "--staged", project)
+        self.assertEqual(explicit.returncode, 2, explicit.stderr)
+        self.assertEqual(json.loads(explicit.stdout)["reason"], "invalid-baseline")
+        summary_only = self.invoke("--comparison", baseline, "--staged", project)
+        self.assertEqual(summary_only.returncode, 0, summary_only.stderr)
+        legacy = [f"known-{index}" for index in range(4100)]
+        alternate.write_text(json.dumps(legacy), encoding="utf-8")
+        valid = self.invoke("--diff-only", "--comparison", alternate, "--staged", project)
+        self.assertEqual(valid.returncode, 0, valid.stderr)
+        self.assertEqual(json.loads(valid.stdout)["totals"]["files"], 0)
+        baseline.write_text('{"status":"ok","findings":[]}', encoding="utf-8")
+        valid = self.invoke("--diff-only", "--staged", project, fmt="text")
+        self.assertEqual(valid.returncode, 0, valid.stderr)
+        self.assertIn("No changed files to scan", valid.stdout + valid.stderr)
+        # Reject conflicting allowances even past the in-memory ledger limit.
+        record = {"fingerprint": "duplicate", "severity": "warning"}
+        alternate.write_text(json.dumps([record, *legacy, dict(record, severity="critical")]), encoding="utf-8")
+        invalid = self.invoke("--baseline", alternate, "--diff-only", "--staged", project)
+        self.assertEqual(invalid.returncode, 2, invalid.stderr)
+        self.assertEqual(json.loads(invalid.stdout)["reason"], "invalid-baseline")
+        self.assertIn("conflicting records", invalid.stderr)
+
+    def test_installed_empty_baseline_check_requires_verified_helpers(self):
+        project = self.unchanged_project("installed-project")
+        (project / ".ubs-baseline.json").write_text("[]", encoding="utf-8")
+        runner = self.work / "installed" / "ubs"
+        runner.parent.mkdir()
+        shutil.copy2(UBS, runner)
+        cache = self.work / "flat-cache"
+        # An empty selection needs only the detection contract and the ledger
+        # parser's package. Missing unrelated language helpers must not block it.
+        (cache / "helpers/ubs_core").mkdir(parents=True)
+        shutil.copy2(ROOT / "modules/contract.json", cache)
+        for name in ("__init__.py", "io.py", "lexer.py", "findings_merge.py"):
+            shutil.copy2(ROOT / "modules/helpers/ubs_core" / name, cache / "helpers/ubs_core")
+        args = ("--diff-only", "--staged", f"--module-dir={cache}", project)
+        valid = self.invoke(*args, runner=runner)
+        self.assertEqual(valid.returncode, 0, valid.stderr)
+        helper = cache / "helpers/ubs_core/findings_merge.py"
+        marker = self.work / "unverified-import"
+        with helper.open("a", encoding="utf-8") as out:
+            out.write(f"\nopen({str(marker)!r}, 'w').close()\n")
+        invalid = self.invoke(*args, runner=runner)
+        self.assertEqual(invalid.returncode, 2, invalid.stderr)
+        self.assertEqual(json.loads(invalid.stdout)["reason"], "baseline-validator-unavailable")
+        self.assertFalse(marker.exists())
+
     def test_diff_only_uses_selected_policy_and_keeps_staged_files_scoped(self):
         project = self.unchanged_project("policy-project")
         outside = self.unchanged_project("caller-project")
@@ -586,7 +662,9 @@ os.execv(real, [real, *args])
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertEqual(log.read_text(encoding="utf-8"), "injected totals failure\n")
                 self.assertEqual(output.read_bytes(), SENTINEL)
-                self.assertEqual(result.stdout, "")
+                records = [json.loads(line) for line in result.stdout.splitlines()]
+                self.assertEqual([(row["type"], row["reason"], row["exit_code"]) for row in records],
+                                 [("error", "report-assembly-failed", 2)])
                 report = json.loads(other.read_bytes())
                 self.assertEqual(report["status"], "ok")
                 self.assertEqual(report["totals"]["critical"], 0 if filtered else 1)

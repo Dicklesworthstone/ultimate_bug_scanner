@@ -252,6 +252,72 @@ def swift_parts(tokens, separators, generics=False):
     return (*result, tuple(tokens[start:]))
 
 
+def swift_parameter_parts(tokens):
+    """Split declarations without interpreting default-value operators as types.
+
+    Angle brackets delimit generic types before the default's ``=``. Within
+    the default they can also be comparisons or shifts; only a balanced type
+    specialization followed by expression punctuation owns an internal comma.
+    """
+    budget = Budget(max(1000, len(tokens) * 16))
+
+    def specialization_end(start):
+        if (not start or tokens[start - 1].kind != 'code'
+                or not re.fullmatch(r'[A-Za-z_]\w*', tokens[start - 1].value)):
+            return None
+        cursor, depth = start + 1, 1
+        while cursor < len(tokens):
+            budget.spend()
+            token = tokens[cursor]
+            # Swift value-generic arguments include integer literals (for
+            # example InlineArray<4, Int>), alongside ordinary type names.
+            if token.kind not in {'code', 'number'}:
+                return None
+            if token.value in {'(', '['}:
+                cursor = swift_close(tokens, cursor)
+            elif token.value == '<':
+                depth += 1
+            elif token.value == '>':
+                depth -= 1
+                if not depth:
+                    following = cursor + 1
+                    while following < len(tokens) and tokens[following].value == '\n':
+                        following += 1
+                    if (following == len(tokens)
+                            or tokens[following].value in {'(', '{', '.', '?', '!', ',', ':', ')', ']', '}'}):
+                        return cursor
+                    return None
+            elif not (token.kind == 'number' or re.fullmatch(r'[A-Za-z_]\w*', token.value)
+                      or token.value in {'.', ',', '?', '!', '&', '->', '@', '~', '\n'}):
+                return None
+            cursor += 1
+        return None
+
+    result, start, cursor, angles, default = [], 0, 0, 0, False
+    while cursor < len(tokens):
+        budget.spend()
+        token = tokens[cursor]
+        if token.kind == 'code':
+            if token.value in {'(', '[', '{'}:
+                cursor = swift_close(tokens, cursor)
+            elif token.value == '<':
+                if default:
+                    close = specialization_end(cursor)
+                    if close is not None:
+                        cursor = close
+                else:
+                    angles += 1
+            elif token.value == '>' and not default:
+                angles = max(0, angles - 1)
+            elif not angles and token.value == '=':
+                default = True
+            elif not angles and token.value == ',':
+                result.append(tuple(tokens[start:cursor]))
+                start, default = cursor + 1, False
+        cursor += 1
+    return (*result, tuple(tokens[start:]))
+
+
 def swift_ungroup(tokens):
     tokens = tuple(token for token in tokens if token.kind != 'code' or token.value != '\n')
     while tokens and tokens[0].value == '(' and swift_close(tokens, 0) == len(tokens) - 1:
@@ -768,11 +834,18 @@ class SwiftParser:
                     raise ValueError('Unsupported Swift function declaration; analysis is incomplete')
                 close = swift_close(tokens, opening)
                 parameters, parameter_attributes = [], []
-                for part in swift_parts(tokens[opening + 1:close], {','}, generics=True):
+                for part in swift_parameter_parts(tokens[opening + 1:close]):
                     part = swift_ungroup(part)
                     if not part:
                         continue
-                    pieces = swift_parts(part, {':'})
+                    # A ternary expression has its own colon. Split the
+                    # declaration at its first assignment before examining
+                    # the label/type separator; retain the whole default.
+                    default = swift_parts(part, {'='})
+                    default_tokens = part[len(default[0]) + 1:] if len(default) > 1 else ()
+                    if len(default) > 1 and not default_tokens:
+                        raise ValueError('Empty Swift parameter default; analysis is incomplete')
+                    pieces = swift_parts(default[0], {':'})
                     if len(pieces) != 2:
                         raise ValueError('Unsupported Swift parameter binding; analysis is incomplete')
                     label_tokens, attribute_end = pieces[0], 0
@@ -789,12 +862,11 @@ class SwiftParser:
                     names = [item.value for item in label_tokens[attribute_end:] if item.kind == 'code']
                     if not 1 <= len(names) <= 2:
                         raise ValueError('Unsupported Swift parameter labels; analysis is incomplete')
-                    default = swift_parts(pieces[1], {'='})
-                    declaration = swift_text(default[0])
+                    declaration = swift_text(pieces[1])
                     self.parameter_type_witnesses[tokens[head].start, len(parameters)] = frozenset(
-                        item.start for item in default[0] if item.kind == 'code' and item.value == 'Request')
+                        item.start for item in pieces[1] if item.kind == 'code' and item.value == 'Request')
                     parameters.append((names[-1], '' if names[0] == '_' else names[0], declaration,
-                                       default[1] if len(default) == 2 else ()))
+                                       default_tokens))
                     parameter_attributes.append(attributes)
                 body_start = close + 1
                 while body_start < len(tokens) and tokens[body_start].value not in {'{', ';'}:

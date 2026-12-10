@@ -318,10 +318,18 @@ def swift_parameter_parts(tokens):
     return (*result, tuple(tokens[start:]))
 
 
-def swift_ungroup(tokens):
-    tokens = tuple(token for token in tokens if token.kind != 'code' or token.value != '\n')
-    while tokens and tokens[0].value == '(' and swift_close(tokens, 0) == len(tokens) - 1:
-        tokens = tokens[1:-1]
+def swift_ungroup(tokens, *, preserve_lines=False):
+    tokens = tuple(tokens) if preserve_lines else tuple(
+        token for token in tokens if token.kind != 'code' or token.value != '\n')
+    while tokens:
+        if preserve_lines and tokens[0].value == '\n':
+            tokens = tokens[1:]
+        elif preserve_lines and tokens[-1].value == '\n':
+            tokens = tokens[:-1]
+        elif tokens[0].value == '(' and swift_close(tokens, 0) == len(tokens) - 1:
+            tokens = tokens[1:-1]
+        else:
+            break
     return tokens
 
 
@@ -980,14 +988,19 @@ class SwiftParser:
                 # Recovery can then mark its effects unknown without skipping
                 # independently analyzable statements after it.
                 try:
-                    arms = self.switch_arms(tokens[opening + 1:close], owner, scope, depth + 1)
+                    layouts = self.switch_variants(tokens[opening + 1:close])
+                    variants = tuple(SwiftStatement('switch', tuple(tokens[start:close + 1]),
+                        self.switch_arms(layout, owner, scope, depth + 1),
+                        extra=(tuple(tokens[start + 1:opening]),)) for layout in layouts)
                 except SwiftUnsupported:
-                    arms = None
-                if arms is None:
+                    variants = None
+                if variants is None:
                     statements.append(SwiftStatement('unsupported', tuple(tokens[start:close + 1])))
+                elif len(variants) == 1:
+                    statements.append(variants[0])
                 else:
-                    statements.append(SwiftStatement('switch', tuple(tokens[start:close + 1]), arms,
-                                                     extra=(tuple(tokens[start + 1:opening]),)))
+                    statements.append(SwiftStatement('conditional-switch',
+                        tuple(tokens[start:close + 1]), variants))
                 cursor = close + 1
                 continue
             if first in {'if', 'guard', 'while', 'for'}:
@@ -1189,6 +1202,112 @@ class SwiftParser:
                 statements.append(SwiftStatement('simple', part))
         return tuple(statements)
 
+    @staticmethod
+    def switch_variants(tokens):
+        """Keep conditionally compiled case layouts separate and ordered.
+
+        A directive that crosses case boundaries cannot belong to either
+        adjacent arm's body. Analyze each possible complete switch instead:
+        concatenating mutually exclusive defaults or fallthrough successors
+        can otherwise invent a cleanup/validation path. Directives wholly
+        within an arm retain the ordinary statement-level handling.
+        """
+        budget = Budget(max(1000, len(tokens) * 32))
+
+        def marker(stream, index):
+            if (stream[index].kind == 'code' and stream[index].value == '#'
+                    and index + 1 < len(stream) and stream[index + 1].kind == 'code'
+                    and stream[index + 1].value in {'if', 'elseif', 'else', 'endif'}):
+                return stream[index + 1].value
+            return ''
+
+        def line_end(stream, index):
+            while index < len(stream) and stream[index].value != '\n':
+                budget.spend()
+                index += 1
+            return index
+
+        def has_label(stream):
+            cursor, previous, condition = 0, '', False
+            while cursor < len(stream):
+                budget.spend()
+                token = stream[cursor]
+                if token.kind == 'code':
+                    if token.value in {'(', '[', '{'}:
+                        if token.value == '{':
+                            condition = False
+                        cursor = swift_close(stream, cursor)
+                    elif (token.value in {'if', 'guard', 'while', 'for'}
+                          and previous not in {'.', '#'}
+                          and token.end - token.start == len(token.value)):
+                        condition = True
+                    elif (token.value in {'case', 'default'} and previous != '.' and not condition
+                          and token.end - token.start == len(token.value)):
+                        return True
+                if token.value != '\n':
+                    previous = stream[cursor].value
+                cursor += 1
+            return False
+
+        def expand(stream, depth=0):
+            if depth > 64:
+                raise AnalysisLimit('Swift conditional switch nesting limit exceeded; analysis is incomplete')
+            layouts, start, cursor = [()], 0, 0
+            while cursor < len(stream):
+                budget.spend()
+                token = stream[cursor]
+                if token.kind == 'code' and token.value in {'(', '[', '{'}:
+                    cursor = swift_close(stream, cursor) + 1
+                    continue
+                directive = marker(stream, cursor)
+                if directive and directive != 'if':
+                    raise ValueError('Swift unmatched conditional directive in switch; analysis is incomplete')
+                if not directive:
+                    cursor += 1
+                    continue
+                opening = cursor
+                branch_start = line_end(stream, cursor + 2)
+                cursor, nested, seen_else, branches = branch_start, 1, False, []
+                while cursor < len(stream):
+                    budget.spend()
+                    token = stream[cursor]
+                    if token.kind == 'code' and token.value in {'(', '[', '{'}:
+                        cursor = swift_close(stream, cursor) + 1
+                        continue
+                    inner = marker(stream, cursor)
+                    if inner == 'if':
+                        nested += 1
+                    elif inner == 'endif':
+                        nested -= 1
+                        if not nested:
+                            branches.append(tuple(stream[branch_start:cursor]))
+                            after = line_end(stream, cursor + 2)
+                            break
+                    elif inner in {'elseif', 'else'} and nested == 1:
+                        if seen_else:
+                            raise ValueError('Swift conditional branch follows else; analysis is incomplete')
+                        branches.append(tuple(stream[branch_start:cursor]))
+                        seen_else = inner == 'else'
+                        branch_start = line_end(stream, cursor + 2)
+                        cursor = branch_start
+                        continue
+                    cursor += 1
+                else:
+                    raise ValueError('Swift unterminated #if directive; analysis is incomplete')
+                if any(has_label(branch) for branch in branches):
+                    if not seen_else:
+                        branches.append(())
+                    choices = tuple(layout for branch in branches for layout in expand(branch, depth + 1))
+                    if len(layouts) * len(choices) > 32:
+                        raise AnalysisLimit('Swift conditional switch layout limit exceeded; analysis is incomplete')
+                    prefix = tuple(stream[start:opening])
+                    layouts = [(*layout, *prefix, *choice) for layout in layouts for choice in choices]
+                    start = after
+                cursor = after
+            return tuple((*layout, *stream[start:]) for layout in layouts)
+
+        return expand(tokens)
+
     def switch_arms(self, tokens, owner, scope, depth):
         """Separate case labels from bodies without consuming nested cases."""
         arms, cursor, has_default = [], 0, False
@@ -1232,14 +1351,21 @@ class SwiftParser:
             elif not swift_ungroup(pattern):
                 raise ValueError('Swift case label has no pattern; analysis is incomplete')
             finish = colon + 1
-            previous = ':'
+            previous, condition = ':', False
             while finish < len(tokens):
                 token = tokens[finish]
                 if token.kind == 'code':
                     if token.value in {'(', '[', '{'}:
+                        if token.value == '{':
+                            condition = False
                         finish = swift_close(tokens, finish)
+                    elif (token.value in {'if', 'guard', 'while', 'for'}
+                          and previous not in {'.', '#'}
+                          and token.end - token.start == len(token.value)):
+                        condition = True
                     elif (token.value in {'case', 'default'}
-                          and previous not in {'if', 'guard', 'while', 'for'}):
+                          and previous != '.' and not condition
+                          and token.end - token.start == len(token.value)):
                         break
                     elif token.value == '@' and tuple(t.value for t in tokens[finish:finish + 3]) == ('@', 'unknown', 'default'):
                         break
@@ -1276,6 +1402,14 @@ class SwiftParser:
                     return None
                 arms.append(replace(arm, body=body))
             return (replace(statement, body=tuple(arms)),)
+        if statement.kind == 'conditional-switch':
+            variants = []
+            for variant in statement.body:
+                body = self.result_body((variant,), prefix)
+                if body is None:
+                    return None
+                variants.extend(body)
+            return (replace(statement, body=tuple(variants)),)
         if statement.kind == 'if' and statement.alternate:
             body = self.result_body(statement.body, prefix)
             alternate = self.result_body(statement.alternate, prefix)
@@ -5138,7 +5272,10 @@ class SwiftEngine:
                 if is_defer(statement):
                     continue
                 assignment = self.parser.assignment(tokens) if kind == 'simple' else None
-                value = swift_ungroup(assignment[2] if assignment else tokens) if kind in {'simple', 'return'} else ()
+                # Branch expressions are reparsed as statements. Their #if
+                # conditions end at newlines, including within parentheses.
+                value = swift_ungroup(assignment[2] if assignment else tokens,
+                                      preserve_lines=True) if kind in {'simple', 'return'} else ()
                 if value and value[0].value in {'switch', 'if'}:
                     prefix = ()
                     if assignment:
@@ -5160,6 +5297,11 @@ class SwiftEngine:
                                    for arm in statement.extra]
                     targets = tuple(arm_entries) if statement.body else (*arm_entries, following)
                     following = node('branch', targets=targets)
+                    continue
+                if kind == 'conditional-switch':
+                    entries = tuple(block((variant,), following, before, break_to, continue_to,
+                                          exit_target, fallthrough_to) for variant in statement.body)
+                    following = node('branch', targets=entries)
                     continue
                 if kind == 'if':
                     yes_scope = optional_scope(tokens, local)

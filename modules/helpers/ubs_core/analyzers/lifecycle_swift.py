@@ -18,7 +18,7 @@ from ubs_core.registry import Analyzer, RunContext, register
 from ubs_core.taint_flow import AnalysisLimit, Budget
 from ubs_core.analyzers.taint_swift_traversal import (
     SwiftFunction, SwiftLexer, SwiftParser, SwiftStatement,
-    swift_close, swift_parts, swift_text, swift_ungroup,
+    swift_close, swift_parts, swift_statement_tokens, swift_text, swift_ungroup,
 )
 
 SKIP_DIRS = {".git", ".hg", ".svn", "build", "DerivedData", ".swiftpm", ".idea", "node_modules"}
@@ -199,61 +199,34 @@ class LifecycleParser(SwiftParser):
         self.limitations = []
         super().__init__(text)
 
-    def switch(self, part, owner, scope, depth):
-        opening = next((i for i, token in enumerate(part) if token.value == '{'), -1)
-        if opening < 0 or swift_close(part, opening) != len(part) - 1:
-            raise ValueError('Swift lifecycle malformed switch; analysis is incomplete')
-        cursor, limit, arms, exhaustive = opening + 1, len(part) - 1, [], False
-        while cursor < limit:
-            while cursor < limit and part[cursor].value == '\n':
-                cursor += 1
-            if cursor == limit:
-                break
-            if tuple(t.value for t in part[cursor:cursor + 2]) == ('@', 'unknown'):
-                cursor += 2
-                if cursor == limit or part[cursor].value != 'default':
-                    raise ValueError('Swift lifecycle switch attribute needs analysis; analysis is incomplete')
-            kind = part[cursor].value
-            if kind not in {'case', 'default'}:
-                raise ValueError('Swift lifecycle malformed switch arm; analysis is incomplete')
-            end = cursor + 1
-            while end < limit and part[end].value != ':':
-                if part[end].kind == 'code' and part[end].value in {'where', '[', '{', '=', 'is', 'as'}:
-                    self.limitations.append((part[end].start,
+    def switch(self, statement):
+        """Adapt shared case boundaries without interpreting the syntax twice.
+
+        Member names such as ``FileManager.default`` and ``if case`` tests
+        belong to an arm's body. The shared parser already distinguishes them
+        from labels and recursively adapts nested lifecycle statements.
+        """
+        arms, exhaustive = [], False
+        for arm in statement.body:
+            pattern = arm.tokens
+            for token in pattern:
+                if token.kind == 'code' and token.value in {'where', '[', '{', '=', 'is', 'as'}:
+                    self.limitations.append((token.start,
                         'switch pattern matching is approximated; every case remains reachable'))
-                if part[end].kind == 'code' and part[end].value in {'(', '[', '{'}:
-                    end = swift_close(part, end)
-                end += 1
-            pattern = tuple(part[cursor + 1:end])
-            if end == limit or (kind == 'default' and end != cursor + 1):
-                raise ValueError('Swift lifecycle malformed switch label; analysis is incomplete')
-            exhaustive |= kind == 'default'
-            start = end + 1
-            end = start
-            while end < limit:
-                token = part[end]
-                if token.kind == 'code' and token.value in {'case', 'default', '@'}:
-                    break
-                if token.kind == 'code' and token.value in {'(', '[', '{'}:
-                    end = swift_close(part, end)
-                end += 1
-            body_tokens = part[start:end]
+            exhaustive |= arm.kind == 'default'
+            body_tokens = tuple(swift_statement_tokens(arm.body))
             if any(t.kind == 'code' and t.value == 'fallthrough' for t in body_tokens):
-                self.limitations.append((part[start].start,
+                self.limitations.append((body_tokens[0].start,
                     'switch fallthrough may bypass cleanup; resource obligations are retained'))
             for index, token in enumerate(body_tokens[:-1]):
                 if token.kind == 'code' and token.value == 'break' and body_tokens[index + 1].value not in {'\n', ';', '}'}:
                     self.limitations.append((token.start,
                         'labeled break may bypass cleanup; resource obligations are retained'))
-            body = self.block(body_tokens, owner, scope, depth=depth + 1)
-            arms.append(SwiftStatement('case', pattern, body))
-            cursor = end
-        if not arms:
-            raise ValueError('Swift lifecycle empty switch; analysis is incomplete')
+            arms.append(SwiftStatement('case', pattern, arm.body))
         if not exhaustive:
             # Without a type checker, enum exhaustiveness is not established.
             arms.append(SwiftStatement('case', (), ()))
-        return SwiftStatement('switch', part[1:opening], extra=tuple(arms))
+        return SwiftStatement('switch', statement.extra[0], extra=tuple(arms))
 
     def block(self, tokens, owner, scope, declarations=False, depth=0):
         if declarations and owner:
@@ -279,10 +252,12 @@ class LifecycleParser(SwiftParser):
                     part = part[1:]
                 statement = replace(statement, tokens=part)
             first = part[0].value
-            if statement.kind in {'unsupported', 'switch'} and first == 'switch':
-                # The shared parser's taint CFG stores cases in a different
-                # layout. Preserve the lifecycle adapter's own arm schema.
-                statement = self.switch(part, owner, scope, depth)
+            if statement.kind == 'switch':
+                statement = self.switch(statement)
+            elif statement.kind == 'conditional-switch':
+                # Compile-time alternatives select a complete ordered switch;
+                # cleanup from different configurations cannot be combined.
+                statement = replace(statement, body=tuple(self.switch(variant) for variant in statement.body))
             elif statement.kind == 'repeat':
                 # Taint support does not establish resource cleanup on every
                 # repeat path. Retain the existing opaque-flow diagnostics and
@@ -969,6 +944,80 @@ class LifecycleEngine:
                 self.release_calls(statement.tokens, state, environment, exceptions)
                 self.acquire(statement, statement.tokens, '<discarded>', state, environment)
 
+    @staticmethod
+    def pattern_bindings(tokens):
+        """Keep payload bindings separate from enum names, labels and types."""
+        names, binding = {}, False
+        for index, token in enumerate(tokens):
+            if token.kind != 'code':
+                continue
+            if token.value in {'let', 'var'}:
+                binding = True
+                continue
+            if token.value in {'where', 'is', 'as'}:
+                binding = False
+                continue
+            previous = tokens[index - 1].value if index else ''
+            following = tokens[index + 1].value if index + 1 < len(tokens) else ''
+            if (binding and re.fullmatch(IDENT, token.value)
+                    and token.value not in {'_', 'true', 'false', 'nil'}
+                    and previous != '.' and following not in {'(', ':', '.'}):
+                names[token.value] = token
+        return tuple(names.values())
+
+    def condition_paths(self, tokens, initial, environment):
+        """Evaluate comma conditions in order with success-only local bindings.
+
+        A failed earlier condition skips all later expressions. Pattern-bound
+        names must also shadow outer resources before a following condition or
+        the body calls a cleanup method on them.
+        """
+        state, names = initial.copy(), dict(environment)
+        failed, exceptions = [], []
+        for part in swift_parts(swift_ungroup(tokens), {','}):
+            self.budget.spend()
+            part = swift_ungroup(part)
+            if not part:
+                raise ValueError('Swift lifecycle empty condition; analysis is incomplete')
+            expression, bound, alias = part, (), False
+            if part[0].value == 'case':
+                pieces = swift_parts(part[1:], {'='})
+                if len(pieces) != 2 or not all(swift_ungroup(piece) for piece in pieces):
+                    raise ValueError('Swift lifecycle malformed conditional pattern; analysis is incomplete')
+                pattern, expression = pieces
+                bound = self.pattern_bindings(pattern)
+                # A direct binding copies the subject. Payload projections
+                # require an object model and cannot discharge that subject.
+                alias = (len(pattern) == 2 and pattern[0].value in {'let', 'var'}
+                         and len(bound) == 1)
+            elif part[0].value in {'let', 'var'}:
+                assignment = self.parser.assignment(part)
+                if assignment and assignment[0] and assignment[-1]:
+                    bound, expression, alias = (assignment[1][0],), assignment[2], True
+                elif len(part) == 2 and re.fullmatch(IDENT, part[1].value):
+                    bound, expression, alias = (part[1],), (part[1],), True
+                else:
+                    raise ValueError('Swift lifecycle optional binding needs analysis; analysis is incomplete')
+            self.release_calls(expression, state, names, exceptions)
+            literal = swift_text(part)
+            irrefutable = part[0].value == 'case' and alias
+            if literal != 'true' and not irrefutable:
+                failed.append((state.copy(), dict(environment)))
+            if literal in {'false', 'nil'}:
+                return [], failed, exceptions
+            value = self.value(expression, state, names) if alias else ()
+            uncertain = alias and self.value_uncertain(expression, state, names)
+            constant = self.constant(expression, state, names) if alias else None
+            for token in bound:
+                key = ('condition', token.start, token.value)
+                names[token.value] = key
+                state.set_value(key, value, uncertain)
+                if constant is not None:
+                    state.constants[key] = constant
+                else:
+                    state.constants.pop(key, None)
+        return [(state, names)], failed, exceptions
+
     def block(self, statements, initial, environment, depth=0):
         if depth > 64:
             raise AnalysisLimit('Swift lifecycle scope limit exceeded; analysis is incomplete')
@@ -989,45 +1038,40 @@ class LifecycleEngine:
                 if kind == 'defer':
                     next_paths.append((state, names, (*deferred, (statement.body, dict(names))), ''))
                     continue
+                if kind == 'conditional-switch':
+                    for variant in statement.body:
+                        for child, outcome in self.block((variant,), state, names, depth + 1):
+                            next_paths.append((child, dict(names), deferred, outcome))
+                    continue
                 if kind == 'switch':
                     exceptions = []
                     self.release_calls(statement.tokens, state, names, exceptions)
                     next_paths.extend((exceptional, dict(names), deferred, 'throw') for exceptional in exceptions)
                     for arm in statement.extra:
                         arm_state, arm_names = state.copy(), dict(names)
-                        binding_pattern = False
-                        for index, token in enumerate(arm.tokens):
-                            if token.kind == 'code' and token.value in {'let', 'var'}:
-                                binding_pattern = True
-                                continue
-                            if (binding_pattern and token.kind == 'code' and re.fullmatch(IDENT, token.value)
-                                    and token.value not in {'where', 'is', 'as', 'true', 'false', 'nil', '_'}
-                                    and (not index or arm.tokens[index - 1].value != '.')):
-                                bound_name = token.value
-                                key = ('case', statement.tokens[0].start, bound_name)
-                                arm_names[bound_name] = key
-                                arm_state.set_value(key, ())
-                                arm_state.constants.pop(key, None)
+                        for token in self.pattern_bindings(arm.tokens):
+                            bound_name = token.value
+                            key = ('case', token.start, bound_name)
+                            arm_names[bound_name] = key
+                            arm_state.set_value(key, ())
+                            arm_state.constants.pop(key, None)
                         for child, outcome in self.block(arm.body, arm_state, arm_names, depth + 1):
                             next_paths.append((child, dict(names), deferred, '' if outcome == 'break' else outcome))
                     continue
                 if kind in {'if', 'guard'}:
-                    exceptions = []
-                    self.release_calls(statement.tokens, state, names, exceptions)
+                    positive, negative, exceptions = self.condition_paths(statement.tokens, state, names)
                     next_paths.extend((exceptional, dict(names), deferred, 'throw') for exceptional in exceptions)
-                    arms = (statement.body, statement.alternate)
-                    literal = swift_text(swift_ungroup(statement.tokens))
-                    if literal in {'true', 'false'}:
-                        branch = (literal == 'true') != (kind == 'guard')
-                        arms = (statement.body if branch else statement.alternate,)
-                    for arm in arms:
-                        for child, outcome in self.block(arm, state, names, depth + 1):
-                            if kind == 'guard' and arm is statement.body and not outcome:
-                                self.limited(statement.tokens[0].start,
-                                    'guard exit is opaque; cleanup before an unknown terminator is not assumed')
-                                self.leaked.update(child.active)
-                                outcome = 'return'
-                            next_paths.append((child, dict(names), deferred, outcome))
+                    for truth, branches in ((True, positive), (False, negative)):
+                        arm = statement.body if truth != (kind == 'guard') else statement.alternate
+                        for branch, branch_names in branches:
+                            for child, outcome in self.block(arm, branch, branch_names, depth + 1):
+                                if kind == 'guard' and not truth and not outcome:
+                                    self.limited(statement.tokens[0].start,
+                                        'guard exit is opaque; cleanup before an unknown terminator is not assumed')
+                                    self.leaked.update(child.active)
+                                    outcome = 'return'
+                                following_names = branch_names if kind == 'guard' and truth else names
+                                next_paths.append((child, dict(following_names), deferred, outcome))
                     continue
                 if kind == 'do':
                     for child, outcome in self.block(statement.body, state, names, depth + 1):

@@ -290,14 +290,20 @@ class Adapters(unittest.TestCase):
         env = dict(os.environ, UBS_KEEP_TEMP="1", UBS_NO_CACHE="1",
                    UBS_NO_AUTO_UPDATE="1", UBS_ENABLE_AUTO_UPDATE="0",
                    PYTHONDONTWRITEBYTECODE="1", NO_COLOR="1")
-        for scenario in ("unsafe", "clean", "compiled-helper-refused"):
+        for scenario in ("unsafe", "clean", "compiled-helper-failed"):
             self.file.write_text('package sample\nimport "os"\nfunc run() {\n'
                                  + ('db.Query("SELECT 1")' if scenario == "clean"
                                     else 'db.Query(os.Getenv("QUERY"))') + '\n}\n')
-            kept = {9, 17} if scenario == "compiled-helper-refused" else {9}
+            kept = {9, 17} if scenario == "compiled-helper-failed" else {9}
             skip = "--skip=" + ",".join(str(n) for n in range(1, 23) if n not in kept)
             expected = [] if scenario == "clean" else [("go.taint.sql", "main.go", 4)]
-            partial = scenario == "compiled-helper-refused"
+            partial = scenario == "compiled-helper-failed"
+            case_env = dict(env)
+            if partial:
+                # Retention now runs the helper with go run -work. Cause a
+                # real compiler failure, as the syscall-audit fixture does.
+                case_env.update(GOROOT=str(self.root / "missing-go-toolchain"),
+                                GOTOOLCHAIN="local")
             for direct in (True, False):
                 for output_format in ("json", "sarif"):
                     with self.subTest(scenario=scenario, direct=direct, format=output_format):
@@ -306,7 +312,7 @@ class Adapters(unittest.TestCase):
                             f"--module-dir={REPO / 'modules'}"]
                         command += ["--ci", "--fail-on-warning", skip,
                                     f"--format={output_format}", str(self.file)]
-                        result = subprocess.run(command, cwd=self.root, env=env,
+                        result = subprocess.run(command, cwd=self.root, env=case_env,
                                                 capture_output=True, text=True, timeout=60)
                         label = f"{scenario}-{'module' if direct else 'runner'}-{output_format}"
                         (self.root / (label + ".stdout")).write_text(result.stdout)
@@ -334,7 +340,10 @@ class Adapters(unittest.TestCase):
                             self.assertEqual(unsuccessful, partial, context)
                         self.assertEqual(actual, expected, context)
                         if partial:
-                            self.assertIn("cannot retain compiler scratch", result.stdout + result.stderr,
+                            self.assertIn("Go lifecycle helper exited", result.stdout + result.stderr,
+                                          context)
+                            self.assertIn(str(self.root / "missing-go-toolchain"),
+                                          result.stdout + result.stderr,
                                           context)
 
     def test_package_patterns_are_argv_not_shell_code(self) -> None:

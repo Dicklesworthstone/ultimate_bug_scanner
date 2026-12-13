@@ -993,7 +993,169 @@ SHORT_CIRCUIT_CANCELLATION_CASES = tuple(
     )
 )
 BROAD_CANCELLATION_CASES += SHORT_CIRCUIT_CANCELLATION_CASES
-CASES = NULL_CASES + COROUTINE_CASES + BROAD_CANCELLATION_CASES
+WAIT_CANCELLATION_CASES = (
+    Case("wait_job_join_swallowed", '''
+        import kotlinx.coroutines.Job
+        suspend fun waitFor(worker: Job) {
+            try { worker.join() }
+            catch (problem: Exception) { println(problem.message) } // expect-finding
+        }''', CANCELLATION),
+    Case("wait_imported_deferred_value_alias", '''
+        import kotlinx.coroutines.Deferred as Pending
+        suspend fun load(result: Pending<String>) {
+            val first = result
+            val snapshot = (first)
+            try { println(snapshot.await()) }
+            catch (problem: Throwable) { println(problem.message) } // expect-finding
+        }''', CANCELLATION),
+    Case("wait_nullable_job_parameter", '''
+        suspend fun waitFor(worker: kotlinx.coroutines.Job?) {
+            try { worker?.join() }
+            catch (problem: RuntimeException) { println(problem.message) } // expect-finding
+        }''', CANCELLATION),
+    Case("wait_deferred_type_alias", '''
+        import kotlinx.coroutines.*
+        typealias Pending = Deferred<String>
+        suspend fun load(result: Pending) {
+            try { result.await() }
+            catch (problem: Exception) { println(problem.message) } // expect-finding
+        }''', CANCELLATION),
+    Case("wait_deferred_inherits_join", '''
+        import kotlinx.coroutines.*
+        suspend fun load(result: CompletableDeferred<Int>) {
+            try { result.join() }
+            catch (problem: Exception) { println(problem.message) } // expect-finding
+        }''', CANCELLATION),
+    Case("wait_cancel_and_join_alias", '''
+        import kotlinx.coroutines.Job
+        import kotlinx.coroutines.cancelAndJoin as stop
+        suspend fun finish(worker: Job) {
+            try { worker.stop() }
+            catch (problem: Exception) { println(problem.message) } // expect-finding
+        }''', CANCELLATION),
+    Case("wait_inferred_async", '''
+        import kotlinx.coroutines.*
+        suspend fun load(scope: CoroutineScope) {
+            val item = scope.async { 42 }
+            try { println(item.await()) }
+            catch (problem: Exception) { println(problem.message) } // expect-finding
+        }''', CANCELLATION),
+    Case("wait_inferred_child_launch", '''
+        import kotlinx.coroutines.*
+        suspend fun load() = coroutineScope {
+            val worker = launch(Dispatchers.Default) { println(42) }
+            try { worker.join() }
+            catch (problem: Exception) { println(problem.message) } // expect-finding
+        }''', CANCELLATION),
+    Case("wait_same_name_snapshot", '''
+        import kotlinx.coroutines.Job
+        suspend fun load(worker: Job) {
+            val worker = worker
+            try { worker.join() }
+            catch (problem: Exception) { println(problem.message) } // expect-finding
+        }''', CANCELLATION),
+    Case("wait_direct_builder_result", '''
+        import kotlinx.coroutines.*
+        suspend fun load(scope: CoroutineScope) {
+            try { scope.async { 42 }.await() }
+            catch (problem: Exception) { println(problem.message) } // expect-finding
+        }''', CANCELLATION),
+    Case("wait_known_null_local", '''
+        import kotlinx.coroutines.Job
+        suspend fun load() {
+            val worker: Job? = null
+            try { worker?.join() }
+            catch (problem: Exception) { println(problem.message) }
+        }'''),
+    Case("wait_takes_only_direct_builder_result", '''
+        import kotlinx.coroutines.*
+        class Group { fun await() = 42 }
+        fun wrap(work: Deferred<Int>) = Group()
+        suspend fun load(scope: CoroutineScope) {
+            try { wrap(scope.async { 42 }).await() }
+            catch (problem: Exception) { println(problem.message) }
+        }'''),
+    Case("wait_guarded_rethrow", '''
+        import kotlinx.coroutines.*
+        suspend fun load(result: Deferred<Int>) {
+            try { result.await() }
+            catch (problem: Exception) {
+                if (problem is CancellationException) throw problem
+                println(problem.message)
+            }
+        }'''),
+    Case("wait_earlier_typed_handler", '''
+        import kotlinx.coroutines.*
+        suspend fun finish(worker: Job) {
+            try { worker.cancelAndJoin() }
+            catch (problem: CancellationException) { throw problem }
+            catch (problem: Exception) { println(problem.message) }
+        }'''),
+    Case("wait_first_handler_owns_single_finding", '''
+        import kotlinx.coroutines.*
+        suspend fun finish(worker: Job, result: Deferred<Int>) {
+            try { worker.join(); result.await() }
+            catch (problem: Exception) { println(problem.message) } // expect-finding
+            catch (problem: Throwable) { println(problem.message) }
+        }''', CANCELLATION),
+    Case("wait_does_not_conflate_cancel_and_inspection", '''
+        import kotlinx.coroutines.Job
+        suspend fun finish(worker: Job) {
+            try { worker.cancel(); println(worker.isCompleted) }
+            catch (problem: Exception) { println(problem.message) }
+        }'''),
+    Case("wait_unrelated_shadow_class", '''
+        import kotlinx.coroutines.*
+        class Deferred<T> { fun await() = 42 }
+        suspend fun load(result: Deferred<Int>) {
+            try { result.await() }
+            catch (problem: Exception) { println(problem.message) }
+        }'''),
+    Case("wait_shadowed_local_receiver", '''
+        import kotlinx.coroutines.Job
+        class Group { fun join() = 42 }
+        suspend fun finish(worker: Job) {
+            try { val worker = Group(); worker.join() }
+            catch (problem: Exception) { println(problem.message) }
+        }'''),
+    Case("wait_nested_property_not_local_receiver", '''
+        import kotlinx.coroutines.Job
+        class Group { fun join() = 42 }
+        class Holder(val worker: Group)
+        suspend fun finish(worker: Job, holder: Holder) {
+            try { holder.worker.join() }
+            catch (problem: Exception) { println(problem.message) }
+        }'''),
+    Case("wait_extension_not_native_member", '''
+        import kotlinx.coroutines.Job
+        fun Job.await() = 42
+        fun Job.join(count: Int) = count
+        fun Job.cancelAndJoin() = 0
+        suspend fun finish(worker: Job) {
+            try { worker.await(); worker.join(1); worker.cancelAndJoin() }
+            catch (problem: Exception) { println(problem.message) }
+        }'''),
+    Case("wait_shadowed_async_builder", '''
+        import kotlinx.coroutines.*
+        class Group { fun await() = 42 }
+        class Worker { fun async(block: () -> Int): Group = Group() }
+        suspend fun finish(scope: Worker) {
+            val group = scope.async { 42 }
+            try { group.await() }
+            catch (problem: Exception) { println(problem.message) }
+        }'''),
+    Case("wait_deferred_callback_and_unreachable_call", '''
+        import kotlinx.coroutines.Job
+        suspend fun finish(worker: Job) {
+            try {
+                val later: suspend () -> Unit = { worker.join() }
+                if (false) worker.join()
+                println(later)
+            }
+            catch (problem: Exception) { println(problem.message) }
+        }'''),
+)
+CASES = NULL_CASES + COROUTINE_CASES + BROAD_CANCELLATION_CASES + WAIT_CANCELLATION_CASES
 BY_NAME = {case.name: case for case in CASES}
 
 
@@ -1110,6 +1272,20 @@ class KotlinNativeAnalyzerTests(LoggedKotlinCase):
     def test_broad_handlers_with_selected_cancellation_sources(self):
         self.check_cases(BROAD_CANCELLATION_CASES)
 
+    def test_cancellation_during_job_and_deferred_waits(self):
+        self.check_cases(WAIT_CANCELLATION_CASES)
+
+    def test_wait_receiver_alias_budget_is_explicit(self):
+        from ubs_core.analyzers.coroutines_kotlin import scan_text
+        from ubs_core.taint_flow import AnalysisLimit
+
+        aliases = "".join(f"    val item{i + 1} = item{i}\n" for i in range(40))
+        case = Case("wait_alias_depth", "import kotlinx.coroutines.Job\nsuspend fun poll(item0: Job) {\n"
+                    + aliases + "    try { item40.join() } catch (problem: Exception) { println(problem) }\n}")
+        self.fixture(case)
+        with self.assertRaisesRegex(AnalysisLimit, "wait receiver alias depth exceeded; analysis is incomplete"):
+            scan_text(case.source)
+
     def test_selected_broad_handler_flow_limits_are_explicit(self):
         bodies = {
             "selected_when": 'when (stop) { true -> delay(1); false -> println("no") }',
@@ -1215,7 +1391,9 @@ class KotlinNativeCliTests(LoggedKotlinCase):
                  "broad_cancellation_type_guard_rethrows", "broad_earlier_typed_handler_propagates",
                  "broad_sync_failure_inside_suspend_stays_clean",
                  "broad_false_and_skips_condition_source", "broad_true_or_skips_condition_source",
-                 "broad_true_and_evaluates_condition_source")
+                 "broad_true_and_evaluates_condition_source",
+                 "wait_job_join_swallowed", "wait_imported_deferred_value_alias",
+                 "wait_guarded_rethrow", "wait_unrelated_shadow_class")
         for name in names:
             case = BY_NAME[name]
             for meta in (False, True):

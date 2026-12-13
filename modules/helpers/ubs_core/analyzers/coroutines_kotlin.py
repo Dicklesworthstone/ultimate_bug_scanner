@@ -7,8 +7,8 @@ ordinary nested functions and deferred lambdas do not inherit them. An explicit
 IO dispatcher is inherited by structured children, but not GlobalScope children.
 
 Selected CancellationException handlers and broad handlers protecting a known
-delay/yield/awaitCancellation call or an explicit CancellationException throw
-carry cancellation obligations. The first
+delay/yield/awaitCancellation call, Job/Deferred wait or explicit cancellation
+throw carry cancellation obligations. The first
 matching catch owns the cancellation path; type tests on the original exception
 can prove a branch rethrows it. Branches preserve separate rethrow/ownership
 outcomes, and aliases refer to lexical bindings rather than variable spellings.
@@ -47,6 +47,8 @@ CANCELLATION_BASE_NAMES = frozenset({"Throwable", "Exception", "RuntimeException
 CANCELLATION_BASE_TYPES = frozenset(package + name for package in ("kotlin.", "java.lang.")
                                   for name in CANCELLATION_BASE_NAMES)
 CANCELLABLE_CALLS = frozenset({"delay", "yield", "awaitCancellation"})
+DEFERRED_TYPES = frozenset({COROUTINES + "Deferred", COROUTINES + "CompletableDeferred"})
+JOB_TYPES = DEFERRED_TYPES | {COROUTINES + "Job", COROUTINES + "CompletableJob"}
 BUILDERS = frozenset({"launch", "async", "withContext", "coroutineScope", "supervisorScope", "runBlocking"})
 JOB_IDENTITY_CALLS = frozenset({"kotlin.checkNotNull", "kotlin.requireNotNull"})
 JOB_DISCARD_CALLS = frozenset({"kotlin.io.print", "kotlin.io.println"})
@@ -380,7 +382,10 @@ class KotlinCoroutines:
         if parts[0] in {"java", "kotlin", "kotlinx"} and len(parts) > 1:
             return name
         known = {
-            "kotlinx.coroutines": BUILDERS | CANCELLABLE_CALLS | {"CoroutineScope", "CancellationException", "GlobalScope", "Dispatchers", "Job", "NonCancellable", "cancelAndJoin"},
+            "kotlinx.coroutines": BUILDERS | CANCELLABLE_CALLS | {
+                "CoroutineScope", "CancellationException", "GlobalScope", "Dispatchers", "NonCancellable",
+                "Job", "CompletableJob", "Deferred", "CompletableDeferred", "cancelAndJoin",
+            },
             "kotlin": CANCELLATION_BASE_NAMES | {"checkNotNull", "requireNotNull"},
             "kotlin.io": {"print", "println"},
             "java.util.concurrent": {"CancellationException"},
@@ -400,10 +405,15 @@ class KotlinCoroutines:
             return defaults[name]
         return ""
 
-    def cancellation_type(self, name: str, position: int, depth: int = 0) -> str:
-        """Resolve exact exception identities, including local type aliases."""
+    def cancellation_type(self, name: str, position: int, depth: int = 0, *, receiver: bool = False) -> str:
+        """Resolve exception and wait receiver identities, including local type aliases."""
         if depth > 24:
             raise AnalysisLimit("Kotlin cancellation type alias depth exceeded; analysis is incomplete")
+        if receiver:
+            # The result type argument does not affect Deferred.await or Job.join.
+            name = name.removesuffix("?")
+            if name.endswith(">"):
+                name = name.partition("<")[0]
         root = name.split(".", 1)[0]
         candidates = [binding for binding in self.bindings.get(root, ())
                       if binding.low <= position < binding.high
@@ -415,7 +425,7 @@ class KotlinCoroutines:
                 and name == root and self.value(binding.declaration + 1) == "="):
             start = binding.declaration + 2
             end = self.simple_end(start, binding.high)
-            return self.cancellation_type(self.path(start, end), binding.declaration, depth + 1)
+            return self.cancellation_type(self.path(start, end), binding.declaration, depth + 1, receiver=receiver)
         # Kotlin has separate value and type namespaces. A local value or
         # function named Exception does not change a catch type annotation.
         return "" if binding is not None else self.imported_name(name)
@@ -812,9 +822,70 @@ class KotlinCoroutines:
             previous = parameters - 2
         return None, ()
 
+    def built_job_type(self, closing: int, start: int | None = None) -> str:
+        call = self.lambda_calls.get(self.reverse.get(closing, -1))
+        if call is None or (start is not None and call.start != start) or self.value(call.start - 1) in {".", "?."}:
+            return ""
+        kind = self.builder(call, self.context(call.start).receiver)
+        if kind == "async":
+            return COROUTINES + "Deferred"
+        if kind == "launch":
+            return COROUTINES + "Job"
+        return ""
+
+    def wait_receiver(self, position: int) -> str:
+        """Follow a typed binding or a chain of immutable job snapshots.
+
+        Use the declared type when present. Otherwise require the entire
+        initializer to be an alias or a verified coroutine builder. A nested
+        call, chained conversion or similarly named property is not proof.
+        """
+        if self.value(position) == "}":
+            return self.built_job_type(position)
+        if not self.identifier(position) or self.value(position - 1) in {".", "?."}:
+            return ""
+        lookup = position
+        for _ in range(32):
+            self.spend()
+            binding = self.binding(self.value(position), lookup)
+            if binding is None:
+                return ""
+            declaration = binding.declaration
+            if self.value(declaration + 1) == ":":
+                if binding.low == declaration and self.value(declaration - 1) == "val":
+                    end = self.simple_end(declaration, binding.high)
+                    if self.value(end - 2) == "=" and self.value(end - 1) == "null":
+                        return ""
+                return self.cancellation_type(binding.type_name, declaration, receiver=True)
+            if self.value(declaration - 1) != "val" or self.value(declaration + 1) != "=":
+                return ""
+            low = declaration + 2
+            high = self.simple_end(low, binding.high)
+            while self.value(low) == "(" and self.pairs.get(low) == high - 1:
+                self.spend()
+                low, high = low + 1, high - 1
+            if low + 1 == high and self.identifier(low):
+                position = low
+                # The new local is not visible in its own initializer.
+                lookup = declaration - 1 if binding.low == declaration else low
+                continue
+            return self.built_job_type(high - 1, low)
+        raise AnalysisLimit("Kotlin wait receiver alias depth exceeded; analysis is incomplete")
+
+    def cancellable_wait(self, call: Call) -> bool:
+        if (call.arguments is None or call.block is not None or self.pairs[call.arguments] != call.arguments + 1
+                or self.value(call.name - 1) not in {".", "?."}):
+            return False
+        method = self.value(call.name)
+        if method not in {"join", "await"} and self.canonical(method, call.name) != COROUTINES + "cancelAndJoin":
+            return False
+        return self.wait_receiver(call.name - 2) in (DEFERRED_TYPES if method == "await" else JOB_TYPES)
+
     def cancellable_call(self, call: Call) -> bool:
         if call.arguments is None:
             return False
+        if self.cancellable_wait(call):
+            return True
         name = self.canonical(self.path(call.start, call.name + 1), call.start)
         if name in CANCELLATION_TYPES:
             start, end = call.start, call.end

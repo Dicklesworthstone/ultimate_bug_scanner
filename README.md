@@ -9,7 +9,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT%2BOpenAI%2FAnthropic%20Rider-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
-[![Version](https://img.shields.io/badge/version-5.5.266-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
+[![Version](https://img.shields.io/badge/version-5.5.267-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
 
 <div align="center">
 
@@ -2167,6 +2167,29 @@ Unknown adapter arguments, accessors, unproved descriptor enumeration and target
 write contracts remain explicit incomplete-analysis boundaries. Such reports
 retain earlier findings and may conservatively retain taint; they do not certify
 custom property protocols or reflective calls as safe.
+
+### JavaScript Map callbacks
+
+Native `Map.forEach` callbacks participate in taint and heap analysis. The
+scanner passes the current value, primitive key and original Map to each
+selected synchronous callback in insertion order:
+
+```javascript
+const values = new Map([["html", req.query.html]]);
+const response = { html: "safe" };
+values.forEach(value => { response.html = value; });
+res.send(response.html); // The callback's write reaches this output.
+```
+
+Callbacks preserve shallow object aliases, captured writes, selected `thisArg`
+receivers and changes to existing values before later visits. Empty Maps do
+not execute callbacks; invalid callbacks throw, and thrown callbacks retain
+earlier effects. Callback return values do not become the method's result.
+
+Adding or removing entries during traversal, unknown insertion order, opaque
+callbacks and asynchronous callbacks remain explicit incomplete-analysis
+boundaries. Known findings survive those limits. Map iterator methods and
+custom iteration protocols remain outside this bounded callback model.
 
 ### JavaScript array concatenation
 

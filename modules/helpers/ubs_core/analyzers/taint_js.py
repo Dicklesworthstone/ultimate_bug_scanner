@@ -46,7 +46,8 @@ _METHOD_LOOKUP_CONTRACT = ('method-lookup-contract',)
 _OBJECT_READ_CONTRACT = ('object-read-contract',)
 _HEAP_CONTRACTS = {_ARRAY_WRITE_CONTRACT, _METHOD_LOOKUP_CONTRACT, _OBJECT_READ_CONTRACT}
 _MAP_DATA = ('map-data',)
-_HEAP_METADATA = {*_HEAP_CONTRACTS, _MAP_DATA}
+_MAP_ITERATING = ('map-iteration',)
+_HEAP_METADATA = {*_HEAP_CONTRACTS, _MAP_DATA, _MAP_ITERATING}
 _OPAQUE_CALLABLE = ('builtin', 'opaque-callable')
 _ARRAY_FROM = ('builtin', 'Array.from')
 _ARRAY_AT = ('builtin', 'Array.prototype.at')
@@ -54,7 +55,7 @@ _ARRAY_FILL = ('builtin', 'Array.prototype.fill')
 _REFLECT_SET = ('builtin', 'Reflect.set')
 _MAP = ('builtin', 'Map')
 _MAP_METHODS = {('builtin', 'Map.prototype.' + name): name
-                for name in ('set', 'get', 'has', 'delete', 'clear')}
+                for name in ('set', 'get', 'has', 'delete', 'clear', 'forEach')}
 _OBJECT_PROJECTION_NAMES = ('keys', 'values', 'entries', 'fromEntries', 'groupBy')
 _OBJECT_CALLABLES = {('builtin', 'Object.' + name): name
                      for name in (*_OBJECT_PROJECTION_NAMES, 'assign')}
@@ -4214,13 +4215,16 @@ class _Flow:
                 native = self.map_method_target(fact, method, state)
                 arguments = [(left, right) for left, right in _chunks(code, opening + 1, closing)
                              if self.engine.code[left:right].strip()]
+                callback = (self.callable(*arguments[0], state)
+                            if method == 'forEach' and arguments else None)
                 values, prepared, ranges = self.evaluate_call_arguments(native, arguments, state)
                 if native is None:
                     self.incomplete.add('Map postfix requires a known native method')
                     self.mark_array_write_contracts(fact, state, recursive=True, objects=True)
                     fact = self.materialize(_join(fact, *values), state)
                 else:
-                    fact = self.mutation_call(native, ranges, values, state, prepared, location=cursor)
+                    fact = self.mutation_call(native, ranges, values, state, prepared,
+                                              location=cursor, callback=callback)
                 cursor = closing + 1
                 continue
             match = re.match(r'\s*\.\s*(splice|copyWithin|flat|flatMap|map|forEach|reduce|reduceRight|some|every|filter|find|findIndex|findLast|findLastIndex|slice|concat|sort|toSorted|toReversed|toSpliced|with|at|fill)\s*\(', code[cursor:end])
@@ -4346,6 +4350,26 @@ class _Flow:
             return key_type, key
         return None
 
+    def write_map_entry(self, data, key, value, state, *, optional=False):
+        """Keep Map insertion order separate from ordinary property order."""
+        orders = {}
+        refs = _refs(data)
+        strong = len(refs) == 1 and not refs & state.weak_refs and not optional
+        for ref in refs:
+            slots = state.heap.get(ref, {})
+            order = state.own_orders.get(ref)
+            prior = slots.get(key, slots.get(None, _ABSENT))
+            if key is None or not strong or getattr(prior, 'absent', False) and prior is not _ABSENT:
+                order = None
+            elif order is not None and key not in order:
+                order = (*order, key)
+            orders[ref] = order
+            if _MAP_ITERATING in slots and (key is None or getattr(prior, 'absent', False)):
+                slots[_MAP_ITERATING] = _Fact(non_array=True, key_value='changed')
+                self.incomplete.add('Map.forEach structural mutation requires live entry iteration semantics')
+        self.write_property(data, key, value, state, optional=optional)
+        state.own_orders.update(orders)
+
     def map_construct(self, prepared, state, location):
         """Allocate native entry storage separately from ordinary properties.
 
@@ -4361,6 +4385,8 @@ class _Flow:
         result, data = (self.scope, location, 'map'), (self.scope, location, 'map-data')
         previous = state.heap.get(data)
         state.heap[data] = {} if previous is None else dict(previous)
+        if previous is None:
+            state.own_orders[data] = ()
         if previous is not None:
             state.weak_refs.update((result, data))
         state.heap.setdefault(result, {})[_MAP_DATA] = _Fact(refs=(data,))
@@ -4385,7 +4411,7 @@ class _Flow:
                 or any(state.array_lengths.get(ref) is None for ref in refs)
                 or not self.ordinary_spread_iterator(refs, state)):
             self.incomplete.add('Map construction requires a finite native iterable and native set adder')
-            self.write_property(_Fact(refs=(data,)), None, self.materialize(first, state), state)
+            self.write_map_entry(_Fact(refs=(data,)), None, self.materialize(first, state), state)
             self.throws.append((frozenset(), state.copy()))
             return receiver
         branches = []
@@ -4407,7 +4433,7 @@ class _Flow:
                         or any(_OPAQUE_CALLABLE in _refs(branch.heap[ref].get(key, _ABSENT))
                                for ref in entries for key in ('0', '1'))):
                     self.incomplete.add('Map entries require ordinary readable key and value properties')
-                    self.write_property(_Fact(refs=(data,)), None, self.materialize(entry, branch), branch)
+                    self.write_map_entry(_Fact(refs=(data,)), None, self.materialize(entry, branch), branch)
                     self.throws.append((frozenset(), branch.copy()))
                     break
                 keys = [self.map_key(branch.heap[ref].get('0', _ABSENT)) for ref in entries]
@@ -4415,7 +4441,7 @@ class _Flow:
                 value = _alternatives(*(branch.heap[ref].get('1', frozenset()) for ref in entries))
                 if key is None:
                     self.incomplete.add('Map key equality requires a proven finite primitive key')
-                self.write_property(_Fact(refs=(data,)), key, value, branch)
+                self.write_map_entry(_Fact(refs=(data,)), key, value, branch)
             if not throws:
                 branches.append(branch)
         if not branches:
@@ -4437,7 +4463,133 @@ class _Flow:
             return 'map-unknown', receiver, method
         return None
 
-    def map_operation(self, receiver, method, prepared, state, location):
+    def map_for_each(self, receiver, arguments, prepared, state, location, callback):
+        """Visit finite native entries using ordinary local call summaries.
+
+        Values are read immediately before each call and keys keep their
+        primitive type. Nested object writes and replacement of existing
+        values are supported. Adding/removing entries during a callback has
+        explicit incomplete status; a snapshot must not claim native live
+        iteration or erase already established callback effects.
+        """
+        actual, uncertain, _missing, kinds = prepared
+        values = [value for value, _absent in actual]
+        if (not actual or kinds.get(0) in {'null', 'undefined', 'noniterable'}
+                or getattr(values[0], 'non_array', False)):
+            self.throws.append((frozenset(), state.copy()))
+            raise _NoNormalCompletion
+        callee = _function_target(values[0])
+        refs = _refs(receiver)
+        if (uncertain is not None or callee is None or callee.generator or callee.asynchronous
+                or self.escaped_callable(callee) or getattr(values[0], 'absent', False)
+                or getattr(values[0], 'scalar_alternative', False)):
+            self.escape_callbacks(values, state)
+            self.incomplete.add('Map.forEach requires a selected synchronous callback')
+            return _Fact(non_array=True, key_value='undefined', key_type='undefined')
+        if (not refs or any(not _map_ref(ref) for ref in refs) or frozenset(receiver)
+                or getattr(receiver, 'absent', False) or getattr(receiver, 'scalar_alternative', False)):
+            self.escape_callbacks(values, state)
+            self.incomplete.add('Map.forEach requires known native storage')
+            return _Fact(non_array=True, key_value='undefined', key_type='undefined')
+        this_arg = values[1] if len(values) > 1 else frozenset()
+        unknown_this = (not callee.arrow and (not _refs(this_arg) or frozenset(this_arg)
+                or getattr(this_arg, 'absent', False) or getattr(this_arg, 'scalar_alternative', False))
+                and any(re.search(r'\bthis\b', callee.code[left:right]) for left, right in (
+                    (callee.body_start, callee.body_end),
+                    *(default for _, _, default, _ in callee.params if default is not None))))
+        if callee.name and not callee.declaration and not callee.arrow:
+            self_name = re.compile(r'(?<![\w$.])' + re.escape(callee.name) + r'\b')
+            if any(self.engine.lexical_binding(callee, callee.name, callee.body_start + match.start())[0]
+                   is not callee for match in self_name.finditer(callee.code[callee.body_start:callee.body_end])):
+                self.engine.escaped_callbacks.add(callee)
+                self.incomplete.add('Map.forEach named callback self-reference requires supported lexical binding')
+        self.engine.dependents[(callee, self.rule)][self.scope] = None
+        if (arguments and arguments[0] is not None and callee.parent is self.scope
+                and arguments[0][0] <= callee.start < callee.end <= arguments[0][1]):
+            self.engine.modeled_callbacks.add(callee)
+            if callback is not callee:
+                self.engine.escaped_callbacks.add(callee)
+
+        def release_marker(branch, data, previous):
+            slots = branch.heap.get(data, {})
+            changed = getattr(slots.get(_MAP_ITERATING), 'key_value', None) != 'active'
+            if previous is None:
+                slots.pop(_MAP_ITERATING, None)
+            else:
+                slots[_MAP_ITERATING] = _Fact(non_array=True, key_value='changed') if changed else previous
+
+        branches = []
+        for ref in refs:
+            branch = state.copy()
+            storage = _refs(branch.heap.get(ref, {}).get(_MAP_DATA, frozenset()))
+            data = next(iter(storage)) if len(storage) == 1 else None
+            slots = branch.heap.get(data, {})
+            order = branch.own_orders.get(data)
+            if (data is None or order is None or None in slots or data in branch.weak_refs
+                    or any(marker in slots for marker in _HEAP_CONTRACTS)
+                    or any(getattr(slots.get(key, _ABSENT), 'absent', False) for key in order)):
+                self.engine.escaped_callbacks.add(callee)
+                self.incomplete.add('Map.forEach requires finite entries with known insertion order')
+                branches.append(branch)
+                continue
+            if order and unknown_this:
+                self.engine.escaped_callbacks.add(callee)
+                self.incomplete.add('Map.forEach callback requires a known this receiver')
+                branches.append(branch)
+                continue
+            marker = slots.get(_MAP_ITERATING)
+            slots[_MAP_ITERATING] = _Fact(non_array=True, key_value='active')
+            selected = _Fact(refs=(ref,))
+            for index, key in enumerate(order):
+                self.engine.budget.spend(1 + len(branch.heap[data]))
+                value = branch.heap[data].get(key, _ABSENT)
+                if value is _ABSENT:
+                    continue
+                key_value = _Fact(non_array=True, key_value=key[1], key_type=key[0])
+                supplied, missing, input_kinds = [], set(), {2: 'present'}
+                for position, item in enumerate((value, key_value)):
+                    undefined = getattr(item, 'key_type', None) == 'undefined'
+                    unknown = not _refs(item) and getattr(item, 'key_value', None) is None
+                    supplied.append((item, undefined or unknown))
+                    if undefined:
+                        input_kinds[position] = 'undefined'
+                    elif unknown:
+                        missing.add(position)
+                        if position < len(callee.params) and callee.params[position][2] is not None:
+                            self.incomplete.add('Map.forEach value default requires a known undefined or present value')
+                    else:
+                        input_kinds[position] = 'present'
+                supplied.append((selected, False))
+                self.engine.import_captures(callee, branch, self.rule)
+                call_site = (location, 'map-forEach-entry', index)
+                bound = self.bind(callee, (supplied, None, missing, input_kinds),
+                                  branch, call_site, receiver=this_arg)
+                _returned, effects, normal, thrown, exceptional, incomplete = self.engine.heap_call(
+                    callee, self.rule, call_site, bound, branch)
+                self.incomplete.update(incomplete)
+                for (position, label), fact in effects.items():
+                    self.effect(position, label, fact)
+                if exceptional is not None:
+                    release_marker(exceptional, data, marker)
+                    self.throws.append((thrown, exceptional))
+                if not normal:
+                    branch = None
+                    break
+                if (getattr(branch.heap.get(data, {}).get(_MAP_ITERATING), 'key_value', None) != 'active'
+                        or branch.own_orders.get(data) != order
+                        or any(name in branch.heap.get(data, {}) for name in (None, *_HEAP_CONTRACTS))):
+                    self.incomplete.add('Map.forEach structural mutation requires live entry iteration semantics')
+                    self.engine.escaped_callbacks.add(callee)
+                    break
+            if branch is not None:
+                release_marker(branch, data, marker)
+                branches.append(branch)
+        if not branches:
+            raise _NoNormalCompletion
+        self.replace_state(state, _join_states(*branches))
+        return _Fact(non_array=True, key_value='undefined', key_type='undefined')
+
+    def map_operation(self, receiver, method, prepared, state, location, *, arguments=(), callback=None):
         actual, uncertain, _missing, kinds = prepared
         values = [value for value, _absent in actual]
         refs = _refs(receiver)
@@ -4446,6 +4598,8 @@ class _Flow:
                 or not maps and (refs or getattr(receiver, 'non_array', False))):
             self.throws.append((frozenset(), state.copy()))
             raise _NoNormalCompletion
+        if method == 'forEach':
+            return self.map_for_each(receiver, arguments, prepared, state, location, callback)
         known = (bool(maps) and maps == refs and not frozenset(receiver)
                  and not getattr(receiver, 'absent', False)
                  and not getattr(receiver, 'scalar_alternative', False))
@@ -4463,7 +4617,7 @@ class _Flow:
             value = values[1] if len(values) > 1 else frozenset()
             if uncertain is not None:
                 value = _join(*values[uncertain:])
-            self.write_property(data, key, value, state, optional=not known)
+            self.write_map_entry(data, key, value, state, optional=not known)
             return receiver
         if method == 'get':
             return self.property(data, key, state)
@@ -4475,10 +4629,19 @@ class _Flow:
                 selected = [key] if method == 'delete' and key is not None else list(slots)
                 if method == 'delete' and key is None:
                     continue  # an unknown removal cannot certify any entry absent
+                removed = any(name not in _HEAP_METADATA and slots.get(name, _ABSENT) is not _ABSENT
+                              for name in selected)
+                if removed and _MAP_ITERATING in slots:
+                    slots[_MAP_ITERATING] = _Fact(non_array=True, key_value='changed')
+                    self.incomplete.add('Map.forEach structural mutation requires live entry iteration semantics')
                 for name in selected:
                     if name not in _HEAP_METADATA:
                         old = slots.get(name, slots.get(None, _ABSENT))
                         slots[name] = _ABSENT if strong else _alternatives(old, _ABSENT)
+                order = state.own_orders.get(ref)
+                if removed:
+                    state.own_orders[ref] = (tuple(name for name in order if name not in selected)
+                                            if strong and order is not None else None)
             if method == 'clear':
                 return _Fact(non_array=True, key_value='undefined', key_type='undefined')
         return _Fact(non_array=True)  # has/delete expose Booleans, never stored contents
@@ -5016,9 +5179,11 @@ class _Flow:
             shifted = (actual[1:], None if uncertain is None else uncertain - 1,
                        {index - 1 for index in missing if index > 0},
                        {index - 1: value_kind for index, value_kind in kinds.items() if index > 0})
-            return self.map_operation(values[0], method, shifted, state, location)
+            return self.map_operation(values[0], method, shifted, state, location,
+                                      arguments=arguments[1:], callback=callback)
         if kind == 'map':
-            return self.map_operation(receiver, method, prepared, state, location)
+            return self.map_operation(receiver, method, prepared, state, location,
+                                      arguments=arguments, callback=callback)
         if kind == 'map-unknown':
             self.incomplete.add('Map invocation requires a known native method and supported protocol')
             self.escape_callbacks(values, state)
@@ -6399,10 +6564,13 @@ class _Flow:
                 arguments = self.template_arguments(opening, closing)
             sink = self.engine.call_sinks.get(match_start)
             callback = (self.callable(*arguments[0], state)
-                        if native is not None and native[0] == 'array' and native[2] in {
+                        if native is not None and ((native[0] == 'map' and native[2] == 'forEach')
+                        or native[0] == 'array' and native[2] in {
                             'sort', 'toSorted', 'flatMap', 'map', 'forEach', 'reduce', 'reduceRight', 'some', 'every', 'filter',
-                            'find', 'findIndex', 'findLast', 'findLastIndex'}
+                            'find', 'findIndex', 'findLast', 'findLastIndex'})
                         and arguments else None)
+            if native is not None and native[0] == 'map-call' and native[2] == 'forEach' and len(arguments) > 1:
+                callback = self.callable(*arguments[1], state)
             if native is not None and native[0] == 'array-from' and len(arguments) > 1:
                 callback = self.callable(*arguments[1], state)
             if arguments and callback is None:

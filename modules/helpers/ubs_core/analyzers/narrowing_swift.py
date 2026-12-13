@@ -12,11 +12,13 @@ from typing import Iterable
 from ubs_core.io import line_col
 from ubs_core.lexer import strip_comments_and_strings
 from ubs_core.registry import Analyzer, RunContext, register
+from ubs_core.taint_flow import AnalysisLimit, Budget
 
 SKIP_DIRS = {".git", ".hg", ".svn", "build", "DerivedData", ".swiftpm", ".idea", "node_modules"}
 GUARD_PATTERN = re.compile(r"\bguard\s+let\s+([A-Za-z_]\w*)\s*=\s*[^\n]+?\s+else\s*\{")
 NEGATIVE_NIL_GUARD = re.compile(r"\bif\b\s*\(?\s*([A-Za-z_]\w*)\s*==\s*nil\b[^{};]*\{")
 POSITIVE_NIL_GUARD = re.compile(r"\bif\b\s*\(?\s*([A-Za-z_]\w*)\s*!=\s*nil\b[^{};]*\{")
+_NIL_FIRST = r"\bif\b\s*\(?\s*nil\s*{}\s*([A-Za-z_]\w*)\b(?=\s*(?:\)|&&|\|\||,|\{{))[^{{}};]*\{{"
 OPTIONAL_CHAIN_GUARD = re.compile(r"\bif\b\s*\(?\s*([A-Za-z_]\w*)\s*\?\.[^{};]*\{")
 EXIT_PATTERN = re.compile(
     r"\b(?:return|throw|break|continue)\b|\b(?:fatalError|preconditionFailure)\b",
@@ -27,6 +29,8 @@ EXIT_PATTERN = re.compile(
 _GUARD_SPECS = (
     ("negative_nil_guard", NEGATIVE_NIL_GUARD, "{name}! used after == nil guard without exit", True),
     ("positive_nil_guard", POSITIVE_NIL_GUARD, "{name}! used after '!= nil' guard without exit", False),
+    ("negative_nil_guard", re.compile(_NIL_FIRST.format("==")), "{name}! used after == nil guard without exit", True),
+    ("positive_nil_guard", re.compile(_NIL_FIRST.format("!=")), "{name}! used after '!= nil' guard without exit", False),
     ("optional_chain_guard", OPTIONAL_CHAIN_GUARD, "{name}! forced after ?. guard without exit", False),
 )
 _GUARD_LET_KIND = "guard_let_no_exit"
@@ -75,6 +79,122 @@ def unwrap_after_guard(code: str, start: int, end: int, name: str) -> int | None
     return None
 
 
+def expression_unwrap(tokens, name: str, budget: Budget) -> int | None:
+    """Read arguments and interpolations, respecting nested callback parameters."""
+    from ubs_core.analyzers.taint_swift_traversal import SwiftParser, swift_close
+
+    cursor, previous = 0, None
+    while cursor < len(tokens):
+        budget.spend()
+        token = tokens[cursor]
+        cursor += 1
+        if token.kind == 'code' and token.value == '\n':
+            continue
+        if token.kind == 'code' and token.value == '{':
+            finish = swift_close(tokens, cursor - 1)
+            captures, parameters, body, _ = SwiftParser.closure_signature(tokens[cursor:finish])
+            for _, source in captures:
+                site = expression_unwrap(source, name, budget)
+                if site is not None:
+                    return site
+            # A capture initializer reads the outer scope even if the
+            # resulting capture shadows the selected name in the body.
+            rebound = any(bound.value == name for bound, _ in parameters) or any(
+                bound.value == name and not (len(source) == 1 and source[0].value == name
+                                            and source[0].kind == 'code')
+                for bound, source in captures)
+            if not rebound and any(t.value == '!' or t.parts for t in body):
+                callback = NilPaths(SwiftParser('', tokens=body, recover=True), budget)
+                site = callback.walk(name, callback.entry, None)
+                if site is not None:
+                    return site
+            cursor = finish + 1
+        elif (token.kind == 'code' and token.value == name and previous != '.'
+              and cursor < len(tokens) and tokens[cursor].kind == 'code'
+              and tokens[cursor].value == '!' and token.end == tokens[cursor].start):
+            return token.start
+        for part in token.parts:
+            site = expression_unwrap(part, name, budget)
+            if site is not None:
+                return site
+        previous = token.value if token.kind == 'code' else None
+    return None
+
+
+class NilPaths:
+    """Follow the original nil value across the shared Swift control-flow graph.
+
+    Each guard asks a reachability question about a single binding. A write
+    ends that path only, and a shadow hides the binding until scope exit.
+    """
+
+    def __init__(self, parser, budget: Budget):
+        from ubs_core.analyzers.taint_swift_traversal import SwiftEngine
+
+        self.budget = budget
+        engine = SwiftEngine('.', '', parser=parser)
+        self.entry, self.actions, self.edges = engine.graph(parser.functions[-1])
+        self.checks = {}
+        self.nil_writes = set()
+        for key, (kind, tokens, _, _, reads) in self.actions.items():
+            if kind == 'eval' and tokens:
+                self.checks[tokens[0].start] = (key, reads.get(tokens[0].value))
+                if (len(tokens) >= 3 and tokens[0].value == 'nil'
+                        and tokens[1].value in {'==', '!='}):
+                    self.checks[tokens[2].start] = (key, reads.get(tokens[2].value))
+            elif kind == 'simple' and any(t.kind == 'code' and t.value == 'nil' for t in tokens):
+                assignment = parser.assignment(tokens)
+                if assignment:
+                    self.nil_writes.add(assignment[0])
+
+    def walk(self, name, first, binding, *, condition='', minimum=0) -> int | None:
+        from ubs_core.analyzers.taint_swift_traversal import SwiftParser, swift_ungroup
+
+        pending, seen, earliest = [(first, True)], set(), None
+        # A non-nil path can become dangerous again after an explicit nil
+        # assignment. Skip the second traversal when no such write exists.
+        if name in self.nil_writes:
+            pending.append((first, False))
+        while pending:
+            key, nil = pending.pop()
+            if (key, nil) in seen:
+                continue
+            seen.add((key, nil))
+            self.budget.spend()
+            kind, tokens, writes, _, reads = self.actions[key]
+            targets = self.edges[key]
+            if tokens and reads.get(name) == binding:
+                site = expression_unwrap(tokens, name, self.budget) if nil else None
+                if site is not None and site >= minimum:
+                    earliest = site if earliest is None else min(earliest, site)
+                    continue
+                assignment = SwiftParser.assignment(tokens) if kind in {'simple', 'optional'} else None
+                if assignment:
+                    source = tuple(token.value if token.kind == 'code' else None
+                                   for token in swift_ungroup(assignment[2]))
+                    if (kind == 'simple' and assignment[0] == name and writes.get(name) == binding
+                            and source != (name,)):
+                        if targets and name in self.nil_writes:
+                            pending.append((targets[0], source == ('nil',)))
+                        # A throwing RHS can bypass the write.
+                        targets = targets[1:]
+                    elif nil and kind == 'optional' and source == (name,):
+                        targets = targets[1:]
+                elif nil and kind == 'optional-shorthand' and tokens[-1].value == name:
+                    targets = targets[1:]
+                elif (kind == 'eval' and len(targets) >= 2 and len(tokens) == 3
+                        and all(token.kind == 'code' for token in tokens)
+                        and tokens[1].value in {'==', '!='}
+                        and {tokens[0].value, tokens[2].value} == {name, 'nil'}
+                        and not (key == first and '?' in condition)):
+                    # Swift's ternary binds less tightly than ||, so the
+                    # leading comparison alone need not select a body.
+                    truth = (tokens[1].value == '==') == nil
+                    targets = (targets[0 if truth else 1], *targets[2:])
+            pending.extend((target, nil) for target in targets)
+        return earliest
+
+
 def nil_enters_guard(condition: str, name: str) -> bool:
     """Prove that nil alone selects the exiting arm of a leading nil check."""
     from ubs_core.analyzers.taint_swift_traversal import (
@@ -88,9 +208,11 @@ def nil_enters_guard(condition: str, name: str) -> bool:
         if len(swift_parts(tokens, {",", "?"})) != 1:
             return False
         first = swift_ungroup(swift_parts(tokens, {"||"})[0])
+    except AnalysisLimit:
+        raise
     except ValueError:
         return False
-    return tuple(token.value for token in first) == (name, "==", "nil")
+    return tuple(token.value for token in first) in {(name, "==", "nil"), ("nil", "==", name)}
 
 
 def guard_body_exits(text: str, code: str, start: int, end: int) -> bool:
@@ -105,6 +227,8 @@ def guard_body_exits(text: str, code: str, start: int, end: int) -> bool:
 
     try:
         return SwiftEngine.guard_body_exits(text[start:end])
+    except AnalysisLimit:
+        raise
     except ValueError:
         return False
 
@@ -114,15 +238,49 @@ def scan_text(path: Path, text: str) -> list[tuple[str, Path, int, int, str]]:
     issues: list[tuple[str, Path, int, int, str]] = []
     code = strip_comments_and_strings(text, "swift")
     parents, ends = brace_scopes(code)
+    scopes = {}
     for kind, pattern, template, skip_on_exit in _GUARD_SPECS:
         for match in pattern.finditer(code):
             brace = match.end() - 1
             name = match.group(1)
-            if (skip_on_exit and guard_body_exits(text, code, brace + 1, ends[brace])
-                    and nil_enters_guard(text[match.start() + len("if"):brace], name)):
+            parent = parents[brace]
+            minimum = ends[brace] + 1 if kind == 'optional_chain_guard' else brace + 1
+            if code.find(name + '!', minimum, ends[parent]) < 0:
                 continue
-            pos = unwrap_after_guard(code, ends[brace] + 1, ends[parents[brace]], name)
-            if pos is not None:
+            scopes.setdefault(parent, []).append((match, kind, template, skip_on_exit, minimum))
+    budget = Budget()
+    reported = set()
+    for parent, guards in scopes.items():
+        from ubs_core.analyzers.taint_swift_traversal import SwiftLexer, SwiftParser, swift_validate_structure
+
+        try:
+            start = min(item[0].start() for item in guards)
+            tokens = SwiftLexer(text).scan(start, ends[parent])
+            swift_validate_structure(tokens)
+            graph = NilPaths(SwiftParser(text, tokens=tokens, recover=True), budget)
+        except AnalysisLimit:
+            raise
+        except ValueError:
+            # Keep the lexical check for unsupported Swift syntax, including
+            # incomplete editor buffers and nonlocal jumps out of the fragment.
+            graph = None
+        for match, kind, template, skip_on_exit, minimum in guards:
+            brace = match.end() - 1
+            name = match.group(1)
+            condition = code[match.start() + len("if"):brace]
+            try:
+                if graph is None or match.start(1) not in graph.checks:
+                    raise ValueError('No corresponding Swift condition')
+                pos = graph.walk(name, *graph.checks[match.start(1)], condition=condition, minimum=minimum)
+            except AnalysisLimit:
+                raise
+            except ValueError:
+                if (skip_on_exit and guard_body_exits(text, code, brace + 1, ends[brace])
+                        and nil_enters_guard(text[match.start() + len("if"):brace], name)):
+                    continue
+                pos = unwrap_after_guard(code, ends[brace] + 1, ends[parent], name)
+            if pos is not None and (kind, pos) not in reported:
+                reported.add((kind, pos))
                 line, col = line_col(text, pos)
                 issues.append((kind, path, line, col, template.format(name=name)))
     for match in GUARD_PATTERN.finditer(code):

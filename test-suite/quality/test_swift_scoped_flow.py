@@ -2101,6 +2101,70 @@ class SwiftNarrowingOperators(unittest.TestCase):
     def test_actual_assignment_keeps_the_existing_narrowing_boundary(self):
         self.assertEqual(self.findings('value = replacement\nuse(value!)'), [])
 
+    def test_only_paths_reaching_the_same_optional_can_unwrap_it(self):
+        from ubs_core.analyzers.narrowing_swift import scan_text
+        cases = (
+            ('if value == nil { log() } else { use(value!) }', None),
+            ('if nil == value { log() }\nuse(value!)', (2, 5)),
+            ('if nil == value { return }\nuse(value!)', None),
+            ('if nil == value.member { log() }\nuse(value!)', None),
+            ('if ifnil == value { log() }\nuse(value!)', None),
+            ('if nil == value { log() }\nprint(#"size \\#(value!.count)"#)', (2, 17)),
+            ('if value == nil { log() } else { use(value!) }\nuse(value!)', (2, 5)),
+            ('if value == nil { use(value!) }', (1, 23)),
+            ('if value == nil { use(value!); return }', (1, 23)),
+            ('if value == nil { value = 1 }\nuse(value!)', None),
+            ('if value == nil { if reset { value = 1 } }\nuse(value!)', (2, 5)),
+            ('if value == nil { value = nil }\nuse(value!)', (2, 5)),
+            ('if value == nil { log() }\nif repair { value = 4 }\nuse(value!)', (3, 5)),
+            ('if value == nil { log() }\nif repair { value = 4 } else { return }\nuse(value!)', None),
+            ('if value == nil { log() }\nif repair { value = 4 } else { value = 5 }\nuse(value!)', None),
+            ('if value == nil { log() }\nif value != nil { use(value!) }', None),
+            ('if value == nil { log() }\nguard value != nil else { return }\nuse(value!)', None),
+            ('if value == nil { log() }\nguard let copy = value else { return }\nuse(value!)', None),
+            ('if value == nil { log() }\nreturn\nuse(value!)', None),
+            ('if value == nil { log() }\nvalue = value! + 1', (2, 9)),
+            ('if value == nil { log() }\nif ready { let value = other; use(value!) }\nuse(value!)', (3, 5)),
+            ('if value == nil { log() }\nif let value = other { use(value!) }\nuse(value!)', (3, 5)),
+            ('if value == nil { log() }\nfor value in items { use(value!) }\nuse(value!)', (3, 5)),
+            ('if value == nil { log() }\nfor _ in items { value = 4 }\nuse(value!)', (3, 5)),
+            ('if value == nil { log() }\nitems.forEach { value in use(value!) }', None),
+            ('if value == nil { log() }\nitems.forEach { _ in value = 1 }\nuse(value!)', (3, 5)),
+            ('if value == nil { log() }\nitems.forEach { _ in use(value!) }', (2, 26)),
+            ('if value == nil { log() }\nitems.forEach { [value] _ in use(value!) }', (2, 34)),
+            ('if value == nil { log() }\nitems.forEach { [value = other] _ in use(value!) }', None),
+            ('if value == nil { log() }\nitems.forEach { let value = other; use(value!) }', None),
+            ('if value == nil { log() }\nitems.forEach { if let value = other { use(value!) } }', None),
+            ('if value == nil { log() }\nif value == nil { log() }\nuse(value!)', (3, 5)),
+            ('if value == nil { return }\nvalue = nil\nuse(value!)', (3, 5)),
+            ('if value == nil { log() }\nfunc nested(value: Int?) { use(value!) }', None),
+            ('if value == nil { log() }\nif let copy = value { use(value!) }', None),
+            ('if value == nil { log() }\nif let copy = other { use(value!) }', (2, 27)),
+        )
+        for source, site in cases:
+            with self.subTest(source=source):
+                rows = scan_text(Path('Paths.swift'), source)
+                self.assertEqual([(row[0], row[2:4]) for row in rows],
+                                 [('negative_nil_guard', site)] if site else [])
+
+    def test_positive_guard_must_cover_the_nil_alternative(self):
+        from ubs_core.analyzers.narrowing_swift import scan_text
+        for condition, missing, expected in (
+                ('value != nil', 'return', False),
+                ('value != nil', 'value = 1', False),
+                ('value != nil', 'if reset { return }', True),
+                ('value != nil && enabled', 'return', False),
+                ('value != nil || enabled', 'return', True)):
+            with self.subTest(condition=condition, missing=missing):
+                source = f'if {condition} {{ log() }} else {{ {missing} }}\nuse(value!)'
+                rows = scan_text(Path('Paths.swift'), source)
+                self.assertEqual([(row[0], row[2:4]) for row in rows],
+                                 [('positive_nil_guard', (2, 5))] if expected else [])
+        rows = scan_text(Path('Paths.swift'), 'if value != nil { value = nil } else { return }\nuse(value!)')
+        self.assertEqual([(row[0], row[2:4]) for row in rows], [('positive_nil_guard', (2, 5))])
+        rows = scan_text(Path('Paths.swift'), 'if nil != value { log() }\nuse(value!)')
+        self.assertEqual([(row[0], row[2:4]) for row in rows], [('positive_nil_guard', (2, 5))])
+
     def test_only_executable_binding_operations_affect_a_guard(self):
         for prefix in (
             'print(#"value = 4"#)',
@@ -2219,6 +2283,11 @@ class SwiftNarrowingOperators(unittest.TestCase):
             ('switch-local-break', 'if value == nil { switch mode { case 1: return; default: break } }\nuse(value!)', [2]),
             ('caught-error', 'if value == nil { do { try validate(); return } catch { record() } }\nuse(value!)', [2]),
             ('switch-fallthrough', 'if value == nil { switch mode { case 1: fallthrough; default: return } }\nuse(value!)', []),
+            ('shadow-write', 'if value == nil { log() }\nif ready { let value = other; use(value!) }\nuse(value!)', [3]),
+            ('partial-repair', 'if value == nil { log() }\nif ready { value = 1 }\nuse(value!)', [3]),
+            ('complete-repair', 'if value == nil { value = 1 }\nuse(value!)', []),
+            ('safe-else', 'if value == nil { log() } else { use(value!) }', []),
+            ('unwrap-before-return', 'if value == nil { use(value!); return }', [1]),
         ))
         for name, source, lines in sources:
             target = artifact / (name + '.swift')

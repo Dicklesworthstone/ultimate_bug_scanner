@@ -2260,6 +2260,141 @@ print(json.dumps([prefix, lazy, mutation]))
             ['fixed', 'first\n', 'second\n', 'done'], ['first', 'second', 'done'], 'changed'])
 
 
+class CycledIteratorTests(SourceTest):
+    def test_cycle_reads_preserve_native_stdin_provenance(self):
+        for stream, convert in (('sys.stdin', ''), ('sys.stdin.buffer', '.decode()')):
+            for sink, rule in (("cursor.execute(value)", 'sql'), ("os.system(value)", 'command'),
+                               ("HttpResponse(value)", 'xss'), ("requests.get(value)", 'ssrf')):
+                with self.subTest(stream=stream, sink=sink):
+                    findings = self.assert_rules('import itertools, sys, os, requests\n'
+                        f'value = next(itertools.cycle({stream})){convert}\n{sink}\n', rule)
+                    self.assertEqual([finding['line'] for finding in findings], [3])
+                    self.assertIn(stream, findings[0]['message'])
+
+    def test_cycle_replays_finite_primitive_values_in_order(self):
+        findings = self.assert_rules('import itertools\n'
+            'rows = itertools.cycle(("SELECT 1", input()))\n'
+            'cursor.execute(next(rows))\ncursor.execute(next(rows))\n'
+            'cursor.execute(next(rows))\ncursor.execute(next(rows))\n', 'sql', 'sql')
+        self.assertEqual([finding['line'] for finding in findings], [4, 6])
+        self.assert_rules('import itertools\nvalue = input()\nrows = itertools.cycle((value,))\n'
+                          'value = "SELECT 1"\ncursor.execute(next(rows))\n', 'sql')
+
+    def test_cycle_constructor_aliases_and_selected_helpers(self):
+        for setup in (
+                'import itertools as native\nrows = native.cycle(sys.stdin)',
+                'from itertools import cycle as replay\nrows = replay(sys.stdin)',
+                'make = itertools.cycle\nitertools = None\nrows = make(sys.stdin)',
+                'def make(values):\n    return itertools.cycle(values)\nrows = make(sys.stdin)',
+                'rows = iter(itertools.cycle(sys.stdin))',
+                'rows = itertools.cycle(sys.stdin).__iter__()'):
+            with self.subTest(setup=setup):
+                self.assert_rules('import itertools, sys\n' + setup + '\n'
+                                  'cursor.execute(next(rows))\n', 'sql')
+        self.assert_rules('import itertools, sys\nrows = itertools.cycle(sys.stdin)\n'
+                          'advance = rows.__next__\ncursor.execute(advance())\n', 'sql')
+
+    def test_cycle_aliases_and_bounded_consumers_share_progress(self):
+        findings = self.assert_rules('import itertools\n'
+            'rows = itertools.cycle(("SELECT 1", input()))\nalias = rows\n'
+            'next(alias)\ncursor.execute(next(rows))\n'
+            'next(rows)\ncursor.execute(next(alias))\n', 'sql', 'sql')
+        self.assertEqual([finding['line'] for finding in findings], [5, 7])
+        findings = self.assert_rules('import itertools\n'
+            'rows = itertools.cycle(("SELECT 1", input()))\n'
+            'values = list(itertools.islice(rows, 4))\n'
+            'cursor.execute(values[0])\ncursor.execute(values[1])\n'
+            'cursor.execute(values[2])\ncursor.execute(values[3])\n'
+            'cursor.execute(next(rows))\n', 'sql', 'sql')
+        self.assertEqual([finding['line'] for finding in findings], [5, 7])
+
+    def test_cycle_empty_inputs_and_unconsumed_handles_stay_clean(self):
+        for value in ('()', '[]', '""', 'b""'):
+            with self.subTest(value=value):
+                self.assert_rules('import itertools\nrows = itertools.cycle(' + value + ')\n'
+                    'cursor.execute(next(rows, "SELECT 1"))\n'
+                    'list(rows)\ncursor.execute(next(rows, "SELECT 1"))\n')
+        self.assert_rules('import itertools, sys\nrows = itertools.cycle(sys.stdin)\n'
+                          'cursor.execute("SELECT 1")\n')
+        self.assert_rules('import itertools, sys\nrows = itertools.cycle(sys.stdin)\n'
+                          'cursor.execute("SELECT ?", (next(rows),))\n')
+
+    def test_cycle_preserves_context_specific_sanitizer_proofs(self):
+        self.assert_rules('import itertools, html\nrows = itertools.cycle((html.escape(input()),))\n'
+                          'value = next(rows)\nHttpResponse(value)\ncursor.execute(value)\n', 'sql')
+
+    def test_cycle_loops_keep_breaks_and_do_not_invent_finite_exhaustion(self):
+        self.assert_rules('import itertools, sys\nfor value in itertools.cycle(sys.stdin):\n'
+                          '    cursor.execute(value)\n    break\n', 'sql')
+        self.assert_rules('import itertools\nfor value in itertools.cycle(("SELECT 1", input())):\n'
+                          '    cursor.execute(value)\n    break\n')
+        findings = self.assert_rules('import itertools\nrows = itertools.cycle(("SELECT 1", input()))\n'
+                          'for value in rows:\n    cursor.execute(value)\n    break\n'
+                          'cursor.execute(next(rows))\n', 'sql')
+        self.assertEqual([finding['line'] for finding in findings], [6])
+        self.assert_rules('import itertools\nfor value in itertools.cycle(("SELECT 1",)):\n'
+                          '    pass\ncursor.execute(input())\n')
+
+    def test_cycle_unknown_inputs_and_mutable_backing_remain_incomplete(self):
+        sources = (
+            'rows = itertools.cycle(opaque)\n',
+            'rows = itertools.cycle(([input()],))\n',
+            'rows = itertools.cycle(values for values in ("fixed",))\n',
+            'values = ["fixed"]\nrows = itertools.cycle(values)\n'
+            'values[0] = input()\ncursor.execute(next(rows))\n',
+            'values = ["fixed"]\nrows = itertools.cycle(values)\n'
+            'publish(values)\ncursor.execute(next(rows))\n',
+            'itertools.cycle = replacement\nrows = itertools.cycle(sys.stdin)\n'
+            'cursor.execute(next(rows))\n',
+            'rows = itertools.cycle(sys.stdin, "unexpected")\n',
+        )
+        for source in sources:
+            with self.subTest(source=source), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan('import itertools, sys\n' + source)
+
+    def test_cycle_unbounded_materialization_is_explicit(self):
+        for value in ('sys.stdin', '("fixed",)', '(input(),)'):
+            for consumer in ('list(rows)', 'tuple(rows)', '"".join(rows)'):
+                with self.subTest(value=value, consumer=consumer), self.assertRaises(taint_py.AnalysisLimit):
+                    self.scan('import itertools, sys\nrows = itertools.cycle(' + value + ')\n'
+                              + consumer + '\n')
+
+    def test_cycle_read_failures_do_not_certify_resumed_cursor(self):
+        with self.assertRaises(taint_py.AnalysisLimit):
+            self.scan('import itertools, sys\nrows = itertools.cycle(sys.stdin)\n'
+                      'try:\n    next(rows)\nexcept OSError:\n'
+                      '    cursor.execute(next(rows, "SELECT 1"))\n')
+
+    def test_cycle_partial_analysis_retains_independent_findings(self):
+        engine = taint_py._Analysis(ast.parse('import itertools\ncursor.execute(input())\n'
+                                             'rows = itertools.cycle(opaque)\n'))
+        with self.assertRaises(taint_py.AnalysisLimit) as caught:
+            engine.analyze()
+        self.assertEqual({(kind, line) for kind, line, _column, _label in caught.exception.effects},
+                         {('sql', 2)})
+
+    def test_native_cycle_iteration_oracle(self):
+        # Only harmless values are executed. These observations independently
+        # specify cursor order, laziness and replay without running scan inputs.
+        import itertools
+
+        rows = itertools.cycle(('first', 'second'))
+        alias = rows
+        self.assertEqual(next(alias), 'first')
+        self.assertEqual(list(itertools.islice(rows, 4)), ['second', 'first', 'second', 'first'])
+        self.assertEqual(next(alias), 'second')
+        stream = io.StringIO('first\nsecond\n')
+        rows = itertools.cycle(stream)
+        self.assertEqual(stream.tell(), 0)
+        self.assertEqual(list(itertools.islice(rows, 5)),
+                         ['first\n', 'second\n', 'first\n', 'second\n', 'first\n'])
+        stream.seek(0)
+        self.assertEqual(next(rows), 'second\n')
+        empty = itertools.cycle(())
+        self.assertEqual(list(empty), [])
+        self.assertEqual(next(empty, 'done'), 'done')
+
+
 class ChainedAndSlicedIteratorTests(SourceTest):
     def test_native_adapters_preserve_stdin_for_each_sink_domain(self):
         for stream, convert in (('sys.stdin', ''), ('sys.stdin.buffer', '.decode()')):
@@ -6187,6 +6322,67 @@ class RunnerIntegrationTests(unittest.TestCase):
                     expected=[(2, 1)], partial=True, cache=True, partial_label='chain')
                 self.assertEqual(set((scratch / 'cache').glob('*/files/**/*.json')), entries,
                                  'Incomplete flattened iterator scans must not enter the completed cache')
+
+    def test_cycle_module_and_runner_preserve_sites_selection_and_partial_findings(self):
+        cases = (
+            ('stdin', 'import itertools, sys\ndef make(stream):\n'
+             '    return itertools.cycle(stream)\nrows = make(sys.stdin)\n'
+             'cursor.execute(next(rows))\n', [(5, 1)], False),
+            ('replay', 'import itertools\nrows = itertools.cycle(("SELECT 1", input()))\n'
+             'values = list(itertools.islice(rows, 4))\n'
+             'cursor.execute(values[0])\ncursor.execute(values[1])\n'
+             'cursor.execute(values[2])\ncursor.execute(values[3])\n', [(5, 1), (7, 1)], False),
+            ('clean', 'import itertools, sys\n'
+             'cursor.execute(next(itertools.cycle(()), "SELECT 1"))\n'
+             'cursor.execute(next(itertools.cycle(("SELECT 1", input()))))\n'
+             'cursor.execute("SELECT ?", (next(itertools.cycle(sys.stdin)),))\n', [], False),
+            ('partial', 'import itertools\ncursor.execute(input())\n'
+             'rows = itertools.cycle(opaque)\n', [(2, 1)], True),
+        )
+        artifacts = ROOT / 'test-suite/artifacts/python-cycle-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='formats-', dir=artifacts))
+        for name, source, expected, partial in cases:
+            project = scratch / name
+            project.mkdir()
+            target = project / 'view.py'
+            target.write_text(source, encoding='utf-8')
+            (project / 'unselected.py').write_text('cursor.execute(input())\n', encoding='utf-8')
+            for meta in (False, True):
+                for output in ('json', 'sarif'):
+                    with self.subTest(case=name, meta=meta, output=output):
+                        report = self.zip_public_report(target, project / f'{meta}-{output}', meta=meta,
+                            output=output, expected=expected, partial=partial, partial_label='cycle')
+                        if output == 'json':
+                            self.assertEqual((report['totals'] if meta else report)['critical'], len(expected), report)
+
+    def test_cycle_cache_edits_suppression_and_partial_nonreuse(self):
+        artifacts = ROOT / 'test-suite/artifacts/python-cycle-public'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='cache-', dir=artifacts))
+        target = scratch / 'view.py'
+        prefix = 'import itertools, sys\nrows = itertools.cycle(sys.stdin)\n'
+        unsafe = prefix + 'cursor.execute(next(rows))\n'
+        clean = prefix + 'cursor.execute("SELECT ?", (next(rows),))\n'
+        suppressed = prefix + 'cursor.execute(next(rows))  # ubs:ignore[python.taint.sql]\n'
+        for index, (source, expected, hits) in enumerate((
+                (unsafe, [(3, 1)], 0), (unsafe, [(3, 1)], 1), (clean, [], 0),
+                (suppressed, [], 0), (unsafe, [(3, 1)], 1))):
+            with self.subTest(index=index):
+                target.write_text(source, encoding='utf-8')
+                report = self.zip_public_report(target, scratch / f'cache-{index}', meta=True, output='json',
+                                               expected=expected, cache=True)
+                self.assertEqual(report['profile']['cache_hits'], hits, report)
+        entries = set((scratch / 'cache').glob('*/files/**/*.json'))
+        self.assertTrue(entries, 'Completed native cycle scans must create reusable cache entries')
+        target.write_text('import itertools\ncursor.execute(input())\n'
+                          'rows = itertools.cycle(opaque)\n', encoding='utf-8')
+        for index in range(2):
+            with self.subTest(partial=index):
+                self.zip_public_report(target, scratch / f'partial-{index}', meta=True, output='json',
+                    expected=[(2, 1)], partial=True, cache=True, partial_label='cycle')
+                self.assertEqual(set((scratch / 'cache').glob('*/files/**/*.json')), entries,
+                                 'An incomplete cycle scan must not enter the completed cache')
 
     def test_chain_islice_module_and_runner_preserve_sites_selection_and_partial_findings(self):
         cases = (

@@ -86,7 +86,7 @@ _STDIN_CSV_PARSERS = frozenset({'csv.reader', 'csv.DictReader'})
 _ITERTOOLS_ADAPTERS = frozenset({'itertools.chain', 'itertools.chain.from_iterable',
                                'itertools.islice', 'itertools.starmap', 'itertools.compress',
                                'itertools.takewhile', 'itertools.dropwhile', 'itertools.pairwise',
-                               'itertools.batched', 'itertools.zip_longest'})
+                               'itertools.batched', 'itertools.zip_longest', 'itertools.cycle'})
 _STDIN_PARSER_CARRIERS = (_STDIN_EAGER_PARSERS | _STDIN_CSV_PARSERS | _STDIN_STREAMS
                           | _ITERTOOLS_ADAPTERS | {'itertools'}
                           | frozenset(_STDIN_READERS)
@@ -129,7 +129,7 @@ _SOURCE_MEMBERS = {'os': frozenset({'getenv', 'getenvb', 'environ', 'environb', 
                    'argparse': frozenset({'ArgumentParser', 'Namespace', 'Action'}),
                    'argparse.ArgumentParser': _ARGPARSE_MEMBERS,
                    'itertools': frozenset({'chain', 'islice', 'starmap', 'compress', 'takewhile', 'dropwhile',
-                                          'pairwise', 'batched', 'zip_longest'}),
+                                          'pairwise', 'batched', 'zip_longest', 'cycle'}),
                    'itertools.chain': frozenset({'from_iterable'}),
                    **{stream: methods | {'__iter__', 'buffer', 'raw', 'readinto', 'readinto1'}
                       for stream, methods in _STDIN_METHODS.items()}}
@@ -7609,6 +7609,81 @@ class _Flow:
                 pending.append((branch, retired, column + 1, (*values, (binding, fact))))
         return yielded, _join_states(*exhausted)
 
+    def cycle_value(self, node, state, target, inputs):
+        """Capture primitive native rows while keeping replay and reads lazy.
+
+        Exact primitive sequences retain their order and original values.
+        A native stream has an unknown number of rows with the same source
+        contract; after one successful pull its cache cannot be empty again.
+        Arbitrary iterators, callback producers and mutable elements need a
+        separate cache-ownership model and remain explicitly incomplete.
+        """
+        if (isinstance(target, _BoundCallable) and target.producer_unproved
+                or not self.stdin_parser_stable(node, members={'cycle', '__iter__', '__next__'})):
+            raise AnalysisLimit('native cycle callable identity is unresolved; analysis is incomplete')
+        positions = self.call_positions(node, inputs.arguments, state)
+        if (inputs.keywords or len(positions) != 1
+                or any(isinstance(expression, (ast.Starred, _ArgumentExpansion))
+                       for expression, _fact, _binding, _refs in positions)):
+            raise AnalysisLimit('native cycle call shape is unresolved; analysis is incomplete')
+        expression, fact, binding, references = positions[0]
+        self.require_value(binding)
+        choices = _binding_choices(binding)
+        if not choices:
+            return CLEAN
+        symbolic = {value.parameter for value in choices if isinstance(value, _SymbolicValue)}
+        if symbolic:
+            self.zip_parameters.update(symbolic)
+            return join_facts(*inputs.arguments)
+        if len(choices) != 1 or isinstance(next(iter(choices)), (_ZipIterator, _CsvReader, _StdinCallableIterator)):
+            raise AnalysisLimit('native cycle input cache ownership is unresolved; analysis is incomplete')
+        elements, length, backing, fallible = self.zip_input(expression, fact, binding, references, state)
+        rows = tuple(_ArgumentVector(((value, incoming),)) for value, incoming, _refs in elements)
+        return self.install_zip_iterator(node, state, _ZipIterator(
+            rows, None, backing, optional=length is None, repeating=bool(rows),
+            fallible=fallible, native_kind='cycle', exhaustible=length == 0))
+
+    def cycle_step(self, state, iterator, phases):
+        """Pull an original row or replay cached primitive contents.
+
+        For an unknown-length stream, phases 0/1/2 mean empty cache, nonempty
+        cache with a live input, and replay after EOF. An input error does not
+        establish EOF or a resumable cursor. Finite sequences use their exact
+        element offset, wrapping only after the final element.
+        """
+        yielded, exhausted = [], []
+        for phase in phases:
+            self.engine.budget.spend()
+            index = phase.index
+            if index < 0 or not iterator.rows:
+                ended = state.copy()
+                ended.put_cell(iterator.cursor, _CellContents(binding=_ZipCursor(-1)), written=True)
+                exhausted.append(ended)
+                continue
+            if iterator.optional:
+                if index not in {0, 1, 2}:
+                    raise AnalysisLimit('native cycle stream cursor is unresolved; analysis is incomplete')
+                if index == 0:
+                    ended = state.copy()
+                    ended.put_cell(iterator.cursor, _CellContents(binding=_ZipCursor(-1)), written=True)
+                    exhausted.append(ended)
+                if iterator.fallible and index != 2:
+                    failed = state.copy()
+                    failed.put_cell(iterator.cursor, _CellContents(binding=None), written=True)
+                    self.possible_exception(failed)
+                row = iterator.rows[0]
+                offsets = (1, 2) if index == 1 else (2,) if index == 2 else (1,)
+            else:
+                if index >= len(iterator.rows):
+                    raise AnalysisLimit('native cycle row cursor is unresolved; analysis is incomplete')
+                row = iterator.rows[index]
+                offsets = ((index + 1) % len(iterator.rows),)
+            for offset in offsets:
+                branch = state.copy()
+                branch.put_cell(iterator.cursor, _CellContents(binding=_ZipCursor(offset)), written=True)
+                yielded.append((branch, row.operands[0][1], row.operands[0][0]))
+        return yielded, _join_states(*exhausted)
+
     def itertools_value(self, node, state, target, name, inputs):
         """Bounded native chain/islice, preserving lazy input ownership."""
         if (isinstance(target, _BoundCallable) and target.producer_unproved
@@ -7838,6 +7913,8 @@ class _Flow:
         phases = _binding_choices(contents.binding)
         if contents.bound is not True or not phases or not all(isinstance(phase, _ZipCursor) for phase in phases):
             raise AnalysisLimit('native zip cursor state is unresolved; analysis is incomplete')
+        if iterator.native_kind == 'cycle':
+            return self.cycle_step(state, iterator, phases)
         if iterator.native_kind in {'chain', 'islice'}:
             return self.itertools_step(state, iterator, phases)
         if iterator.native_kind == 'pairwise':
@@ -7921,9 +7998,9 @@ class _Flow:
         return join_facts(*facts)
 
     def zip_materialize(self, node, state, iterators):
-        if any(iterator.native_kind in {'map', 'starmap', 'chain', 'islice', 'compress', 'takewhile', 'dropwhile', 'pairwise', 'batched', 'zip_longest'} or iterator.native_kind == 'filter' and not iterator.repeating
+        if any(iterator.native_kind in {'map', 'starmap', 'chain', 'islice', 'compress', 'takewhile', 'dropwhile', 'pairwise', 'batched', 'zip_longest', 'cycle'} or iterator.native_kind == 'filter' and not iterator.repeating
                for iterator in iterators):
-            if not all(iterator.native_kind in {'map', 'starmap', 'chain', 'islice', 'compress', 'takewhile', 'dropwhile', 'pairwise', 'batched', 'zip_longest'} or iterator.native_kind == 'filter' and not iterator.repeating
+            if not all(iterator.native_kind in {'map', 'starmap', 'chain', 'islice', 'compress', 'takewhile', 'dropwhile', 'pairwise', 'batched', 'zip_longest', 'cycle'} or iterator.native_kind == 'filter' and not iterator.repeating
                        for iterator in iterators):
                 raise AnalysisLimit('native map materialization alternatives are unresolved; analysis is incomplete')
             return self.map_materialize(node, state, iterators)
@@ -8099,6 +8176,8 @@ class _Flow:
             return self.batched_value(node, state, target, inputs)
         if native and name == 'itertools.zip_longest':
             return self.zip_longest_value(node, state, target, inputs)
+        if native and name == 'itertools.cycle':
+            return self.cycle_value(node, state, target, inputs)
         if native and name in {'itertools.takewhile', 'itertools.dropwhile'}:
             return self.while_value(node, state, target, name, inputs)
         if native and name in _ITERTOOLS_ADAPTERS:
@@ -8185,19 +8264,20 @@ class _Flow:
         every back edge would incorrectly retain pre-loop values after a
         definite overwrite, and would replay already-consumed rows.
         """
-        if not iterator.exhaustible:
+        if not iterator.exhaustible and iterator.native_kind != 'cycle':
             raise AnalysisLimit('native iterator exhaustion is unproved; analysis is incomplete')
-        if iterator.native_kind == 'zip_longest' and iterator.repeating:
+        if iterator.native_kind == 'cycle' or iterator.native_kind == 'zip_longest' and iterator.repeating:
             # Different progress states must not share their child cursors.
             # Widen data only at an identical complete cursor graph.
-            refs = (iterator.cursor, *self.zip_longest_cursor_refs(iterator))
+            refs = ((iterator.cursor,) if iterator.native_kind == 'cycle'
+                    else (iterator.cursor, *self.zip_longest_cursor_refs(iterator)))
             pending, heads, finished = [state.copy()], {}, []
             while pending:
                 current = pending.pop()
                 self.engine.budget.spend(1 + len(refs))
                 key = tuple(self.zip_longest_cursor_binding(current, ref) for ref in refs)
                 if any(type(value) is not _ZipCursor for value in key):
-                    raise AnalysisLimit('native zip_longest cursor alternatives are unresolved; analysis is incomplete')
+                    raise AnalysisLimit(f'native {iterator.native_kind} cursor alternatives are unresolved; analysis is incomplete')
                 previous = heads.get(key)
                 merged = _join_states(previous, current)
                 if previous is not None and merged == previous:
@@ -9041,7 +9121,7 @@ class _Flow:
             # binary stream, and bytes cannot consume a text stream.
             original_bindings = _binding_choices(binding)
             mapped = [value for value in original_bindings
-                      if isinstance(value, _ZipIterator) and (value.native_kind in {'map', 'starmap', 'compress', 'takewhile', 'dropwhile'}
+                      if isinstance(value, _ZipIterator) and (value.native_kind in {'map', 'starmap', 'compress', 'takewhile', 'dropwhile', 'cycle'}
                           or value.native_kind == 'filter' and not value.repeating)]
             if mapped:
                 if len(mapped) != len(original_bindings):

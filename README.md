@@ -9,7 +9,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT%2BOpenAI%2FAnthropic%20Rider-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
-[![Version](https://img.shields.io/badge/version-5.5.267-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
+[![Version](https://img.shields.io/badge/version-5.5.268-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
 
 <div align="center">
 
@@ -2339,6 +2339,29 @@ Unproved callbacks, custom iteration or result-object protocols, third-party
 sanitizers returning string subclasses, `strict=True` and reflected native
 identities report incomplete analysis while retaining findings already reached.
 These boundaries do not certify unsupported pipelines as clean.
+
+### Python native iterator cycles
+
+Python dataflow follows native `itertools.cycle` over supported primitive
+sequences and standard input. It preserves the initial input reads, cached
+replay, finite element order, and the shared cursor used by aliases and
+selected helper returns. `next`, bounded `islice` consumption, and loops with
+early exits retain source facts and sanitizer domains.
+
+```python
+import itertools
+import sys
+
+queries = itertools.cycle(sys.stdin)
+cursor.execute(next(queries))  # python.taint.sql
+```
+
+An empty cycle can finish immediately. A cycle that has cached a row does not
+later invent normal exhaustion, and replay does not perform another input read.
+Unbounded materialization, arbitrary iterator producers, mutable elements,
+changed input backing, and resumption after an unproved input failure remain
+explicit incomplete-analysis boundaries. Findings already established remain
+visible.
 
 ### Python native iterator batches
 

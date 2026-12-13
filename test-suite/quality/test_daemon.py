@@ -281,6 +281,79 @@ class ServiceTests(unittest.TestCase):
             for field in ('exit_code', 'stdout', 'stderr'):
                 self.assertEqual(current[field], direct[field])
 
+    def test_matching_tool_metadata_cannot_hide_changed_engine_bytes(self):
+        # Model a filesystem returning identical timestamps for two writes.
+        # Keep real descriptor reads, scanner subprocesses and cache lookups.
+        directory = self.work / 'bin'
+        directory.mkdir()
+        cached = self.work / 'tools' / 'ast-grep' / 'version' / 'platform' / 'ast-grep'
+        cached.parent.mkdir(parents=True)
+        linked = directory / 'link'
+        linked.symlink_to('target')
+        cases = (
+            (linked, {'UBS_AST_GREP_BIN': '../bin/link'}),
+            (directory / 'python-override', {'UBS_PYTHON': 'python-override'}),
+            (directory / 'sg', {}),
+            (directory / 'ast-grep', {}),
+            (cached, {'UBS_TOOLS_DIR': '../tools'}),
+        )
+        self.scanner.write_text('#!/bin/sh\nexec "$TEST_ENGINE"\n')
+        real_stat, real_fstat = os.stat, os.fstat
+        for engine, environment in cases:
+            environment.update(PATH=str(directory) + os.pathsep + self.env['PATH'],
+                               TEST_ENGINE=str(engine))
+            with self.subTest(engine=engine), patch.dict(os.environ, environment):
+                engine.write_text('#!/bin/sh\necho clean\nexit 0\n')
+                engine.chmod(0o755)
+                initial = engine.stat()
+                def observe(info):
+                    return initial if os.path.samestat(info, initial) else info
+                service = daemon.ScanService(self.root, self.scanner, 10, 1024 * 1024)
+                request = self.request()
+                before = service.handle(request)
+                self.assertEqual((before['exit_code'], before['stdout']), (0, 'clean\n'))
+                self.assertTrue(service.handle(request)['cached'])
+                engine.write_text('#!/bin/sh\necho issue\nexit 1\n')
+                self.assertEqual(initial.st_size, engine.stat().st_size)
+                with patch.object(os, 'stat', lambda *a, **kw: observe(real_stat(*a, **kw))), \
+                        patch.object(os, 'fstat', lambda fd: observe(real_fstat(fd))):
+                    actual = service.handle(request)
+                    self.assertEqual((actual['cached'], actual['exit_code'], actual['stdout']),
+                                     (False, 1, 'issue\n'))
+                    self.assertTrue(service.handle(request)['cached'])
+
+    def test_engine_budget_counts_one_payload_across_aliases_and_rejects_overflow(self):
+        directory = self.work / 'engines'
+        directory.mkdir()
+        engine = directory / 'ast-grep'
+        engine.write_text('#!/bin/sh\nexit 0\n')
+        engine.chmod(0o755)
+        (directory / 'sg').symlink_to(engine.name)
+        with patch.dict(os.environ, {'PATH': str(directory), 'UBS_AST_GREP_BIN': str(engine)}), \
+                patch.object(daemon, 'MAX_ENGINE_BYTES', engine.stat().st_size):
+            self.assertIsNotNone(daemon.snapshot(self.root, self.scanner))
+            engine.write_text('#!/bin/sh\nexit 10\n')
+            self.assertIsNone(daemon.snapshot(self.root, self.scanner))
+
+    def test_engine_reads_are_cancellable_and_refuse_truncated_observations(self):
+        engine = self.work / 'selected-engine'
+        engine.write_bytes(b'x' * (512 * 1024))
+        engine.chmod(0o755)
+        initial = engine.stat()
+        original = os.read
+        stop = threading.Event()
+        def interrupt(descriptor, size):
+            if os.path.samestat(os.fstat(descriptor), initial):
+                if stop.is_set():
+                    return b''
+                stop.set()
+            return original(descriptor, size)
+        with patch.dict(os.environ, {'UBS_AST_GREP_BIN': str(engine)}), \
+                patch.object(os, 'read', interrupt):
+            with self.assertRaisesRegex(daemon.ServiceError, 'cancelled'):
+                daemon.snapshot(self.root, self.scanner, cancel=stop)
+            self.assertIsNone(daemon.snapshot(self.root, self.scanner))
+
     def test_fallback_ast_engines_participate_in_snapshot(self):
         early, later = self.work / 'early-bin', self.work / 'later-bin'
         early.mkdir()

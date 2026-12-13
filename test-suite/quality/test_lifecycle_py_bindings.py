@@ -72,6 +72,92 @@ class LifecycleBindingsTests(unittest.TestCase):
     def test_simple_alias_cleanup_releases_the_same_resource(self):
         self.assertLeaks("handle = open('x')\nalias = handle\nalias.close()", [])
 
+    def test_cleanup_must_cover_every_live_branch(self):
+        for header, kind, acquire, release in (
+                ("", "file_handle", "open('x')", "item.close()"),
+                ("import socket", "socket_handle", "socket.socket()", "item.close()"),
+                ("import subprocess", "popen_handle", "subprocess.Popen(['true'])", "item.wait()"),
+                ("import asyncio", "asyncio_task", "asyncio.create_task(work())", "await item")):
+            for tail, leaked in (
+                    (f"if ready:\n    {release}", True),
+                    (f"if ready:\n    {release}\nelse:\n    {release}", False),
+                    (f"if ready:\n    {release}\n{release}", False),
+                    (f"if ready:\n    return\n{release}", True),
+                    (f"if ready:\n    {release}\n    return\n{release}", False),
+                    (f"if ready:\n    raise ValueError()\n{release}", True),
+                    (f"try:\n    if ready:\n        return\nfinally:\n    {release}", False),
+                    (f"try:\n    if ready:\n        return\nfinally:\n    if ready:\n        {release}", True),
+                    (f"try:\n    consume(item)\nexcept OSError:\n    {release}", True),
+                    (f"if False:\n    {release}", True),
+                    (f"if True:\n    {release}", False)):
+                with self.subTest(kind=kind, tail=tail):
+                    prefix = f"{header or '# file'}\nasync def run(ready):\n    item = {acquire}\n"
+                    self.assertLeaks(prefix + textwrap.indent(tail, "    "), [(kind, 3)] if leaked else [])
+
+    def test_branch_binding_joins_prove_cleanup_per_acquisition(self):
+        for source, lines in (
+                ("if ready:\n    f = open('a')\nelse:\n    f = open('b')\nf.close()", []),
+                ("f = open('a')\nif ready:\n    f = open('b')\nf.close()", [1]),
+                ("f = open('a')\nif ready:\n    f.close()\n    f = open('b')\nf.close()", []),
+                ("f = open('a')\nif ready:\n    f = other\nf.close()", [1]),
+                ("f = open('a')\nif ready:\n    alias = f\nelse:\n    alias = other\nalias.close()", [1]),
+                ("f = open('a')\nalias = f\nif ready:\n    f = open('b')\nalias.close()", [4]),
+                ("f = open('a')\nif ready:\n    alias = f\nelse:\n    alias = f\nalias.close()", []),
+                ("if ready:\n    f = open('a')\nelse:\n    f.close()", [2]),
+                ("if ready:\n    f = open('a')\n    f.close()", []),
+                ("f = open('a') if ready else open('b')\nf.close()", []),
+                ("f = open('a')\nready and f.close()", [1]),
+                ("f = open('a')\nf.close() if ready else None", [1]),
+                ("f = open('a')\nFalse or f.close()", []),
+                ("f = open('a')\nif ready:\n    with f:\n        consume(f)", [1])):
+            with self.subTest(source=source):
+                self.assertLeaks(source, [("file_handle", line) for line in lines])
+
+    def test_early_exits_keep_their_own_cleanup_obligations(self):
+        for body, lines in (
+                ("f = open('f')\nreturn\nf.close()", [2]),
+                ("return\nf = open('dead')", []),
+                ("with open('f') as f:\n    if stop:\n        return f.read()", []),
+                ("f = open('f')\nif stop:\n    return\ntry:\n    work()\nfinally:\n    f.close()", [2]),
+                ("f = open('f')\ntry:\n    if stop:\n        raise ValueError()\nfinally:\n    f.close()", []),
+                ("f = open('f')\ntry:\n    if stop:\n        return\nfinally:\n    work()\nf.close()", [2]),
+                ("f = open('a')\nif stop:\n    f.close()\n    return\nf = open('b')\nf.close()", [2]),
+                ("if stop:\n    f = open('a')\n    return\nf = open('b')\nf.close()", [3]),
+                ("f = open('f')\ndef release():\n    if stop:\n        f.close()\nrelease()", [2]),
+                ("f = open('f')\ndef release():\n    if stop:\n        return\n    f.close()\nrelease()", [2])):
+            with self.subTest(body=body):
+                self.assertLeaks("def run(stop):\n" + textwrap.indent(body, "    "),
+                                 [("file_handle", line) for line in lines])
+
+    def test_repeated_conditionals_do_not_enumerate_branch_combinations(self):
+        body = ["f = open('x')"]
+        body.extend(f"if test({index}):\n    f.close()" for index in range(500))
+        self.assertLeaks("\n".join(body), [("file_handle", 1)])
+
+    def test_zero_iterations_and_loop_exits(self):
+        for loop in ("for value in values:", "async for value in values:", "while values:"):
+            for body, lines in (
+                    (f"{loop}\n    return\nf = open('f')", [4]),
+                    (f"f = open('f')\n{loop}\n    f.close()", [2]),
+                    (f"f = open('f')\n{loop}\n    return\nf.close()", [2]),
+                    (f"f = open('f')\n{loop}\n    break\nelse:\n    f.close()", [2]),
+                    (f"f = open('f')\n{loop}\n    break\nf.close()", []),
+                    (f"{loop}\n    f = open('f')\n    if stop:\n        continue\n    f.close()", [3]),
+                    (f"{loop}\n    f = open('f')\n    try:\n        break\n    finally:\n        f.close()", []),
+                    (f"{loop}\n    f = open('f')\n    try:\n        continue\n    finally:\n        f.close()", [])):
+                with self.subTest(body=body):
+                    self.assertLeaks("async def run(values, stop):\n" + textwrap.indent(body, "    "),
+                                     [("file_handle", line) for line in lines])
+        self.assertLeaks("f = open('f')\nfor f in values:\n    pass\nf.close()", [("file_handle", 1)])
+        self.assertLeaks("while False:\n    f = open('dead')", [])
+
+    @unittest.skipIf(sys.version_info < (3, 10), "Python pattern matching requires 3.10")
+    def test_match_arms_do_not_cleanup_sibling_handles(self):
+        self.assertLeaks("f = open('x')\nmatch tag:\n    case 1:\n        f.close()", [("file_handle", 1)])
+        self.assertLeaks("match tag:\n    case 1:\n        f = open('x')\n    case _:\n"
+                         "        f = open('y')\nf.close()", [])
+        self.assertLeaks("f = open('x')\nmatch tag:\n    case f:\n        f.close()", [("file_handle", 1)])
+
     def test_alias_survives_original_name_rebinding(self):
         self.assertLeaks("handle = open('first')\nalias = handle\nhandle = open('second')\nalias.close()\nhandle.close()", [])
 

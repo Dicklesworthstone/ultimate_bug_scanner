@@ -80,12 +80,12 @@ class ResourceRecord:
 class Binding:
     """A resource, collection, supervisor, or context owner; not binding history."""
 
-    __slots__ = ("record", "items", "ordered", "awaited", "cancel_children", "context", "closes_context", "symbol",
+    __slots__ = ("records", "items", "ordered", "awaited", "cancel_children", "context", "closes_context", "symbol",
                  "releases")
 
     def __init__(
         self,
-        record: Optional[ResourceRecord] = None,
+        records: frozenset[ResourceRecord] = frozenset(),
         items: Optional[tuple[Binding, ...]] = None,
         *,
         ordered: bool = True,
@@ -96,7 +96,7 @@ class Binding:
         symbol: Optional[str] = None,
         releases: tuple[ResourceRecord, ...] = (),
     ) -> None:
-        self.record = record
+        self.records = records
         self.items = items
         self.ordered = ordered
         self.awaited = awaited
@@ -112,16 +112,74 @@ class Binding:
 UNKNOWN_BINDING = Binding()
 
 
+class Flow:
+    """One joined state per control-flow edge, never a list of execution paths."""
+
+    def __init__(self, *, live: bool = True) -> None:
+        self.live = live
+        self.by_name: dict[str, Binding] = {}
+        self.pending: set[ResourceRecord] = set()
+        self.deferred: set[ResourceRecord] = set()
+
+    def fork(self) -> Flow:
+        other = Flow(live=self.live)
+        other.by_name = self.by_name.copy()
+        other.pending = self.pending.copy()
+        other.deferred = self.deferred.copy()
+        return other
+
+    def join_binding(self, left: Binding, other: Flow, right: Binding) -> Binding:
+        if left is right:
+            return left
+        # A close through this name discharges an acquisition only when the
+        # name still points to it on *every* path where it remains pending.
+        # This covers both "if ...: f = open(a) else: f = open(b)" and
+        # losing the original handle by conditionally overwriting it.
+        records = ((left.records & right.records)
+                   | (left.records - other.pending) | (right.records - self.pending))
+        symbol = left.symbol if left.symbol == right.symbol else None
+        releases = tuple(set(left.releases).intersection(right.releases))
+        if not records and not symbol and not releases:
+            return UNKNOWN_BINDING
+        return Binding(records, symbol=symbol, releases=releases)
+
+    def join(self, other: Flow) -> Flow:
+        if not self.live:
+            return other
+        if not other.live:
+            return self
+        result = Flow()
+        result.pending = self.pending | other.pending
+        result.deferred = self.deferred & other.deferred
+        for name in self.by_name.keys() | other.by_name.keys():
+            result.by_name[name] = self.join_binding(
+                self.by_name.get(name, UNKNOWN_BINDING), other, other.by_name.get(name, UNKNOWN_BINDING)
+            )
+        return result
+
+
 class Scope:
     def __init__(self, kind: str = "module") -> None:
         self.kind = kind
-        self.by_name: dict[str, Binding] = {}
+        self.flow = Flow()
+        self.returns = Flow(live=False)
+        self.raises = Flow(live=False)
+        self.breaks = Flow(live=False)
+        self.continues = Flow(live=False)
+        self.acquired: set[ResourceRecord] = set()
         self.attribute_children: dict[str, set[str]] = {}
         self.globals: set[str] = set()
         self.nonlocals: set[str] = set()
-        # Enclosing-scope resources this function body releases. They count
-        # only where the function is called.
-        self.deferred_releases: list[ResourceRecord] = []
+
+    @property
+    def by_name(self) -> dict[str, Binding]:
+        return self.flow.by_name
+
+    def finish(self) -> Flow:
+        exits = self.flow.join(self.returns).join(self.raises)
+        for record in self.acquired:
+            record.released = record not in exits.pending
+        return exits
 
 
 class _ScopeNames(ast.NodeVisitor):
@@ -199,7 +257,7 @@ class Analyzer(ast.NodeVisitor):
     def __init__(self, tree: ast.AST) -> None:
         self.tree = tree
         self.records: list[ResourceRecord] = []
-        self.call_bindings: dict[int, Binding] = {}
+        self.expression_bindings: dict[int, Binding] = {}
         self.scope_stack: list[Scope] = [Scope()]
 
     @property
@@ -235,6 +293,16 @@ class Analyzer(ast.NodeVisitor):
         return None
 
     # Scopes -------------------------------------------------------------
+    def _block(self, statements: Iterable[ast.AST]) -> None:
+        for statement in statements:
+            if not self.current_scope.flow.live:
+                break
+            self.visit(statement)
+
+    def visit_Module(self, node: ast.Module) -> None:
+        self._block(node.body)
+        self.current_scope.finish()
+
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._visit_function(node)
 
@@ -266,24 +334,27 @@ class Analyzer(ast.NodeVisitor):
         scope.by_name.update((name, UNKNOWN_BINDING) for name in names.locals - names.globals - names.nonlocals)
         self.scope_stack.append(scope)
         try:
-            for statement in body:
-                self.visit(statement)
+            self._block(body)
         finally:
             self.scope_stack.pop()
-        if scope.deferred_releases and not isinstance(node, ast.Lambda):
-            self._bind_name(node.name, Binding(releases=tuple(scope.deferred_releases)))
+        exits = scope.finish()
+        if exits.deferred and not isinstance(node, ast.Lambda):
+            self._bind_name(node.name, Binding(releases=tuple(exits.deferred)))
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         for value in (*node.decorator_list, *node.bases):
             self.visit(value)
         for keyword in node.keywords:
             self.visit(keyword.value)
-        self.scope_stack.append(Scope("class"))
+        parent = self.current_scope
+        scope = Scope("class")
+        scope.flow.pending = parent.flow.pending.copy()
+        self.scope_stack.append(scope)
         try:
-            for statement in node.body:
-                self.visit(statement)
+            self._block(node.body)
         finally:
             self.scope_stack.pop()
+        parent.flow.pending &= scope.finish().pending
         self._bind_name(node.name, UNKNOWN_BINDING)
 
     # Imports -------------------------------------------------------------
@@ -301,30 +372,186 @@ class Analyzer(ast.NodeVisitor):
             symbol = f"{module}.{alias.name}" if node.level == 0 and module else None
             self._bind_name(asname, Binding(symbol=symbol))
 
-    # Return/Yield -------------------------------------------------------
+    # Control flow -------------------------------------------------------
+    def visit_If(self, node: ast.If) -> None:
+        self.visit(node.test)
+        if isinstance(node.test, ast.Constant):
+            self._block(node.body if node.test.value else node.orelse)
+            return
+        scope = self.current_scope
+        before = scope.flow.fork()
+        self._block(node.body)
+        taken, scope.flow = scope.flow, before
+        self._block(node.orelse)
+        scope.flow = taken.join(scope.flow)
+
+    def visit_IfExp(self, node: ast.IfExp) -> None:
+        self.visit(node.test)
+        if isinstance(node.test, ast.Constant):
+            selected = node.body if node.test.value else node.orelse
+            self.visit(selected)
+            self.expression_bindings[id(node)] = self._binding_from_expr(selected)
+            return
+        scope = self.current_scope
+        before = scope.flow.fork()
+        self.visit(node.body)
+        left = self._binding_from_expr(node.body)
+        taken, scope.flow = scope.flow, before
+        self.visit(node.orelse)
+        right = self._binding_from_expr(node.orelse)
+        self.expression_bindings[id(node)] = taken.join_binding(left, scope.flow, right)
+        scope.flow = taken.join(scope.flow)
+
+    def visit_BoolOp(self, node: ast.BoolOp) -> None:
+        scope = self.current_scope
+        skipped = Flow(live=False)
+        for value in node.values:
+            self.visit(value)
+            if value is node.values[-1]:
+                break
+            if isinstance(value, ast.Constant):
+                if bool(value.value) == isinstance(node.op, ast.Or):
+                    break
+            else:
+                skipped = skipped.join(scope.flow.fork())
+        scope.flow = skipped.join(scope.flow)
+
+    def visit_Match(self, node: ast.Match) -> None:
+        self.visit(node.subject)
+        scope = self.current_scope
+        unmatched = scope.flow
+        matched = Flow(live=False)
+        for case in node.cases:
+            scope.flow = unmatched.fork()
+            names = _ScopeNames()
+            names.visit(case.pattern)
+            for name in names.locals:
+                self._bind_name(name, UNKNOWN_BINDING)
+            catch_all = isinstance(case.pattern, ast.MatchAs) and case.pattern.pattern is None
+            if case.guard is not None:
+                self.visit(case.guard)
+                unmatched = unmatched.join(scope.flow.fork())
+            elif catch_all:
+                unmatched = Flow(live=False)
+            self._block(case.body)
+            matched = matched.join(scope.flow)
+        scope.flow = matched.join(unmatched)
+
+    def visit_For(self, node: ast.For) -> None:
+        self.visit(node.iter)
+        self._loop(node)
+
+    visit_AsyncFor = visit_For
+
+    def visit_While(self, node: ast.While) -> None:
+        self.visit(node.test)
+        if isinstance(node.test, ast.Constant) and not node.test.value:
+            self._block(node.orelse)
+        else:
+            self._loop(node)
+
+    def _loop(self, node: ast.AST) -> None:
+        # A bounded pass: zero iterations or one body execution. The loop
+        # target may hide an earlier acquisition. Only exhaustion runs else.
+        scope = self.current_scope
+        empty = scope.flow.fork()
+        previous_breaks, previous_continues = scope.breaks, scope.continues
+        scope.breaks, scope.continues = Flow(live=False), Flow(live=False)
+        if not isinstance(node, ast.While):
+            for name in self._collect_names(node.target):
+                self._bind_name(name, UNKNOWN_BINDING)
+        elif isinstance(node.test, ast.Constant):
+            empty = Flow(live=False)
+        self._block(node.body)
+        scope.flow = empty.join(scope.flow).join(scope.continues)
+        broken = scope.breaks
+        scope.breaks, scope.continues = previous_breaks, previous_continues
+        self._block(node.orelse)
+        scope.flow = scope.flow.join(broken)
+
+    def visit_Break(self, node: ast.Break) -> None:
+        scope = self.current_scope
+        scope.breaks = scope.breaks.join(scope.flow)
+        scope.flow = Flow(live=False)
+
+    def visit_Continue(self, node: ast.Continue) -> None:
+        scope = self.current_scope
+        scope.continues = scope.continues.join(scope.flow)
+        scope.flow = Flow(live=False)
+
+    def visit_Try(self, node: ast.Try) -> None:
+        scope = self.current_scope
+        previous_returns, previous_raises = scope.returns, scope.raises
+        previous_breaks, previous_continues = scope.breaks, scope.continues
+        scope.returns, scope.raises = Flow(live=False), Flow(live=False)
+        scope.breaks, scope.continues = Flow(live=False), Flow(live=False)
+        before = scope.flow.fork()
+        self._block(node.body)
+        raised, scope.raises = scope.raises, Flow(live=False)
+        self._block(node.orelse)
+        normal = scope.flow
+        for handler in node.handlers:
+            # Explicit raises carry their current bindings. In the absence
+            # of an explicit raise, model exceptions at try entry. Never
+            # let handler-only cleanup discharge the successful path.
+            scope.flow = (raised if raised.live else before).fork()
+            if handler.type is not None:
+                self.visit(handler.type)
+            if handler.name:
+                self._bind_name(handler.name, UNKNOWN_BINDING)
+            self._block(handler.body)
+            normal = normal.join(scope.flow)
+        scope.flow = normal
+        if not any(handler.type is None for handler in node.handlers):
+            scope.raises = scope.raises.join(raised)
+        if node.finalbody:
+            self._finally(node.finalbody)
+        scope.returns = previous_returns.join(scope.returns)
+        scope.raises = previous_raises.join(scope.raises)
+        scope.breaks = previous_breaks.join(scope.breaks)
+        scope.continues = previous_continues.join(scope.continues)
+
+    visit_TryStar = visit_Try
+
+    def _finally(self, body: list[ast.stmt]) -> None:
+        # Visit the cleanup exactly once, then project the remaining
+        # obligations back to their original completion edges. Acquisitions
+        # in finally belong to every edge that reaches its end.
+        scope = self.current_scope
+        normal, returned, raised = scope.flow, scope.returns, scope.raises
+        broken, continued = scope.breaks, scope.continues
+        scope.flow = normal.join(returned).join(raised).join(broken).join(continued).fork()
+        before = scope.flow.pending.copy()
+        scope.returns, scope.raises = Flow(live=False), Flow(live=False)
+        scope.breaks, scope.continues = Flow(live=False), Flow(live=False)
+        self._block(body)
+        after = scope.flow
+
+        def project(entry: Flow) -> Flow:
+            if not entry.live or not after.live:
+                return Flow(live=False)
+            result = after.fork()
+            result.pending -= before - entry.pending
+            return result
+
+        scope.flow = project(normal)
+        scope.returns = scope.returns.join(project(returned))
+        scope.raises = scope.raises.join(project(raised))
+        scope.breaks = scope.breaks.join(project(broken))
+        scope.continues = scope.continues.join(project(continued))
+
+    def visit_Raise(self, node: ast.Raise) -> None:
+        self.generic_visit(node)
+        scope = self.current_scope
+        scope.raises = scope.raises.join(scope.flow)
+        scope.flow = Flow(live=False)
+
     def visit_Return(self, node: ast.Return) -> None:
-        if node.value:
-            self._handle_return_yield(node.value)
         self.generic_visit(node)
-
-    def visit_Yield(self, node: ast.Yield) -> None:
-        if node.value:
-            self._handle_return_yield(node.value)
-        self.generic_visit(node)
-
-    def visit_YieldFrom(self, node: ast.YieldFrom) -> None:
-        if node.value:
-            self._handle_return_yield(node.value)
-        self.generic_visit(node)
-
-    def _handle_return_yield(self, value: ast.AST) -> None:
-        # Returning/yielding a resource is an *escape*, not a cleanup. UBS should still
-        # report resources that were acquired but never explicitly closed/cancelled.
-        #
-        # This intentionally errs on the side of catching leaks: callers frequently
-        # forget to close handles returned from helpers, and our scanning target is
-        # "likely bugs" rather than enforcing ownership conventions.
-        _ = value
+        # Escaping a handle by return or yield is not an explicit release.
+        scope = self.current_scope
+        scope.returns = scope.returns.join(scope.flow)
+        scope.flow = Flow(live=False)
 
     # With/async with -----------------------------------------------------
     def visit_With(self, node: ast.With) -> None:
@@ -334,7 +561,6 @@ class Analyzer(ast.NodeVisitor):
         self._visit_with(node.items, node.body, is_async=True)
 
     def _visit_with(self, items: list[ast.withitem], body: list[ast.stmt], *, is_async: bool) -> None:
-        releases: list[ResourceRecord] = []
         for item in items:
             self.visit(item.context_expr)
             binding = self._binding_from_expr(item.context_expr)
@@ -342,23 +568,20 @@ class Analyzer(ast.NodeVisitor):
             if binding.context is not None:
                 if not is_async or not binding.closes_context:
                     entered = binding.context
-                    record = entered.record
-                    if binding.closes_context and record is not None and "close" in RELEASE_METHODS[record.kind]:
-                        releases.append(record)
-            elif not is_async and binding.record is not None and binding.record.kind in {
-                "file_handle", "socket_handle", "popen_handle"
-            }:
+                    if binding.closes_context:
+                        self._release_method(entered, "close")
+            elif not is_async and binding.records:
                 entered = binding
-                releases.append(binding.record)
+                # __exit__ owns the objects captured at entry on *all* exits,
+                # including return/raise and rebinding in the body.
+                self.current_scope.flow.pending.difference_update(
+                    record for record in binding.records
+                    if record.kind in {"file_handle", "socket_handle", "popen_handle"}
+                )
             if item.optional_vars is not None:
                 for name, bound in self._target_bindings(item.optional_vars, entered):
                     self._bind_name(name, bound)
-        for statement in body:
-            self.visit(statement)
-        # __exit__ owns the objects captured at entry, even if their names were
-        # rebound in the body. Unknown wrappers do not imply ownership transfer.
-        for record in releases:
-            record.released = True
+        self._block(body)
 
     # Assignments --------------------------------------------------------
     def visit_Assign(self, node: ast.Assign) -> None:
@@ -426,12 +649,13 @@ class Analyzer(ast.NodeVisitor):
         for size in range(1, len(parts)):
             self.current_scope.attribute_children.setdefault(".".join(parts[:size]), set()).add(name)
         self.current_scope.by_name[name] = binding
-        if binding.record is not None and binding.record.name is None:
-            binding.record.name = name
+        for record in binding.records:
+            if record.name is None:
+                record.name = name
 
     def _binding_from_expr(self, expr: ast.AST) -> Binding:
-        if isinstance(expr, ast.Call):
-            return self.call_bindings.get(id(expr), UNKNOWN_BINDING)
+        if isinstance(expr, (ast.Call, ast.IfExp)):
+            return self.expression_bindings.get(id(expr), UNKNOWN_BINDING)
         if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
             return Binding(
                 items=tuple(self._binding_from_expr(item) for item in expr.elts),
@@ -470,20 +694,18 @@ class Analyzer(ast.NodeVisitor):
         if sig in TARGET_SIGS:
             if sig == ("socket", "socketpair"):
                 # A socketpair allocates two independently owned descriptors.
-                self.call_bindings[id(node)] = Binding(items=tuple(
-                    Binding(self._add_record(None, "socket_handle", node.lineno))
+                self.expression_bindings[id(node)] = Binding(items=tuple(
+                    self._acquire("socket_handle", node.lineno)
                     for _ in range(2)
                 ))
             else:
-                self.call_bindings[id(node)] = Binding(
-                    self._add_record(None, TARGET_SIGS[sig], node.lineno)
-                )
+                self.expression_bindings[id(node)] = self._acquire(TARGET_SIGS[sig], node.lineno)
         elif sig in TASK_SUPERVISOR_SIGS:
-            self.call_bindings[id(node)] = self._supervisor_binding(node, sig[1])
+            self.expression_bindings[id(node)] = self._supervisor_binding(node, sig[1])
         elif sig in {("contextlib", "closing"), ("contextlib", "nullcontext")}:
             keyword = "thing" if sig[1] == "closing" else "enter_result"
             argument = self._first_argument(node, keyword, {keyword}, max_positional=1)
-            self.call_bindings[id(node)] = Binding(
+            self.expression_bindings[id(node)] = Binding(
                 context=self._binding_from_expr(argument) if argument is not None else UNKNOWN_BINDING,
                 closes_context=sig[1] == "closing",
             )
@@ -501,35 +723,35 @@ class Analyzer(ast.NodeVisitor):
                 self._release_records(binding.releases)
         if isinstance(func, ast.Attribute):
             binding = self._binding_from_expr(func.value)
-            record = binding.record
-            if record is not None and func.attr in RELEASE_METHODS[record.kind]:
-                record.released = True
+            if binding.records:
+                self._release_method(binding, func.attr)
             elif func.attr == "cancel" and binding.cancel_children:
                 self._release_awaitable(binding)
-            elif record is None and self.current_scope.kind == "function":
+            elif self.current_scope.kind == "function":
                 # A closure releasing an enclosing-scope resource: that
                 # release happens only if and when this function is called.
                 name = self._dotted_name(func.value)
                 outer = self._lookup_symbol_binding(name) if name is not None else None
-                if (outer is not None and outer.record is not None
-                        and func.attr in RELEASE_METHODS[outer.record.kind]):
-                    self.current_scope.deferred_releases.append(outer.record)
+                if outer is not None:
+                    self.current_scope.flow.deferred.update(
+                        record for record in outer.records if func.attr in RELEASE_METHODS[record.kind]
+                    )
+
+    def _release_method(self, binding: Binding, method: str) -> None:
+        self.current_scope.flow.pending.difference_update(
+            record for record in binding.records if method in RELEASE_METHODS[record.kind]
+        )
 
     def _release_records(self, records: tuple[ResourceRecord, ...]) -> None:
         """Calling a closure releases what it releases, in this frame or later."""
         if not records:
             return
-        if self.current_scope.kind != "function":
-            for record in records:
-                record.released = True
-            return
-        owned = {id(binding.record) for binding in self.current_scope.by_name.values()
-                 if binding.record is not None}
+        scope = self.current_scope
         for record in records:
-            if id(record) in owned:
-                record.released = True
+            if scope.kind != "function" or record in scope.acquired:
+                scope.flow.pending.discard(record)
             else:
-                self.current_scope.deferred_releases.append(record)
+                scope.flow.deferred.add(record)
 
     def _first_argument(
         self, node: ast.Call, name: str, allowed_keywords: set[str], *, max_positional: int
@@ -590,18 +812,21 @@ class Analyzer(ast.NodeVisitor):
             if id(current) in seen:
                 continue
             seen.add(id(current))
-            if current.record is not None and current.record.kind == "asyncio_task":
-                current.record.released = True
+            self.current_scope.flow.pending.difference_update(
+                record for record in current.records if record.kind == "asyncio_task"
+            )
             # A collection itself is not awaitable. Only an actual supervisor
             # observes its recorded children; shared DAGs are traversed once.
             if current.awaited is not None:
                 pending.extend(current.awaited)
 
     # Helpers ------------------------------------------------------------
-    def _add_record(self, name: Optional[str], kind: str, lineno: int) -> ResourceRecord:
-        rec = ResourceRecord(name, kind, lineno)
+    def _acquire(self, kind: str, lineno: int) -> Binding:
+        rec = ResourceRecord(None, kind, lineno)
         self.records.append(rec)
-        return rec
+        self.current_scope.acquired.add(rec)
+        self.current_scope.flow.pending.add(rec)
+        return Binding(frozenset({rec}))
 
     def _call_signature(self, call: ast.Call) -> Optional[tuple[Optional[str], str]]:
         return self._reference_signature(call.func)

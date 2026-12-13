@@ -1902,3 +1902,278 @@ def scan_go_tools(files: Sequence[Path], sink: TextIO, project_dir: str,
                     errors.append("gofmt: unexpected filename report")
             outcomes.append({**outcome, "status": "partial" if len(errors) != before else "ok"})
     return outcomes
+
+
+class ElixirFindings:
+    """Normalize Mix analyzer reports without admitting excluded source files."""
+    def __init__(self, files: Sequence[Path], root: Path, sink: TextIO) -> None:
+        self.root, self.sink = root, sink
+        self.selected = {p.resolve(): str(p) for p in files}
+        self.suppressions = SourceSuppressions("elixir")
+
+    def emit(self, tool: str, rule: str, path: str, line: int, col: int,
+             severity: str, message: str, *, project: bool = False,
+             extras: dict | None = None) -> None:
+        file = Path(path)
+        file = (file if file.is_absolute() else self.root / file).resolve()
+        if not project and file not in self.selected:
+            return
+        rule = "ex." + tool + "." + re.sub(r"[^A-Za-z0-9_.-]", "-", rule)
+        if self.suppressions.is_suppressed(file, line, rule):
+            return
+        detail = {"tool": tool, **(extras or {})}
+        if project:
+            detail["scope"] = "project"
+        self.sink.write(json.dumps({
+            "rule": rule, "category_id": "elixir.analyzers",
+            "path": self.selected.get(file, str(file)), "line": line, "col": col,
+            "severity": severity, "message": message[:500],
+            "suppressed": False, "extras": detail,
+        }, ensure_ascii=False) + "\n")
+
+    @staticmethod
+    def position(value: object) -> int:
+        # Credo permits nil locations; Sobelow uses zero for project config.
+        if value is None or type(value) is int and value == 0:
+            return 1
+        return _positive(value)
+
+    def json_report(self, tool: str, output: BinaryIO, errors: list[str]) -> int:
+        problems = _ReportErrors(errors, tool)
+        # Mix may compile the project before Inch produces its JSON. Accept
+        # its documented build progress, but mark other preamble as partial.
+        # Do not slurp the report or discard valid findings after such noise.
+        try:
+            while True:
+                offset = output.tell()
+                prefix = output.read(4096)
+                if not prefix:
+                    break
+                trimmed = prefix.lstrip()
+                if not trimmed:
+                    continue
+                if trimmed.startswith(b"{"):
+                    # A compact document can be arbitrarily long. Do not
+                    # read its first line before the streaming JSON parser.
+                    output.seek(offset + len(prefix) - len(trimmed))
+                    break
+                output.seek(offset)
+                raw = output.readline(OUTPUT_RECORD_LIMIT + 1)
+                if len(raw) > OUTPUT_RECORD_LIMIT:
+                    while raw and not raw.endswith(b"\n"):
+                        raw = output.readline(64 * 1024)
+                    problems.append(f"{tool}: preamble line exceeds output limit")
+                    continue
+                text = re.sub(r"\x1b\[[0-9;]*m", "", raw.decode("utf-8")).strip()
+                if text and not re.fullmatch(r"==> \S+|Compiling \d+ files? \([^)]+\)|Generated \S+ app", text):
+                    problems.append(f"{tool}: unexpected output before JSON report: {text[:100]}")
+        except (OSError, UnicodeError) as exc:
+            problems.append(f"{tool}: invalid report preamble: {exc}")
+        reader = _JSONReportReader(output)
+        required = {"credo": {"issues"}, "sobelow": {"findings", "total_findings"},
+                    "inch": {"results"}, "mix_audit": {"vulnerabilities", "pass"}}[tool]
+        seen, count, total, passed = set(), 0, None, None
+        inch_pending: list[tuple] = []
+
+        def record(row, confidence=""):
+            nonlocal count
+            try:
+                if tool == "credo":
+                    rule, message = _text(row["check"]), _text(row["message"])
+                    path = _text(row["filename"])
+                    line, col = self.position(row["line_no"]), self.position(row["column"])
+                    count += 1
+                    self.emit(tool, rule, path, line, col, "info", message)
+                elif tool == "sobelow":
+                    message, path = _text(row["type"]), _text(row["file"])
+                    line = self.position(row["line"])
+                    count += 1
+                    self.emit(tool, message.split(":", 1)[0], path, line, 1, "warning", message,
+                              extras={"confidence": confidence})
+                elif tool == "inch":
+                    grade, name = _text(row["grade"]), _text(row["name"])
+                    path, separator, line = _text(row["location"]).rpartition(":")
+                    if not separator or not path or grade not in {"A", "B", "C", "U"}:
+                        raise ValueError("invalid documentation grade/location")
+                    line = _positive(int(line))
+                    if grade in {"C", "U"}:
+                        count += 1
+                        finding = (tool, "documentation", path, line, 1, "info",
+                                   f"{name[:300]}: documentation grade {grade}")
+                        # Retain the existing >5 threshold, keeping at most
+                        # five small descriptors before it is reached.
+                        if count <= 5:
+                            inch_pending.append(finding)
+                        else:
+                            for pending in inch_pending:
+                                self.emit(*pending)
+                            inch_pending.clear()
+                            self.emit(*finding)
+                else:
+                    dependency, advisory = row["dependency"], row["advisory"]
+                    package, version = _text(dependency["package"]), _text(dependency["version"])
+                    rule, title = _text(advisory["id"]), _text(advisory["title"])
+                    count += 1
+                    self.emit(tool, rule, "mix.lock", 1, 1, "critical",
+                              f"{package} {version}: {title} ({rule})", project=True,
+                              extras={"package": package, "version": version, "advisory": rule})
+            except (KeyError, TypeError, ValueError, OSError) as exc:
+                problems.append(f"{tool}: malformed diagnostic: {exc}")
+
+        try:
+            for field in reader.members():
+                if field not in required:
+                    reader.skip_value()
+                    continue
+                if field in seen:
+                    raise reader.error(f"duplicate report field {field!r}")
+                seen.add(field)
+                if field == "pass":
+                    passed = reader.value()
+                    if type(passed) is not bool:
+                        raise reader.error("expected boolean pass status")
+                elif field == "total_findings":
+                    total = reader.value()
+                    if type(total) is not int or total < 0:
+                        raise reader.error("expected nonnegative findings count")
+                elif tool == "sobelow":
+                    groups = set()
+                    expected = {"high_confidence", "medium_confidence", "low_confidence"}
+                    for confidence in reader.members():
+                        if confidence not in expected:
+                            reader.skip_value()
+                            continue
+                        if confidence in groups:
+                            raise reader.error(f"duplicate confidence field {confidence!r}")
+                        groups.add(confidence)
+                        for _ in reader.elements():
+                            record(reader.value(), confidence.removesuffix("_confidence"))
+                    if groups != expected:
+                        problems.append("sobelow: incomplete confidence groups")
+                else:
+                    for _ in reader.elements():
+                        record(reader.value())
+            for missing in sorted(required - seen):
+                problems.append(f"{tool}: missing {missing!r} field")
+            if tool == "sobelow" and total != count:
+                problems.append("sobelow: findings count does not match diagnostics")
+            if tool == "mix_audit" and passed is not (count == 0):
+                problems.append("mix_audit: pass status does not match diagnostics")
+            if reader.token():
+                raise reader.error("unexpected data after JSON report")
+        except (OSError, UnicodeError, ValueError, RecursionError) as exc:
+            problems.append(f"{tool}: invalid or incomplete report: {exc}")
+        return count
+
+    def text_report(self, tool: str, output: BinaryIO, errors: list[str]) -> int:
+        problems = _ReportErrors(errors, tool)
+        count, finished, failed_modules = 0, False, None
+        for _, raw in iter_output_lines(output, errors, context=tool):
+            line = re.sub(r"\x1b\[[0-9;]*m", "", raw).strip()
+            if tool == "dialyzer":
+                match = re.fullmatch(r"(.+?):(\d+)(?::(\d+))?:([\w-]+) (.+)", line)
+                if match:
+                    try:
+                        self.emit(tool, match[4], match[1], _positive(int(match[2])),
+                                  _positive(int(match[3] or 1)), "warning", match[5])
+                        count += 1
+                    except (OSError, ValueError) as exc:
+                        problems.append(f"dialyzer: malformed diagnostic: {exc}")
+                elif line in {"done (passed successfully)", "done (warnings were emitted)"}:
+                    finished = True
+            else:
+                match = re.fullmatch(r"Failed Modules:\s*(\d+)", line)
+                if match:
+                    failed_modules = int(match[1])
+                elif line in {"Doctor validation has passed!", "Doctor validation has failed!"}:
+                    finished = True
+                    if "failed" in line:
+                        count += 1
+                        self.emit(tool, "documentation", "mix.exs", 1, 1, "info",
+                                  "Doctor documentation/typespec validation failed", project=True,
+                                  extras={"failed_modules": failed_modules})
+        if not finished or tool == "doctor" and failed_modules is None:
+            problems.append(f"{tool}: missing completion statistics")
+        return count
+
+
+def scan_elixir_tools(files: Sequence[Path], sink: TextIO, project_dir: str,
+                      tools: str, timeout: float, errors: list[str]) -> list[dict]:
+    """Run Mix analyzers outside the native cache; missing tasks are optional.
+
+    Exit semantics come from each upstream CLI: Dialyxir warnings=2, Credo
+    issue bitmasks=1..127 (>=128 is failure), Doctor/Sobelow/MixAudit issues=1.
+    A nonzero finding exit is complete only with a valid nonempty report.
+    Actual deadlines are recorded by run_command_stream, independently of
+    the exit number (Credo can legitimately return 124).
+    """
+    if not files or not tools.strip():
+        return []
+    root = Path(project_dir or ".").resolve()
+    requested = list(dict.fromkeys(part.strip() for part in tools.split(",") if part.strip()))
+    commands = {"dialyzer": ["dialyzer", "--format", "short"],
+                "credo": ["credo", "--strict", "--format", "json"],
+                "sobelow": ["sobelow", "--config", "--format", "json"],
+                "doctor": ["doctor", "--summary"], "inch": ["inch", "--format", "json"],
+                "mix_audit": ["deps.audit", "--format", "json"]}
+    mix = shutil.which("mix")
+    findings, outcomes = ElixirFindings(files, root, sink), []
+    env = dict(os.environ, NO_COLOR="1")
+    for tool in requested:
+        before = len(errors)
+        if tool not in commands:
+            errors.append(f"{tool}: unknown Elixir analyzer")
+            outcomes.append({"tool": tool, "status": "partial"})
+            continue
+        reason = ""
+        if not root.is_dir() or not (root / "mix.exs").is_file():
+            reason = "no Mix project at scan root"
+        elif not mix:
+            reason = "mix not installed"
+        elif tool == "sobelow":
+            try:
+                if ":phoenix" not in (root / "mix.exs").read_text(encoding="utf-8"):
+                    reason = "not a Phoenix project"
+            except (OSError, UnicodeError) as exc:
+                errors.append(f"sobelow: cannot read Mix project: {exc}")
+                outcomes.append({"tool": tool, "status": "partial"})
+                continue
+        if reason:
+            outcomes.append({"tool": tool, "status": "skipped", "reason": reason})
+            continue
+        if os.environ.get("UBS_KEEP_TEMP") == "1":
+            reason = f"{tool} refused: UBS_KEEP_TEMP=1 cannot retain external Mix analyzer scratch"
+            errors.append(reason)
+            outcomes.append({"tool": tool, "status": "partial", "reason": reason})
+            continue
+        task = commands[tool][0]
+        probe = run_command(tool, [mix, "help", task], root, timeout, errors, env=env)
+        command = [mix, *commands[tool]]
+        if probe is None or len(errors) != before:
+            outcomes.append({"tool": tool, "status": "partial"})
+            continue
+        if probe.returncode != 0:
+            missing = probe.returncode == 1 and f'The task "{task}" could not be found' in (probe.stdout + probe.stderr)
+            standalone = shutil.which("mix_audit") if missing and tool == "mix_audit" else None
+            if standalone:
+                command = [standalone, "--format", "json"]
+            elif missing:
+                outcomes.append({"tool": tool, "status": "skipped", "reason": "Mix task not installed"})
+                continue
+            else:
+                errors.append(f"{tool}: availability check exited {probe.returncode}: {probe.stderr.strip()[:160]}")
+                outcomes.append({"tool": tool, "status": "partial"})
+                continue
+        with run_command_stream(tool, command, root, timeout, errors, env=env) as result:
+            if result is not None:
+                if tool in {"dialyzer", "doctor"}:
+                    count = findings.text_report(tool, result.stdout, errors)
+                else:
+                    count = findings.json_report(tool, result.stdout, errors)
+                accepted = (0, 2) if tool == "dialyzer" else range(128) if tool == "credo" else (0,) if tool == "inch" else (0, 1)
+                if result.returncode not in accepted:
+                    errors.append(f"{tool}: exited {result.returncode}: {result.stderr.strip()[:160]}")
+                elif result.returncode and not count:
+                    errors.append(f"{tool}: finding exit without diagnostics")
+        outcomes.append({"tool": tool, "status": "partial" if len(errors) != before else "ok"})
+    return outcomes

@@ -16,7 +16,7 @@ set -Eeuo pipefail
 
 # Shared primitives (bead A1): locale export, json_escape, format contract,
 # NUL-safe file listing. Shipped and checksum-verified next to the modules.
-UBS_LIB_CHECKSUM="0e2fdc046daa06991c1800601888d5f468854b1ceeb597aa2e713b52e75a85e2"
+UBS_LIB_CHECKSUM="cebd6eb4fccb99d59c58fedff7303c435ceb00aae5e78bd0cdc9139b6b5acaad"
 UBS_MODULE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -n "${UBS_VERIFIED_ASSET_DIR:-}" ]]; then
   if [[ -f "${UBS_VERIFIED_ASSET_DIR}/lib/ubs-common.sh" ]]; then
@@ -305,206 +305,23 @@ print_finding() {
   esac
 }
 
-with_timeout() {
-  local seconds="$1"; shift || true
-  if command -v timeout >/dev/null 2>&1; then timeout "$seconds" "$@"; else "$@"; fi
-}
-
-HAS_MIX=0
-IS_PHOENIX=0
-check_mix() {
-  if command -v mix >/dev/null 2>&1 && [[ -f "$PROJECT_DIR/mix.exs" ]]; then
-    HAS_MIX=1; return 0
-  fi
-  HAS_MIX=0; return 1
-}
-
-check_phoenix() {
-  if [[ -f "$PROJECT_DIR/mix.exs" ]] && grep -q ':phoenix' "$PROJECT_DIR/mix.exs" 2>/dev/null; then
-    IS_PHOENIX=1; return 0
-  fi
-  IS_PHOENIX=0; return 1
-}
-
-run_mix_tool() {
-  local tool_cmd="$1"; shift || true
-  if [[ "$ENABLE_MIX_TOOLS" -eq 1 && "$HAS_MIX" -eq 1 ]]; then
-    ( cd "$PROJECT_DIR" && with_timeout "$EX_TIMEOUT" mix "$tool_cmd" "$@" ) || true
-  else
-    say "  ${GRAY}${INFO} mix not available or tools disabled; skipping${RESET}"
-  fi
-}
-
 # ═══════════════════════════════════════════════════════════════════════════
 # Contract-v2 path (bead 0xjg.13): ONE file list (ubs_list_files), ONE python
 #    orchestrator (ubs_core.elixir_scan), NDJSON findings sink (K2 schema).
-# ── Legacy-parity bridge: mix-powered analyzers (category 16) ──────────────
-TOOL_COUNTS=""
-v2_tool_finding(){
-  local severity=$1 count=$2 title=$3 description="${4:-}"
-  print_finding "$severity" "$count" "$title" "$description"
-  [[ "$severity" == "good" ]] && return 0
-  TOOL_COUNTS="${TOOL_COUNTS:+$TOOL_COUNTS,}$severity:$count"
-}
-
-run_v2_ex_tools(){
-  if [[ "$ENABLE_MIX_TOOLS" -ne 1 || "$HAS_MIX" -ne 1 ]]; then
-    say "  ${GRAY}${INFO} Mix-based analyzers disabled (--no-mix or mix not found)${RESET}"
-    return 0
-  fi
-  local TOOL
-  IFS=',' read -r -a EXTOOLS <<< "$EX_TOOLS"
-  for TOOL in "${EXTOOLS[@]}"; do
-    case "$TOOL" in
-      dialyzer)
-        print_subheader "dialyxir / mix dialyzer (static type analysis)"
-        if ( cd "$PROJECT_DIR" && mix help dialyzer >/dev/null 2>&1 ); then
-          say "  ${DIM}Running mix dialyzer (this may take a while on first run)...${RESET}"
-          output=$(run_mix_tool "dialyzer" --format short 2>&1 || true)
-          if [[ -n "$output" ]]; then
-            errs=$(echo "$output" | grep -c -E "error:|warning:" || true)
-            if [ "$errs" -gt 0 ]; then
-              v2_tool_finding "warning" "$errs" "Dialyzer found type discrepancies" "Run 'mix dialyzer' for full details"
-            else
-              print_finding "good" "Dialyzer passed with no warnings"
-            fi
-          else
-            print_finding "good" "Dialyzer analysis clean"
-          fi
-        else
-          say "  ${GRAY}${INFO} dialyxir not installed; add {:dialyxir, \"~> 1.4\", only: [:dev], runtime: false} to mix.exs${RESET}"
-        fi
-        ;;
-      credo)
-        print_subheader "credo (code quality / style)"
-        if ( cd "$PROJECT_DIR" && mix help credo >/dev/null 2>&1 ); then
-          say "  ${DIM}Running mix credo --strict...${RESET}"
-          output=$(run_mix_tool "credo" --strict --format flycheck 2>&1 || true)
-          if [[ -n "$output" ]]; then
-            issues=$(echo "$output" | grep -c -E "^.+:[0-9]+:" || true)
-            if [ "$issues" -gt 0 ]; then
-              v2_tool_finding "info" "$issues" "Credo found code quality issues" "Run 'mix credo --strict' for full details"
-            else
-              print_finding "good" "Credo passed with no issues"
-            fi
-          else
-            print_finding "good" "Credo analysis clean"
-          fi
-        else
-          say "  ${GRAY}${INFO} credo not installed; add {:credo, \"~> 1.7\", only: [:dev, :test], runtime: false} to mix.exs${RESET}"
-        fi
-        ;;
-      sobelow)
-        print_subheader "sobelow (Phoenix security analysis)"
-        if [[ "$IS_PHOENIX" -eq 1 ]]; then
-          if ( cd "$PROJECT_DIR" && mix help sobelow >/dev/null 2>&1 ); then
-            say "  ${DIM}Running mix sobelow --config...${RESET}"
-            output=$(run_mix_tool "sobelow" --config --format txt 2>&1 || true)
-            if [[ -n "$output" ]]; then
-              vulns=$(echo "$output" | grep -c -E "^\[" || true)
-              if [ "$vulns" -gt 0 ]; then
-                v2_tool_finding "warning" "$vulns" "Sobelow found security issues" "Run 'mix sobelow --config' for full details"
-              else
-                print_finding "good" "Sobelow found no security issues"
-              fi
-            else
-              print_finding "good" "Sobelow security scan clean"
-            fi
-          else
-            say "  ${GRAY}${INFO} sobelow not installed; add {:sobelow, \"~> 0.13\", only: [:dev, :test], runtime: false} to mix.exs${RESET}"
-          fi
-        else
-          say "  ${GRAY}${INFO} Not a Phoenix project; sobelow scan skipped${RESET}"
-        fi
-        ;;
-      doctor)
-        print_subheader "doctor (documentation / typespec checking)"
-        if ( cd "$PROJECT_DIR" && mix help doctor >/dev/null 2>&1 ); then
-          say "  ${DIM}Running mix doctor...${RESET}"
-          output=$(run_mix_tool "doctor" 2>&1 || true)
-          if [[ -n "$output" ]]; then
-            issues=$(echo "$output" | grep -c -E "FAILED|WARN" || true)
-            if [ "$issues" -gt 0 ]; then
-              v2_tool_finding "info" "$issues" "Doctor found documentation/typespec issues" "Run 'mix doctor' for full details"
-            else
-              print_finding "good" "Doctor check passed"
-            fi
-          else
-            print_finding "good" "Doctor analysis clean"
-          fi
-        else
-          say "  ${GRAY}${INFO} doctor not installed; add {:doctor, \"~> 0.21\", only: :dev} to mix.exs${RESET}"
-        fi
-        ;;
-      inch)
-        print_subheader "inch_ex (documentation coverage)"
-        if ( cd "$PROJECT_DIR" && mix help inch >/dev/null 2>&1 ); then
-          say "  ${DIM}Running mix inch...${RESET}"
-          output=$(run_mix_tool "inch" 2>&1 || true)
-          if [[ -n "$output" ]]; then
-            undoc=$(echo "$output" | grep -c -E "\[U\]|\[C\]" || true)
-            if [ "$undoc" -gt 5 ]; then
-              v2_tool_finding "info" "$undoc" "inch_ex found undocumented/incomplete modules" "Run 'mix inch' for full coverage report"
-            else
-              print_finding "good" "Documentation coverage looks good"
-            fi
-          else
-            print_finding "good" "inch_ex analysis clean"
-          fi
-        else
-          say "  ${GRAY}${INFO} inch_ex not installed; add {:inch_ex, \"~> 2.0\", only: [:dev, :test]} to mix.exs${RESET}"
-        fi
-        ;;
-      mix_audit)
-        print_subheader "mix_audit (dependency vulnerability audit)"
-        if ( cd "$PROJECT_DIR" && mix help deps.audit >/dev/null 2>&1 ); then
-          say "  ${DIM}Running mix deps.audit...${RESET}"
-          output=$(run_mix_tool "deps.audit" 2>&1 || true)
-          if [[ -n "$output" ]]; then
-            vulns=$(echo "$output" | grep -c -E "Vulnerability found|advisory" || true)
-            if [ "$vulns" -gt 0 ]; then
-              v2_tool_finding "critical" "$vulns" "MixAudit found dependency vulnerabilities" "Run 'mix deps.audit' and update affected dependencies"
-            else
-              print_finding "good" "No known dependency vulnerabilities"
-            fi
-          else
-            print_finding "good" "Dependency audit clean"
-          fi
-        elif command -v mix_audit >/dev/null 2>&1; then
-          say "  ${DIM}Running mix_audit...${RESET}"
-          output=$( ( cd "$PROJECT_DIR" && with_timeout "$EX_TIMEOUT" mix_audit ) 2>&1 || true)
-          if [[ -n "$output" ]]; then
-            vulns=$(echo "$output" | grep -c -E "Vulnerability found|advisory" || true)
-            if [ "$vulns" -gt 0 ]; then
-              v2_tool_finding "critical" "$vulns" "MixAudit found dependency vulnerabilities"
-            else
-              print_finding "good" "No known dependency vulnerabilities"
-            fi
-          fi
-        else
-          say "  ${GRAY}${INFO} mix_audit not installed; add {:mix_audit, \"~> 2.1\", only: [:dev, :test], runtime: false} to mix.exs${RESET}"
-        fi
-        ;;
-      *)
-        say "  ${GRAY}${INFO} Unknown tool '$TOOL' ignored${RESET}"
-        ;;
-    esac
-  done
-}
 
 # ── Legacy-parity bridges: record-less section headers + summary + exit ─────
 run_v2_legacy_parity_bridges_elixir(){
-  local sink="$1" list_file="$2" scan_exit="$3" text_out="${4:-}" skip_csv="${5:-}" tool_counts="${6:-}"
-  local completion_out="$7" json_out="$8"
+  local sink="$1" list_file="$2" scan_exit="$3" text_out="${4:-}" skip_csv="${5:-}"
+  local completion_out="$6" json_out="$7"
   local files_n bridge_rc=0
   files_n="$(safe_count_files <"$list_file" 2>/dev/null)"
   python3 - "$sink" "$text_out" "$files_n" "${FAIL_ON_WARNING:-0}" "$skip_csv" \
-    "$scan_exit" "$tool_counts" "$completion_out" "$json_out" "${SOURCE_PROJECT_DIR:-$PROJECT_DIR}" <<'PYV2BRIDGE' || bridge_rc=$?
+    "$scan_exit" "$completion_out" "$json_out" "${SOURCE_PROJECT_DIR:-$PROJECT_DIR}" <<'PYV2BRIDGE' || bridge_rc=$?
 import json
 import sys
 
-(sink_path, text_out, files_raw, fow_raw, skip_csv, scan_exit_raw, tool_counts) = sys.argv[1:8]
-completion_path, json_out, project = sys.argv[8:11]
+(sink_path, text_out, files_raw, fow_raw, skip_csv, scan_exit_raw) = sys.argv[1:7]
+completion_path, json_out, project = sys.argv[7:10]
 files_n = int(files_raw or 0)
 fail_on_warning = fow_raw == "1"
 skip = {int(x) for x in skip_csv.split(",") if x.strip().isdigit()}
@@ -589,20 +406,6 @@ if incomplete:
             fh.write(text)
             fh.write("Partial: [ANALYZER_ERROR] " + message + "\n")
 
-# Mix-tool counts from the module-side bridge (legacy print_finding bumps).
-for chunk in (tool_counts or "").split(","):
-    chunk = chunk.strip()
-    if not chunk or ":" not in chunk:
-        continue
-    sev, _, raw = chunk.rpartition(":")
-    sev = sev.strip()
-    try:
-        n = int(raw)
-    except ValueError:
-        continue
-    if sev in counts and n > 0:
-        counts[sev] += n
-
 out = []
 
 def emit(line=""):
@@ -668,6 +471,9 @@ run_contract_v2_elixir(){
     v2_skip="${SKIP_CATEGORIES:+$SKIP_CATEGORIES,}$keep"
   fi
   local -a scan_args=(--files-from "$list_file" --sink "$sink" --project-dir "$PROJECT_DIR" --completion-out "$completion_out")
+  if [[ "$ENABLE_MIX_TOOLS" -eq 1 ]]; then
+    scan_args+=(--ex-tools "$EX_TOOLS" --ex-timeout "$EX_TIMEOUT")
+  fi
   [[ -n "$v2_skip" ]] && scan_args+=(--skip "$v2_skip")
   [[ "${FAIL_ON_WARNING:-0}" -eq 1 ]] && scan_args+=(--fail-on-warning)
   case "$FORMAT" in
@@ -710,25 +516,9 @@ PY
   if [[ -n "$ast_rule_dir" ]]; then
     rm -rf "$ast_rule_dir" 2>/dev/null || true
   fi
-  if [[ "$FORMAT" != "sarif" ]]; then
-    # Category 16 parity bridge: raw mix-tool passthrough
-    if [[ ",$v2_skip," != *",16,"* ]]; then
-      check_mix || true
-      check_phoenix || true
-      # Validate before optional tools can print successful-check notes. The
-      # final bridge below still includes their legacy severity counts.
-      if [[ "$HAS_MIX" -eq 1 ]]; then
-        run_v2_legacy_parity_bridges_elixir "$sink" "$list_file" "$exit_code" "" \
-          "$v2_skip" "" "$completion_out" "$v2_json_out" || exit_code=$?
-      fi
-      if [[ "$exit_code" -le 1 ]]; then
-        run_v2_ex_tools
-      fi
-    fi
-  fi
   # Require completion for every format, including a child that exited 0/1.
   run_v2_legacy_parity_bridges_elixir "$sink" "$list_file" "$exit_code" "$text_out" \
-    "$v2_skip" "$TOOL_COUNTS" "$completion_out" "$v2_json_out" || exit_code=$?
+    "$v2_skip" "$completion_out" "$v2_json_out" || exit_code=$?
   ubs_deliver_module_sarif "$helpers_dir" "$v2_json_out" "$list_file" "$FORMAT" "$SARIF_OUT" || exit_code=2
   if [[ "$FORMAT" == "json" ]]; then
     cat "$v2_json_out"

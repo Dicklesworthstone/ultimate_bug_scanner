@@ -1521,5 +1521,269 @@ sys.exit(CODE)
                 self.assertIn("UBS_KEEP_TEMP=1", proc.stderr)
 
 
+class ElixirOptionalAnalyzers(unittest.TestCase):
+    """Real core/module scans with deterministic external CLI report fixtures."""
+    def setUp(self):
+        artifacts = ROOT / "test-suite/artifacts"
+        artifacts.mkdir(exist_ok=True)
+        self.work = Path(tempfile.mkdtemp(prefix="elixir-optional-", dir=artifacts))
+        self.project = self.work / "project"
+        (self.project / "lib").mkdir(parents=True)
+        (self.project / "mix.exs").write_text("# Fixture Mix project with :phoenix\n")
+        self.source = self.project / "lib/sample.ex"
+        self.source.write_text('defmodule Sample do\n  def run do\n    File.write("output", "value")\n    :ok\n  end\nend\n')
+        self.files = self.work / "files"
+        self.files.write_bytes(os.fsencode(self.source) + b"\0")
+        self.config, self.calls = self.work / "tools.json", self.work / "calls.jsonl"
+        self.bin = self.work / "bin"
+        self.bin.mkdir()
+        self.mix_script = '''#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+with open(os.environ["UBS_ELIXIR_TEST_CALLS"], "a") as log:
+    log.write(json.dumps([Path(sys.argv[0]).name, *args]) + "\\n")
+spec = json.loads(Path(os.environ["UBS_ELIXIR_TEST_CONFIG"]).read_text())
+help_call = args[:1] == ["help"]
+task = args[1] if help_call else "deps.audit" if Path(sys.argv[0]).name == "mix_audit" else args[0]
+config = spec.get(task, {})
+if help_call:
+    if "help_exit" in config:
+        sys.stderr.write(config.get("help_stderr", "Mix project could not load"))
+        raise SystemExit(config["help_exit"])
+    if not config or config.get("missing"):
+        sys.stderr.write('** (Mix) The task "' + task + '" could not be found\\n')
+        raise SystemExit(1)
+    raise SystemExit(0)
+sys.stdout.write(config.get("stdout", ""))
+sys.stdout.flush()
+sys.stderr.write(config.get("stderr", ""))
+sys.stderr.flush()
+time.sleep(config.get("sleep", 0))
+raise SystemExit(config.get("exit", 0))
+'''
+        mix = self.bin / "mix"
+        mix.write_text(self.mix_script)
+        mix.chmod(0o755)
+        self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ.get("PATH", ""),
+                        UBS_ELIXIR_TEST_CONFIG=str(self.config), UBS_ELIXIR_TEST_CALLS=str(self.calls),
+                        UBS_CACHE_DIR=str(self.work / "cache"), UBS_NO_CACHE="0",
+                        UBS_TEST_FORCE_NO_AST_GREP="1", UBS_KEEP_TEMP="0", NO_COLOR="1",
+                        PYTHONDONTWRITEBYTECODE="1")
+        self.runs = 0
+
+    @staticmethod
+    def credo(**changes):
+        row = {"check": "Credo.Check.Readability.ModuleDoc", "filename": "lib/sample.ex",
+               "line_no": 1, "column": 1, "message": "Module documentation is missing"}
+        row.update(changes)
+        return row
+
+    def module(self, spec, tools="credo", fmt="json", extra=(), env=None):
+        self.config.write_text(json.dumps(spec))
+        self.runs += 1
+        summary = self.work / f"summary-{self.runs}.json"
+        records = self.work / f"findings-{self.runs}.jsonl"
+        proc = subprocess.run([
+            "bash", str(ROOT / "modules/ubs-elixir.sh"), f"--format={fmt}",
+            f"--summary-json={summary}", f"--report-json={records}",
+            f"--files-from={self.files}", "--only=2,16", f"--ex-tools={tools}",
+            *extra, str(self.project),
+        ], text=True, capture_output=True, env={**self.env, **(env or {})}, timeout=30)
+        self.assertTrue(summary.is_file(), proc.stdout + proc.stderr)
+        doc = json.loads(summary.read_text())
+        rows = [json.loads(line) for line in records.read_text().splitlines()]
+        self.assertEqual(doc["findings"], rows)
+        for severity in ("critical", "warning", "info"):
+            self.assertEqual(doc[severity], sum(row["severity"] == severity for row in rows), doc)
+        return proc, doc
+
+    def parse(self, tool, report):
+        sink, errors = io.StringIO(), []
+        findings = external_tools.ElixirFindings([self.source], self.project, sink)
+        raw = report if isinstance(report, bytes) else json.dumps(report).encode()
+        count = findings.json_report(tool, io.BytesIO(raw), errors)
+        return count, [json.loads(line) for line in sink.getvalue().splitlines()], errors
+
+    def assert_native_finding(self, doc):
+        self.assertTrue(any(row["rule"] == "ex.error.unhandled-file-result" for row in doc["findings"]), doc)
+
+    def test_every_executed_tool_failure_is_partial_and_keeps_core_findings(self):
+        for tool in ("dialyzer", "credo", "sobelow", "doctor", "inch", "mix_audit"):
+            with self.subTest(tool=tool):
+                task = "deps.audit" if tool == "mix_audit" else tool
+                proc, doc = self.module({task: {"exit": 70, "stderr": "analyzer runtime unavailable"}}, tool)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertEqual(doc["status"], "partial")
+                self.assertEqual(doc["module_error"], "ANALYZER_ERROR")
+                self.assertEqual(doc["extras"]["external_tools"][0]["status"], "partial")
+                self.assertIn(tool, doc["message"])
+                self.assert_native_finding(doc)
+
+    def test_valid_native_reports_and_finding_exits_reach_all_canonical_counts(self):
+        sobelow = {"findings": {"high_confidence": [
+            {"type": "Config.CSP: Missing policy", "file": "lib/sample.ex", "line": 1}],
+            "medium_confidence": [], "low_confidence": []}, "total_findings": 1}
+        audit = {"pass": False, "vulnerabilities": [{
+            "dependency": {"package": "sample_dependency", "version": "1.0"},
+            "advisory": {"id": "TEST-ADVISORY", "title": "Upgrade required"}}]}
+        inch = {"results": [{"name": f"Sample.function_{n}", "grade": "U", "location": "lib/sample.ex:1"}
+                            for n in range(6)]}
+        spec = {"dialyzer": {"exit": 2, "stdout": "lib/sample.ex:3:1:no_return Function has no local return\ndone (warnings were emitted)\n"},
+                "credo": {"exit": 124, "stdout": json.dumps({"issues": [self.credo()]})},
+                "sobelow": {"exit": 1, "stdout": json.dumps(sobelow)},
+                "doctor": {"exit": 1, "stdout": "Summary:\nPassed Modules: 0\nFailed Modules: 1\nDoctor validation has failed!\n"},
+                "inch": {"exit": 0, "stdout": "==> sample\nCompiling 1 file (.ex)\nGenerated sample app\n" + json.dumps(inch)},
+                "deps.audit": {"exit": 1, "stdout": json.dumps(audit)}}
+        proc, doc = self.module(spec, "dialyzer,credo,sobelow,doctor,inch,mix_audit")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertEqual(doc["status"], "ok", doc)
+        self.assertTrue(all(row["status"] == "ok" for row in doc["extras"]["external_tools"]), doc)
+        self.assert_native_finding(doc)
+        expected = {"dialyzer": 1, "credo": 1, "sobelow": 1, "doctor": 1, "inch": 6, "mix_audit": 1}
+        for tool, count in expected.items():
+            rows = [row for row in doc["findings"] if row.get("extras", {}).get("tool") == tool]
+            self.assertEqual(len(rows), count, (tool, doc))
+
+    def test_partial_reports_preserve_findings_in_text_json_and_sarif(self):
+        spec = {"credo": {"exit": 16, "stdout": json.dumps({"issues": [self.credo()]})},
+                "dialyzer": {"exit": 70, "stderr": "unable to read PLT"}}
+        for fmt in ("text", "json", "sarif"):
+            with self.subTest(fmt=fmt):
+                proc, doc = self.module(spec, "credo,dialyzer", fmt)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assert_native_finding(doc)
+                self.assertTrue(any(row["rule"].startswith("ex.credo.") for row in doc["findings"]))
+                if fmt == "text":
+                    self.assertIn("Partial: [ANALYZER_ERROR]", proc.stdout)
+                    self.assertIn("Optional analyzer dialyzer: partial", proc.stdout)
+                elif fmt == "json":
+                    self.assertEqual(json.loads(proc.stdout)["findings"], doc["findings"])
+                else:
+                    run = json.loads(proc.stdout)["runs"][0]
+                    self.assertFalse(run["invocations"][0]["executionSuccessful"])
+                    self.assertTrue(any(row["ruleId"].startswith("ex.credo.") for row in run["results"]))
+                    self.assertTrue(any(row["ruleId"] == "ex.error.unhandled-file-result" for row in run["results"]))
+
+    def test_real_deadline_retains_output_and_is_not_credo_finding_exit_124(self):
+        report = json.dumps({"issues": [self.credo()]})
+        proc, doc = self.module({"credo": {"stdout": report, "sleep": 3}}, env={"EX_TIMEOUT": "0.2"})
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("timed out", proc.stderr)
+        self.assertTrue(any(row["rule"].startswith("ex.credo.") for row in doc["findings"]))
+
+    def test_missing_tasks_are_optional_but_broken_mix_help_is_partial(self):
+        proc, doc = self.module({})
+        self.assertEqual(doc["status"], "ok", proc.stderr)
+        self.assertEqual(doc["extras"]["external_tools"][0]["status"], "skipped")
+        proc, doc = self.module({"credo": {"help_exit": 1, "help_stderr": "cannot load Mix project"}})
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("availability check exited 1", proc.stderr)
+        self.assertEqual(doc["extras"]["external_tools"][0]["status"], "partial")
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        self.assertTrue(all(call[1] == "help" for call in calls))
+
+    def test_disabled_or_skipped_tools_do_not_launch(self):
+        for extra in (("--no-mix",), ("--skip=16",)):
+            proc, doc = self.module({"credo": {"exit": 70}}, extra=extra)
+            self.assertEqual(doc["status"], "ok", proc.stderr)
+            self.assertEqual(doc["extras"]["external_tools"], [])
+            self.assertFalse(self.calls.exists())
+
+    def test_tools_refresh_on_native_cache_hits_and_recover_after_failure(self):
+        proc, first = self.module({"credo": {"stdout": json.dumps({"issues": [self.credo()]})}})
+        self.assertEqual(first["status"], "ok", proc.stderr)
+        proc, failed = self.module({"credo": {"exit": 70}})
+        self.assertEqual(proc.returncode, 2)
+        self.assertGreater(failed["extras"]["profile"]["cache_hits"], 0)
+        self.assert_native_finding(failed)
+        proc, recovered = self.module({"credo": {"stdout": '{"issues": []}'}})
+        self.assertEqual(recovered["status"], "ok", proc.stderr)
+        self.assertGreater(recovered["extras"]["profile"]["cache_hits"], 0)
+        self.assertFalse(any(row["rule"].startswith("ex.credo.") for row in recovered["findings"]))
+
+    def test_malformed_rows_and_truncated_reports_keep_valid_diagnostics(self):
+        valid = self.credo()
+        count, rows, errors = self.parse("credo", {"issues": [None, valid, {"filename": "broken"}, valid]})
+        self.assertEqual((count, len(rows)), (2, 2))
+        self.assertTrue(errors)
+        count, rows, errors = self.parse("credo", ('{"issues": [' + json.dumps(valid) + ',').encode())
+        self.assertEqual((count, len(rows)), (1, 1))
+        self.assertTrue(any("incomplete report" in message for message in errors))
+
+    def test_selection_suppression_and_unknown_locations_preserve_exit_evidence(self):
+        self.source.write_text("# ubs:ignore[ex.credo.Credo.Check.Readability.ModuleDoc]\ndefmodule Sample do\nend\n")
+        count, rows, errors = self.parse("credo", {"issues": [
+            self.credo(line_no=2), self.credo(filename="lib/excluded.ex"),
+            self.credo(check="Credo.Check.Design.TagTODO", line_no=None, column=None)]})
+        self.assertEqual(count, 3)
+        self.assertEqual(len(rows), 1, rows)
+        self.assertEqual((rows[0]["line"], rows[0]["col"]), (1, 1))
+        self.assertFalse(errors)
+
+    def test_compact_json_is_streamed_without_a_total_report_size_limit(self):
+        report = {"issues": [self.credo(message=f"Documentation issue {n}") for n in range(40)]}
+        with patch.object(external_tools, "OUTPUT_RECORD_LIMIT", 512):
+            count, rows, errors = self.parse("credo", report)
+        self.assertEqual((count, len(rows)), (40, 40))
+        self.assertFalse(errors, errors)
+
+    def test_text_output_errors_keep_later_valid_diagnostics(self):
+        for invalid in (b"\xff\n", b"x" * 300 + b"\n"):
+            for tool, report in (("dialyzer", b"lib/sample.ex:3:1:no_return Function has no local return\ndone (warnings were emitted)\n"),
+                                 ("doctor", b"Failed Modules: 1\nDoctor validation has failed!\n")):
+                with self.subTest(tool=tool, invalid=invalid[:10]):
+                    sink, errors = io.StringIO(), []
+                    findings = external_tools.ElixirFindings([self.source], self.project, sink)
+                    with patch.object(external_tools, "OUTPUT_RECORD_LIMIT", 256):
+                        count = findings.text_report(tool, io.BytesIO(invalid + report), errors)
+                    self.assertEqual(count, 1)
+                    self.assertEqual(len(sink.getvalue().splitlines()), 1)
+                    self.assertTrue(errors)
+
+    def test_valid_empty_reports_are_complete_for_every_tool(self):
+        groups = {"high_confidence": [], "medium_confidence": [], "low_confidence": []}
+        spec = {"dialyzer": {"stdout": "done (passed successfully)\n"},
+                "credo": {"stdout": '{"issues": []}'},
+                "sobelow": {"stdout": json.dumps({"findings": groups, "total_findings": 0})},
+                "doctor": {"stdout": "Failed Modules: 0\nDoctor validation has passed!\n"},
+                "inch": {"stdout": '{"results": []}'},
+                "deps.audit": {"stdout": '{"pass": true, "vulnerabilities": []}'}}
+        proc, doc = self.module(spec, "dialyzer,credo,sobelow,doctor,inch,mix_audit")
+        self.assertEqual(doc["status"], "ok", proc.stderr)
+        self.assertTrue(all(row["status"] == "ok" for row in doc["extras"]["external_tools"]))
+        self.assertFalse(any(row.get("extras", {}).get("tool") for row in doc["findings"]))
+
+    def test_no_report_or_empty_finding_exit_never_means_clean(self):
+        for report, code in (("", 0), ("{}", 0), ('{"issues": []}', 16),
+                             ('{"issues": []}', 128), ('{"issues": []} trailing', 0)):
+            with self.subTest(report=report, code=code):
+                proc, doc = self.module({"credo": {"stdout": report, "exit": code}})
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertEqual(doc["status"], "partial")
+                self.assert_native_finding(doc)
+
+    def test_standalone_audit_fallback_preserves_dependency_finding(self):
+        audit = self.bin / "mix_audit"
+        audit.write_text(self.mix_script)
+        audit.chmod(0o755)
+        report = {"pass": False, "vulnerabilities": [{
+            "dependency": {"package": "sample", "version": "1.0"},
+            "advisory": {"id": "TEST-ADVISORY", "title": "Upgrade required"}}]}
+        proc, doc = self.module({"deps.audit": {"missing": True, "exit": 1, "stdout": json.dumps(report)}}, "mix_audit")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertEqual(doc["status"], "ok")
+        row = next(row for row in doc["findings"] if row["rule"].startswith("ex.mix_audit."))
+        self.assertEqual(row["extras"]["scope"], "project")
+        self.assertEqual(Path(row["path"]).name, "mix.lock")
+
+    def test_retention_policy_refuses_external_scratch_before_launch(self):
+        proc, doc = self.module({"credo": {"stdout": '{"issues": []}'}}, env={"UBS_KEEP_TEMP": "1"})
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("cannot retain external Mix analyzer scratch", proc.stderr)
+        self.assertFalse(self.calls.exists())
+        self.assert_native_finding(doc)
+
+
 if __name__ == "__main__":
     unittest.main()

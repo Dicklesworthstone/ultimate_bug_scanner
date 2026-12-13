@@ -9,7 +9,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT%2BOpenAI%2FAnthropic%20Rider-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
-[![Version](https://img.shields.io/badge/version-5.5.268-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
+[![Version](https://img.shields.io/badge/version-5.5.269-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
 
 <div align="center">
 
@@ -1918,6 +1918,26 @@ Completeness is scoped to the selected inputs, rules and enabled analyses; it
 does not claim coverage of excluded files, skipped categories or all possible
 bugs. Cross-file thresholds remain selection-dependent, so combining separately
 scanned subsets is not generally equivalent to scanning their union.
+
+### Elixir optional analyzers
+
+Enabled Dialyxir, Credo, Sobelow, Doctor, Inch, and MixAudit findings enter the
+same findings stream as native Elixir checks. JSON, NDJSON, text, and SARIF
+therefore retain their diagnostics and use consistent severity counts. Source
+findings respect file selection and suppression; dependency and project-wide
+documentation diagnostics retain explicit project scope.
+
+Missing Mix projects, executables, or recognized missing tasks remain optional.
+A failed availability check, analyzer crash, deadline, or malformed report
+produces partial coverage and exit 2 while preserving completed findings.
+Native finding exit codes are accepted only with a valid nonempty report;
+Credo's legitimate exit 124 is distinguished from an actual deadline.
+
+Optional tools run on every enabled invocation, outside the native source
+cache, so dependency or configuration changes remain visible on warm scans.
+The existing `--no-mix`, `--ex-tools`, and `--ex-timeout` controls still apply.
+With `UBS_KEEP_TEMP=1`, requested external Mix analyzers report incomplete
+coverage because their own scratch cannot be retained.
 
 ### Python dependency vulnerability audits
 

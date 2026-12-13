@@ -542,7 +542,8 @@ def _legacy_report(records: list[dict], version: str) -> dict:
 
 
 def _render_text(args, files: Sequence[Path], counters: dict[str, int],
-                  errors: list[str] | None = None) -> None:
+                  errors: list[str] | None = None,
+                  external_tools: list[dict] | None = None) -> None:
     """Render the legacy-format text report from the NDJSON sink."""
     import datetime
 
@@ -578,6 +579,9 @@ def _render_text(args, files: Sequence[Path], counters: dict[str, int],
         for rec in recs[:5]:
             lines.append(f"    {rec['path']}:{rec['line']}  {str(rec.get('message', ''))[:180]}")
 
+    for tool in external_tools or []:
+        detail = f" ({tool['reason']})" if tool.get("reason") else ""
+        lines.append(f"Optional analyzer {tool['tool']}: {tool['status']}{detail}")
     lines += [
         f"Critical issues: {counters['critical']}",
         f"Warning issues: {counters['warning']}",
@@ -608,6 +612,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--enable-new-analyzers", action="store_true",
                         help="run analyzers with no legacy counterpart (guards_elixir, narrowing_elixir)")
     parser.add_argument("--ast-rule-dir", default="", help="directory of ast-grep rules to run")
+    parser.add_argument("--ex-tools", default="", help="comma-separated optional Mix analyzers")
+    parser.add_argument("--ex-timeout", type=float, default=1200,
+                        help="deadline in seconds for each Mix analyzer and availability check")
     args = parser.parse_args(argv)
 
     if args.files_from in ("-", ""):
@@ -727,6 +734,17 @@ def main(argv: list[str] | None = None) -> int:
     cache_file = os.environ.get("UBS_CACHE_FILE") or (os.path.splitext(args.sink)[0] + ".cache")
     cache.write_stats(cache_file)
 
+    # Dependency databases, Mix configuration and installed tasks can change
+    # without a source edit. Optional findings belong to this invocation and
+    # the canonical sink, never to source-content cache entries.
+    external_tools = []
+    if 16 not in skip and args.ex_tools:
+        from ubs_core.external_tools import scan_elixir_tools
+        with open(args.sink, "a", encoding="utf-8") as sink_file:
+            external_tools = scan_elixir_tools(files, sink_file, args.project_dir,
+                                               args.ex_tools, args.ex_timeout, scan_errors)
+        scan_errors = list(dict.fromkeys(scan_errors))
+
     # The sink is the single source of truth: recount severities from it so
     # every layer (patterns, detectors, analyzers) is reflected in totals.
     counters = {"critical": 0, "warning": 0, "info": 0}
@@ -769,7 +787,7 @@ def main(argv: list[str] | None = None) -> int:
             # Legacy issue-64 payload (title + samples) carried inside the
             # module summary so the combined JSON keeps per-finding samples.
             "report": _legacy_report(records, args.version),
-            "extras": {"profile": profile_data},
+            "extras": {"profile": profile_data, "external_tools": external_tools},
         }
         if scan_errors:
             doc["module_error"] = "ANALYZER_ERROR"
@@ -781,7 +799,7 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.json_out).write_text(json.dumps(doc, ensure_ascii=False) + "\n", encoding="utf-8")
 
     if args.text_out:
-        _render_text(args, files, counters, scan_errors)
+        _render_text(args, files, counters, scan_errors, external_tools)
 
     for problem in scan_errors:
         sys.stderr.write(f"ubs-elixir: analysis incomplete: {problem}\n")

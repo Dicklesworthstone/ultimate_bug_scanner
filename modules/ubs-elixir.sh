@@ -73,7 +73,6 @@ USER_RULE_DIR=""
 CI_MODE=0
 FAIL_ON_WARNING=0
 INCLUDE_EXT="ex,exs,eex,heex,leex,sface"
-QUIET=0
 NO_COLOR_FLAG=0
 EXTRA_EXCLUDES=""
 SKIP_CATEGORIES=""
@@ -92,8 +91,6 @@ REPORT_JSON=""                         # --report-json=FILE: NDJSON findings rec
 FILES_FROM=""
 SARIF_OUT=""
 JSON_OUT=""
-
-CHECK="✓"; WARN="⚠"; INFO="ℹ"; BULLET="•"; FIRE="🔥"
 
 # Color handling
 USE_COLOR=1
@@ -168,7 +165,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     -v|--verbose) VERBOSE=1; DETAIL_LIMIT=10; shift;;
     --very-verbose) VERBOSE=2; DETAIL_LIMIT=25; shift;;
-    -q|--quiet)   VERBOSE=0; DETAIL_LIMIT=1; QUIET=1; shift;;
+    -q|--quiet)   VERBOSE=0; DETAIL_LIMIT=1; shift;;
     --format=*)   FORMAT="${1#*=}"; ubs_validate_format "$FORMAT"; shift;;
     --json-out=*) JSON_OUT="${1#*=}"; shift;;
     --sarif-out=*) SARIF_OUT="${1#*=}"; shift;;
@@ -230,7 +227,6 @@ is_machine_format(){ [[ "$FORMAT" == "json" || "$FORMAT" == "sarif" ]]; }
 
 # If machine format: silence all user-facing text immediately.
 if is_machine_format; then
-  QUIET=1
   USE_COLOR=0
 fi
 
@@ -286,24 +282,6 @@ PY
   rm -rf "$tmp_rules" 2>/dev/null || true
   exit 0
 fi
-
-say() { [[ "$QUIET" -eq 1 ]] && return 0; echo -e "$*"; }
-print_subheader() { say "\n${YELLOW}${BOLD}$BULLET $1${RESET}"; }
-print_finding() {
-  local severity=$1
-  case $severity in
-    good) local title=$2; say "  ${GREEN}${CHECK} OK${RESET} ${DIM}$title${RESET}" ;;
-    *)
-      local raw_count=$2; local title=$3; local description="${4:-}"
-      local count; count=$(printf '%s\n' "$raw_count" | awk 'END{print $0+0}')
-      case $severity in
-        critical) say "  ${RED}${BOLD}${FIRE} CRITICAL${RESET} ${WHITE}($count found)${RESET}"; say "    ${RED}${BOLD}$title${RESET}"; if [ -n "$description" ]; then say "    ${DIM}$description${RESET}" || true; fi ;;
-        warning)  say "  ${YELLOW}${WARN} Warning${RESET} ${WHITE}($count found)${RESET}"; say "    ${YELLOW}$title${RESET}"; if [ -n "$description" ]; then say "    ${DIM}$description${RESET}" || true; fi ;;
-        info)     say "  ${BLUE}${INFO} Info${RESET} ${WHITE}($count found)${RESET}"; say "    ${BLUE}$title${RESET}"; if [ -n "$description" ]; then say "    ${DIM}$description${RESET}" || true; fi ;;
-      esac
-      ;;
-  esac
-}
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Contract-v2 path (bead 0xjg.13): ONE file list (ubs_list_files), ONE python

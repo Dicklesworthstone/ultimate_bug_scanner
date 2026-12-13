@@ -101,7 +101,7 @@ if [[ "$UBS_KEEP_TEMP" == "1" ]]; then
   unset _ubs_arg
 fi
 
-UBS_VERSION="5.5.269"
+UBS_VERSION="5.5.270"
 # Installed releases prepare a complete, version-bound cache before publication.
 # This literal marker is parsed as data by the updater, never evaluated remotely.
 UBS_RELEASE_GENERATIONS=1
@@ -218,7 +218,7 @@ declare -A MODULE_CHECKSUMS=(
   [bash]='890aea9a06a6197e891627559a196b45e7a1021d57ee0f2c0d4e5c16138ebed8'
   [cpp]='ac87ada9d1423dfac557f9f9e6affb10521d39400edb9d0b75c9cb445ab07c5d'
   [csharp]='6263678db06e0a7d79c7a668d5a9fb1ec6a5849aac202bea8df89eeeab4224f4'
-  [elixir]='9c1556c927c46f039fe4e4eaf4865444506b4e70a4d1cc66f809b96542142904'
+  [elixir]='5a2b502c48b0ff645fe8787e5c5598ba535b69878adf0fba50cdee762634a460'
   [golang]='339c05225314d2c337007daa69b66d0ff244d98145d9cf98a7bcb9509afe0b07'
   [hcl]='d4943de77cb6eb45d8fbb4e582c570de0a74b594e694501a03d607f085140ccb'
   [java]='3f9154eae0c65cf5e0d8e23698e4ea769f15c6718c89ee986f28faf9d6c8ef1b'

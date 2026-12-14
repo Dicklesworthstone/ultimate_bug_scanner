@@ -602,6 +602,199 @@ CASES = (
 # wrapper closes that resource; returning a wrapper transfers it. Construction
 # can fail before use starts: invalid buffer sizes and unsupported charset names
 # must leave the original handle open unless an outer use/finally closes it.
+DEFAULT_ARGUMENT_CASES = (
+    Case("omitted_flag_preserves_returned_handle", '''
+        import java.io.FileInputStream
+        fun openStream(path: String, flag: Boolean = false): FileInputStream {
+            return FileInputStream(path)
+        }
+        fun safe(path: String) { openStream(path).use { it.read() } }
+        '''),
+    Case("omitted_flag_does_not_discharge_returned_handle", '''
+        import java.io.FileInputStream
+        fun openStream(path: String, flag: Boolean = false): FileInputStream {
+            return FileInputStream(path) // expect:unclosed
+        }
+        fun leak(path: String) { openStream(path) }
+        '''),
+    Case("default_acquisition_runs_for_empty_body", '''
+        import java.io.FileInputStream
+        fun unused(raw: FileInputStream = FileInputStream("input.bin")) {} // expect:unclosed
+        fun f() { unused() }
+        '''),
+    Case("transitive_call_transfers_default_handle", '''
+        import java.io.FileInputStream
+        fun open(raw: FileInputStream = FileInputStream("input.bin")): FileInputStream = raw // expect:unclosed
+        fun forward(): FileInputStream = open()
+        fun f() { forward() }
+        '''),
+    Case("transitive_call_manages_default_handle", '''
+        import java.io.FileInputStream
+        fun open(raw: FileInputStream = FileInputStream("input.bin")): FileInputStream = raw
+        fun forward(): FileInputStream = open()
+        fun f() { forward().use { it.read() } }
+        '''),
+    Case("default_alias_observes_earlier_default", '''
+        import java.io.FileInputStream
+        fun release(raw: FileInputStream = FileInputStream("input.bin"), copy: FileInputStream = raw) {
+            copy.close()
+        }
+        fun f() { release() }
+        '''),
+    Case("default_flag_observes_explicit_argument", '''
+        import java.io.FileInputStream
+        import java.io.InputStream
+        fun release(raw: InputStream, flag: Boolean, cleanup: Boolean = flag) {
+            if (cleanup) raw.close()
+        }
+        fun f() {
+            val raw = FileInputStream("input.bin")
+            release(raw, true)
+        }
+        '''),
+    Case("default_close_keeps_callee_parameter_identity", '''
+        import java.io.FileInputStream
+        import java.io.InputStream
+        fun release(target: InputStream, ignored: Unit = target.close()) {}
+        fun f() {
+            FileInputStream("outer.bin").use { target ->
+                FileInputStream("inner.bin").use { other ->
+                    release(other)
+                    target.read()
+                    other.read() // expect:closed
+                }
+            }
+        }
+        '''),
+    Case("default_callback_captures_earlier_parameter", '''
+        import java.io.FileInputStream
+        import java.io.InputStream
+        fun release(raw: InputStream, cleanup: () -> Unit = { raw.close() }) { cleanup() }
+        fun f() {
+            val raw = FileInputStream("input.bin")
+            release(raw)
+        }
+        '''),
+    Case("default_uses_lexical_capture_at_call_time", '''
+        import java.io.FileInputStream
+        fun f() {
+            FileInputStream("input.bin").use { raw ->
+                fun release(ignored: Unit = raw.close()) {}
+                release()
+                raw.read() // expect:closed
+            }
+        }
+        '''),
+    Case("explicit_argument_skips_unused_default", '''
+        import java.io.FileInputStream
+        fun unused(raw: FileInputStream = FileInputStream("unused.bin")) {}
+        fun f() { FileInputStream("input.bin").use { unused(it) } }
+        '''),
+    Case("default_acquisition_repeats_at_each_call", '''
+        import java.io.FileInputStream
+        fun open(raw: FileInputStream = FileInputStream("input.bin")): FileInputStream = raw // expect:unclosed
+        fun f() {
+            open().close()
+            open().read()
+        }
+        '''),
+    Case("explicit_argument_effect_precedes_default", '''
+        import java.io.FileInputStream
+        import java.io.InputStream
+        fun closed(raw: InputStream): InputStream { raw.close(); return raw }
+        fun inspect(raw: InputStream, value: Int = raw.read()) {} // expect:closed
+        fun f() { FileInputStream("input.bin").use { inspect(closed(it)) } }
+        '''),
+    Case("throwing_default_skips_later_defaults_and_body", '''
+        import java.io.FileInputStream
+        import java.io.InputStream
+        fun stop(): Unit { throw IllegalStateException("stop") }
+        fun release(raw: InputStream, first: Unit = stop(), second: Unit = raw.close()) { raw.close() }
+        fun f() {
+            val raw = FileInputStream("input.bin") // expect:unclosed
+            release(raw)
+        }
+        '''),
+    Case("throwing_later_default_keeps_acquisition_obligation", '''
+        import java.io.FileInputStream
+        fun stop(): Unit { throw IllegalStateException("stop") }
+        fun release(raw: FileInputStream = FileInputStream("input.bin"), done: Unit = stop()) { raw.close() } // expect:unclosed
+        fun f() { release() }
+        '''),
+    Case("default_branch_keeps_unclosed_path", '''
+        import java.io.FileInputStream
+        import java.io.InputStream
+        fun release(raw: InputStream, flag: Boolean, done: Unit = if (flag) raw.close() else Unit) {}
+        fun f(flag: Boolean) {
+            val raw = FileInputStream("input.bin") // expect:unclosed
+            release(raw, flag)
+        }
+        '''),
+    Case("if_expression_selects_resource_identity", '''
+        import java.io.FileInputStream
+        fun f(flag: Boolean) {
+            val raw = if (flag) FileInputStream("first.bin") else FileInputStream("second.bin")
+            raw.use { it.read() }
+        }
+        '''),
+    Case("if_expression_keeps_default_condition_and_branch", '''
+        import java.io.FileInputStream
+        import java.io.InputStream
+        fun release(raw: InputStream, flag: Boolean = true,
+                    done: Unit = if (flag) raw.close() else {}) {}
+        fun f() {
+            val raw = FileInputStream("input.bin")
+            release(raw)
+        }
+        '''),
+)
+
+DEFAULT_ARGUMENT_UNSUPPORTED_CASES = (
+    Case("missing_required_parameter", '''
+        fun helper(required: Int, optional: Int = 1) {}
+        fun f() { helper() }
+        '''),
+    Case("extra_positional_parameter", '''
+        fun helper(optional: Int = 1) {}
+        fun f() { helper(1, 2) }
+        '''),
+    Case("named_helper_arguments_need_binding", '''
+        import java.io.InputStream
+        fun release(raw: InputStream, done: Unit = raw.close()) {}
+        fun f(raw: InputStream) { release(raw = raw) }
+        '''),
+    Case("vararg_helper_needs_argument_mapping", '''
+        fun helper(vararg values: Int) {}
+        fun f() { helper(1) }
+        '''),
+    Case("omission_before_trailing_lambda_needs_mapping", '''
+        import java.io.InputStream
+        fun release(raw: InputStream, ignored: Boolean = false, action: () -> Unit = {}) { action() }
+        fun f(raw: InputStream) { release(raw) { raw.close() } }
+        '''),
+    Case("self_referencing_default_is_not_outer_binding", '''
+        import java.io.InputStream
+        fun f(raw: InputStream) {
+            fun release(raw: InputStream = raw) { raw.close() }
+            release()
+        }
+        '''),
+    Case("later_default_parameter_is_uninitialized", '''
+        fun helper(first: Int = second, second: Int = 1) {}
+        fun f() { helper() }
+        '''),
+    Case("abrupt_default_is_not_a_body_return", '''
+        fun helper(first: Unit = return) {}
+        fun f() { helper() }
+        '''),
+    Case("overloaded_default_helper_needs_resolution", '''
+        import java.io.FileInputStream
+        fun release(raw: FileInputStream) {}
+        fun release(raw: FileInputStream, flag: Boolean = false) { raw.close() }
+        fun f() { val raw = FileInputStream("input.bin"); release(raw) }
+        '''),
+)
+
 WRAPPER_CASES = (
     Case("buffered_input_use", '''
         import java.io.FileInputStream
@@ -1854,6 +2047,18 @@ class KotlinResourceAnalyzerTests(LoggedResourceCase):
     def test_selected_resource_bindings_and_exit_paths(self):
         self.check_cases(CASES)
 
+    def test_default_arguments_and_inline_if_resource_paths(self):
+        self.check_cases(DEFAULT_ARGUMENT_CASES)
+
+    def test_unsupported_default_argument_binding_is_explicit(self):
+        for case in DEFAULT_ARGUMENT_UNSUPPORTED_CASES:
+            with self.subTest(case=case.name):
+                directory, source = self.fixture(case)
+                sink, errors = io.StringIO(), []
+                kotlin_scan.scan_analyzers([source], sink, ONLY_RESOURCE, errors=errors)
+                (directory / "result.json").write_text(json.dumps({"errors": errors, "sink": sink.getvalue()}, indent=2) + "\n", encoding="utf-8")
+                self.assertTrue(errors, (case.name, "unsupported helper binding must remain incomplete"))
+
     def test_stream_wrapper_identity_and_construction_failures(self):
         self.check_cases(WRAPPER_CASES)
 
@@ -2054,6 +2259,44 @@ class KotlinResourceCliTests(LoggedResourceCase):
                     self.assertTrue(location["artifactLocation"]["uri"].endswith("Input.kt"), record)
                     actual.append((record["ruleId"], location["region"]["startLine"]))
         self.assertEqual(sorted(actual), case.expected, payload)
+
+    def test_default_argument_calls_through_public_formats(self):
+        names = {"omitted_flag_preserves_returned_handle", "transitive_call_transfers_default_handle",
+                 "default_close_keeps_callee_parameter_identity"}
+        for case in (case for case in DEFAULT_ARGUMENT_CASES if case.name in names):
+            for meta in (False, True):
+                for fmt in ("json", "sarif"):
+                    with self.subTest(case=case.name, meta=meta, format=fmt):
+                        result, payload = self.scan(case, meta=meta, fmt=fmt)
+                        self.assertEqual(result.returncode, 1 if case.expected else 0,
+                                         (result.stdout, result.stderr))
+                        if fmt == "sarif":
+                            self.assert_sarif(case, payload)
+                            self.assertFalse(any(inv.get("executionSuccessful") is False
+                                                 for run in payload["runs"] for inv in run.get("invocations", [])), payload)
+                        else:
+                            self.assertEqual(payload["status"], "ok", payload)
+                            self.assert_records(case, self.meta_records(payload) if meta else payload["findings"])
+                            totals = payload["totals"] if meta else payload
+                            self.assertEqual(totals["critical"], 0, payload)
+                            self.assertEqual(totals["warning"], len(case.expected), payload)
+
+    def test_unsupported_default_arguments_remain_publicly_partial(self):
+        case = DEFAULT_ARGUMENT_UNSUPPORTED_CASES[0]
+        flags = ("--skip=" + ",".join(map(str, sorted(ONLY_RESOURCE))),)
+        for meta in (False, True):
+            for fmt in ("json", "sarif"):
+                with self.subTest(meta=meta, format=fmt):
+                    result, payload = self.scan(case, meta=meta, fmt=fmt, flags=flags)
+                    self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
+                    self.assertIn("helper arguments", result.stdout + result.stderr)
+                    if fmt == "sarif":
+                        self.assertTrue(any(inv.get("executionSuccessful") is False
+                                            for run in payload["runs"] for inv in run.get("invocations", [])), payload)
+                    else:
+                        self.assertEqual(payload["status"], "partial", payload)
+                        if not meta:
+                            self.assertEqual(payload["module_error"], "ANALYZER_ERROR", payload)
 
     def test_public_json_sarif_and_exact_totals(self):
         for case in (PUBLIC_UNSAFE, PUBLIC_SAFE, PUBLIC_WRAPPERS_UNSAFE, PUBLIC_WRAPPERS_SAFE,

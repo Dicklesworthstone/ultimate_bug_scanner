@@ -13,7 +13,7 @@ pretending that a nested return or an unsupported branch proves non-nullness.
 """
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field, replace
 import re
 import sys
@@ -73,6 +73,23 @@ class NullParser(Parser):
         self.text, self.code, self.kotlin = model.text, model.code, True
         self.pairs = {model.tokens[low].start: model.tokens[high].start for low, high in model.pairs.items()}
         self.definitions = {model.tokens[fn.declaration].start: fn for fn in model.functions}
+        # The lexical frontend stops simple expressions at else. Both native
+        # interpreters need the whole expression-bodied function and its scope.
+        positions = [token.start for token in model.tokens]
+        functions = []
+        for function in model.functions:
+            if function.expression and model.value(function.start) in {"if", "try"}:
+                _, finish = self.statement(positions[function.start], len(self.code))
+                end = bisect_left(positions, finish)
+                if end > function.end:
+                    for name, bindings in model.bindings.items():
+                        model.bindings[name] = [replace(binding, high=end)
+                            if binding.low == function.start and binding.high == function.end else binding
+                            for binding in bindings]
+                    function = replace(function, end=end)
+            functions.append(function)
+        model.functions = functions
+        self.definitions = {model.tokens[fn.declaration].start: fn for fn in functions}
 
     def end_statement(self, start, end):
         index = start
@@ -81,11 +98,19 @@ class NullParser(Parser):
             char = self.code[index]
             if char in ";}":
                 return index
-            if re.match(r"else\b", self.code[index:end]) and (index == 0 or not self.code[index - 1].isalnum()):
-                return index
+            boundary = index == 0 or not (self.code[index - 1].isalnum() or self.code[index - 1] == "_")
+            if boundary:
+                if index > start and re.match(r"if\s*\(", self.code[index:end]):
+                    conditional, following = self.statement(index, end)
+                    if not conditional.otherwise:
+                        raise ValueError("Kotlin if expression needs an else branch; analysis is incomplete")
+                    index = following
+                    continue
+                if re.match(r"else\b", self.code[index:end]):
+                    return index
             if char in "\r\n":
                 before, after = self.code[start:index].rstrip(), self.code[index:end].lstrip()
-                if not before.endswith(("=", ".", "?.", "?:", ",", "&&", "||", "+", "-", "->")) and not after.startswith((".", "?.", "?:", "&&", "||")):
+                if before.endswith(("++", "--")) or (not before.endswith(("=", ".", "?.", "?:", ",", "&&", "||", "+", "-", "->")) and not after.startswith((".", "?.", "?:", "&&", "||"))):
                     return index
             if index in self.pairs:
                 index = self.pairs[index]
@@ -132,6 +157,22 @@ class NullParser(Parser):
         if re.match(r"(?:require|synchronized)\s*\(", self.code[start:end]):
             finish = self.end_statement(start, end)
             return Statement(start, finish), finish
+        conditional = re.match(r"if\s*\(", self.code[start:end])
+        if conditional:
+            opening = start + conditional.end() - 1
+            close = self.pairs[opening]
+            body, following = self.statement(self.skip(close + 1, end), end)
+            items = body.body if body.kind == "block" else (body,)
+            # An empty branch evaluates to Unit. Preserve its presence: an
+            # explicit else {} is not an absent else, nor a deferred lambda.
+            items = items or (Statement(body.start + 1, body.end - 1),)
+            otherwise = ()
+            tail = self.skip(following, end)
+            if re.match(r"else\b", self.code[tail:end]):
+                alternate, following = self.statement(self.skip(tail + 4, end), end)
+                otherwise = alternate.body if alternate.kind == "block" else (alternate,)
+                otherwise = otherwise or (Statement(alternate.start + 1, alternate.end - 1),)
+            return Statement(start, following, "if", items, otherwise, (opening + 1, close)), following
         control = re.match(r"(?:if|while|for)\s*\(|do\b|[{}]|(?:package|import|class|interface|enum|object|@interface)\b", self.code[start:end])
         if control:
             return super().statement(start, end)
@@ -407,6 +448,8 @@ class NullFlow:
             statement, finish = self.parser.statement(start, end)
             if self.code[finish:end].strip():
                 raise ValueError("Unsupported Kotlin compound null expression; analysis is incomplete")
+            if statement.kind == "if" and not statement.otherwise:
+                raise ValueError("Kotlin if expression needs an else branch; analysis is incomplete")
             return self.flow((statement,), [state])
         cast = self.operator(start, end, ("as?", "as "))
         if cast:

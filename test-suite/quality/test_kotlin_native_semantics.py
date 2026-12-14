@@ -223,6 +223,63 @@ NULL_CASES = (
         }''', NEGATIVE),
 )
 
+IF_EXPRESSION_CASES = (
+    Case("if_expression_null_guard", '''
+        fun pick(flag: Boolean, a: String?, b: String?): Int {
+            val value = if (flag) a else b
+            if (value == null) return 0
+            return value!!.length
+        }'''),
+    Case("if_expression_nullable_join", '''
+        fun pick(flag: Boolean, value: String): Int {
+            val result = if (flag) value else null
+            return result!!.length // expect-finding
+        }''', NULLABLE),
+    Case("if_expression_dangling_else", '''
+        fun pick(first: Boolean, second: Boolean, value: String): Int {
+            val result = if (first) if (second) value else null else value
+            return result!!.length // expect-finding
+        }''', NULLABLE),
+    Case("if_expression_multiline_else", '''
+        fun pick(flag: Boolean, a: String?, b: String?): Int {
+            val value = if (flag)
+                a
+            else
+                b
+            if (value == null) return 0
+            return value!!.length
+        }'''),
+    Case("if_expression_empty_else_keeps_null_branch", '''
+        fun pick(flag: Boolean): Int {
+            val value = if (flag) null else {}
+            return value!!.hashCode() // expect-finding
+        }''', NULLABLE),
+    Case("if_expression_empty_then_is_unit", '''
+        fun pick(flag: Boolean): Int {
+            val value = if (flag) {} else null
+            if (value == null) return 0
+            return value!!.hashCode()
+        }'''),
+    Case("if_expression_identifier_ending_else", '''
+        fun pick(flag: Boolean, name_else: String): Int {
+            val value = if (flag) name_else else "safe"
+            return value!!.length
+        }'''),
+    Case("if_expression_function_body_keeps_else", '''
+        fun pick(flag: Boolean): Int = if (flag) 0 else run {
+            val value: String? = null
+            value!!.length // expect-finding
+        }
+        ''', NULLABLE),
+    Case("if_expression_inside_outer_branch", '''
+        fun pick(first: Boolean, second: Boolean, input: String?): Int {
+            var value: String? = "safe"
+            if (first) value = if (second) input else "safe" else value = null
+            if (value == null) return 0
+            return value!!.length
+        }'''),
+)
+
 COROUTINE_CASES = (
     Case("cancellation_explicit_swallowed", '''
         import kotlinx.coroutines.CancellationException
@@ -1342,7 +1399,7 @@ WAIT_CANCELLATION_CASES = (
             catch (problem: Exception) { println(problem.message) }
         }'''),
 )
-CASES = NULL_CASES + COROUTINE_CASES + BUILDER_CASES + BROAD_CANCELLATION_CASES + WAIT_CANCELLATION_CASES
+CASES = NULL_CASES + IF_EXPRESSION_CASES + COROUTINE_CASES + BUILDER_CASES + BROAD_CANCELLATION_CASES + WAIT_CANCELLATION_CASES
 BY_NAME = {case.name: case for case in CASES}
 
 
@@ -1419,6 +1476,9 @@ class KotlinNativeAnalyzerTests(LoggedKotlinCase):
 
     def test_null_binding_and_control_flow(self):
         self.check_cases(NULL_CASES)
+
+    def test_if_expressions_preserve_branch_values_and_boundaries(self):
+        self.check_cases(IF_EXPRESSION_CASES)
 
     def test_coroutine_api_identity_context_and_ownership(self):
         self.check_cases(COROUTINE_CASES)
@@ -1600,6 +1660,9 @@ class KotlinNativeCliTests(LoggedKotlinCase):
     def test_builder_receivers_through_public_formats(self):
         self.check_public_cases(("job_typed_snapshot_chain", "job_named_start_io_dispatcher",
                                  "job_named_start_before_parent", "job_detached_alias_resets_io"))
+
+    def test_if_expressions_through_public_formats(self):
+        self.check_public_cases(("if_expression_null_guard", "if_expression_empty_else_keeps_null_branch"))
 
     def check_public_cases(self, names):
         for name in names:

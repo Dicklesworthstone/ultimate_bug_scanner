@@ -203,27 +203,21 @@ class Ownership:
         self.parser = ResourceParser(self.model)
         self.text, self.code = text, self.model.code
         self.positions = [token.start for token in self.model.tokens]
-        # The coroutine frontend's simple-expression endpoint stops at else.
-        # Resource helpers need the complete if/try expression, including its
-        # parameter scope, without changing the other Kotlin analyzers.
-        functions = []
         for function in self.model.functions:
-            if function.expression and self.model.value(function.start) in {"if", "try"}:
-                _, finish = self.parser.statement(self.offset(function.start), len(self.code))
-                end = self.token(finish)
-                if end > function.end:
-                    for name, bindings in self.model.bindings.items():
-                        self.model.bindings[name] = [replace(binding, high=end)
-                            if binding.low == function.start and binding.high == function.end else binding
-                            for binding in bindings]
-                    function = replace(function, end=end)
-            functions.append(function)
-        self.model.functions = functions
-        self.parser.definitions = {self.offset(function.declaration): function for function in functions}
+            # Defaults execute in the callee's parameter scope, before its
+            # body. Keep body-local declarations out of that scope.
+            closing = self.model.pairs[function.parameters]
+            for name, bindings in self.model.bindings.items():
+                self.model.bindings[name] = [replace(binding, low=function.parameters + 1)
+                    if function.parameters < binding.declaration < closing
+                    and binding.low == function.start and binding.high == function.end else binding
+                    for binding in bindings]
         self.functions = {fn.name: fn for fn in self.model.functions}
         self.function_declarations = {fn.declaration: fn for fn in self.model.functions}
+        self.calls = {call.name: call for call in self.model.calls}
         self.active_calls: list[int] = []
         self.initializers: list[int] = []
+        self.unbound_defaults: frozenset[int] = frozenset()
         self.resources: dict[ResourceId, tuple[str, int]] = {}
         self.findings: dict[tuple[str, int], str] = {}
 
@@ -295,6 +289,8 @@ class Ownership:
 
     def value(self, state: State, name: str, token: int) -> Value:
         key = self.key(name, token)
+        if key in self.unbound_defaults:
+            raise ValueError("Uninitialized Kotlin default parameter; analysis is incomplete")
         if name == "this":
             return state.receiver
         if name == "it":
@@ -714,6 +710,15 @@ class Ownership:
                         return True
                     called = self.functions.get(self.key(value.symbol or word, index))
                     if called is not None:
+                        call = self.calls.get(index)
+                        if call is not None:
+                            actual = (len(list(self.model.parts(call.arguments + 1, self.model.pairs[call.arguments])))
+                                      if call.arguments is not None else 0) + (call.block is not None)
+                            expected = len(list(self.model.parts(called.parameters + 1, self.model.pairs[called.parameters])))
+                            if actual != expected:
+                                # A forwarding helper must not hide defaults
+                                # (or invalid arity) in a reachable callee.
+                                return True
                         pending.append(called)
                 index += 1
         return has_catch and uncertain_throw
@@ -722,6 +727,8 @@ class Ownership:
         keys = {self.key(self.model.value(index), index)
                 for index in range(opening + 1, self.model.pairs[opening])
                 if self.model.identifier(index)}
+        if keys & self.unbound_defaults:
+            raise ValueError("Uninitialized Kotlin default callback parameter; analysis is incomplete")
         captured = tuple(sorted((key, state.values[key]) for key in keys if key in state.values))
         implicit = tuple(scope for scope in state.implicit if any(
             self.model.value(index) == "it" and scope[0] < index < scope[1]
@@ -798,6 +805,8 @@ class Ownership:
             statement, finish = self.parser.statement(self.offset(low), self.offset(high))
             if self.code[finish:self.offset(high)].strip():
                 raise ValueError("Unsupported Kotlin resource expression; analysis is incomplete")
+            if statement.kind == "if" and not statement.otherwise:
+                raise ValueError("Kotlin if expression needs an else branch; analysis is incomplete")
             return self.execute(statement, state)
         if high - low == 2 and word in {"+", "-"} and self.model.value(low + 1).isdigit():
             return self.result(state, Value(constant=word + self.model.value(low + 1)), start)
@@ -889,6 +898,8 @@ class Ownership:
                 opening = cursor
                 closing = self.model.pairs[opening]
                 arguments = list(self.model.parts(opening + 1, closing)) if symbol == "(" else []
+                positional = all(self.operator(a, b, {"="}) is None and self.model.value(a) != "*"
+                                 for a, b in arguments)
                 following = closing + 1
                 block = opening if symbol == "{" else None
                 if symbol == "(" and self.model.value(following) == "{" and following < high:
@@ -914,7 +925,8 @@ class Ownership:
                             output.append(after); continue
                         if block is not None:
                             values = (*values, self.closure(block, after))
-                        output.extend(self.call(callable_value, target, values, name_position, after))
+                        output.extend(self.call(callable_value, target, values, name_position, after,
+                                                positional=positional, trailing=block is not None))
                 states, cursor, receiver = self.unique(output), following, {}
                 continue
             if symbol == "!!":
@@ -946,7 +958,7 @@ class Ownership:
         return states
 
     def call(self, callable_value: Value, receiver: Value, arguments: tuple[Value, ...],
-             token: int, state: State) -> list[State]:
+             token: int, state: State, *, positional: bool = True, trailing: bool = False) -> list[State]:
         name, position = callable_value.symbol, self.offset(token)
         if state.unresolved_catch and self.resource_context(state, callable_value, receiver, *arguments):
             self.require_catch_proof(state)
@@ -997,10 +1009,22 @@ class Ownership:
             return self.result(state, UNKNOWN, position)
         function = self.functions.get(self.key(name, token))
         if function is not None and (not receiver.kind or function.receiver):
-            if (not self.selected(function.start, function.end, state)
+            parameters = self.parameters(function)
+            if (not positional or len(arguments) > len(parameters)
+                    or any(default is None for _, default, _ in parameters[len(arguments):])
+                    or (trailing and len(arguments) != len(parameters))):
+                raise ValueError("Unsupported Kotlin resource helper arguments; analysis is incomplete")
+            binding = self.binding(name, token)
+            if binding is not None and any(other.declaration != binding.declaration
+                    and other.declaration in self.functions
+                    and (other.low, other.high) == (binding.low, binding.high)
+                    for other in self.model.bindings.get(name, ())):
+                raise ValueError("Overloaded Kotlin resource helper needs resolution; analysis is incomplete")
+            if (len(arguments) == len(parameters)
+                    and not self.selected(function.start, function.end, state)
                     and not self.helper_requires_flow(function, state, receiver, arguments)):
                 return self.result(state, UNKNOWN, position)
-            return self.function(function, arguments, receiver, state)
+            return self.function(function, parameters, arguments, receiver, state)
         if receiver.kind in COMPRESSION_WRAPPERS and (name in COMPRESSION_IO[receiver.kind] or name == "close"):
             raise ValueError("Unknown Kotlin compression extension overload; analysis is incomplete")
         if receiver.kind == "java.io.File" and name in FILE_EXTENSIONS and self.builtin(name, token, name):
@@ -1091,32 +1115,63 @@ class Ownership:
                     branch.values[key] = value
         return states
 
-    def function(self, function, arguments: tuple[Value, ...], receiver: Value, state: State) -> list[State]:
+    def parameters(self, function) -> list[tuple[int, int | None, int]]:
+        parameters = []
+        for low, high in self.model.parts(function.parameters + 1, self.model.pairs[function.parameters]):
+            default = self.operator(low, high, {"="})
+            type_end = default if default is not None else high
+            if (not self.model.identifier(low) or self.model.value(low + 1) != ":"
+                    or type_end <= low + 2 or (default is not None and default + 1 >= high)):
+                raise ValueError("Unsupported Kotlin resource helper parameter; analysis is incomplete")
+            parameters.append((low, default + 1 if default is not None else None, high))
+        return parameters
+
+    def function(self, function, parameters: list[tuple[int, int | None, int]],
+                 arguments: tuple[Value, ...], receiver: Value, state: State) -> list[State]:
         if function.name in self.active_calls or len(self.active_calls) >= 32:
             raise AnalysisLimit("Recursive/deep Kotlin resource helper call; analysis is incomplete")
-        parameters = list(self.model.parts(function.parameters + 1, self.model.pairs[function.parameters]))
-        if len(arguments) != len(parameters):
-            raise ValueError("Unsupported Kotlin resource helper arguments; analysis is incomplete")
         local = {binding.declaration for values in self.model.bindings.values() for binding in values
-                 if function.start <= binding.low and binding.high <= function.end}
+                 if function.parameters < binding.low and binding.high <= function.end}
         saved = {key: state.values.get(key) for key in local}
-        for (low, _), value in zip(parameters, arguments):
+        for key in local:
+            state.values.pop(key, None)
+        for (low, _, _), value in zip(parameters, arguments):
             state.values[low] = value
         previous_receiver, previous_implicit = state.receiver, state.implicit
+        previous_unbound = self.unbound_defaults
         state.receiver = receiver
         state.implicit = tuple(scope for scope in previous_implicit if scope[0] < function.declaration < scope[1])
         self.active_calls.append(function.name)
         try:
+            output = [state]
+            for ordinal in range(len(arguments), len(parameters)):
+                key, default, end = parameters[ordinal]
+                self.unbound_defaults = previous_unbound | frozenset(item[0] for item in parameters[ordinal:])
+                evaluated = []
+                for branch in output:
+                    if branch.exit:
+                        evaluated.append(branch)
+                        continue
+                    for after in self.evaluate(self.offset(default), self.offset(end), branch):
+                        if after.exit and after.exit != "throw":
+                            raise ValueError("Unsupported Kotlin default argument exit; analysis is incomplete")
+                        if not after.exit:
+                            after.values[key] = after.result
+                        evaluated.append(after)
+                output = self.unique(evaluated)
+            self.unbound_defaults = previous_unbound
             low = function.start + (0 if function.expression else 1)
             high = function.end - (0 if function.expression else 1)
             if function.expression:
-                output = self.evaluate(self.offset(low), self.offset(high), state)
+                output = self.unique(after for branch in output
+                                     for after in self.evaluate(self.offset(low), self.offset(high), branch))
             else:
-                output = self.flow(self.parser.block(self.offset(low), self.offset(high)), [state])
+                output = self.flow(self.parser.block(self.offset(low), self.offset(high)), output)
                 for branch in output:
                     if not branch.exit:
                         branch.result = UNIT
         finally:
+            self.unbound_defaults = previous_unbound
             self.active_calls.pop()
         for branch in output:
             if branch.exit == "return":

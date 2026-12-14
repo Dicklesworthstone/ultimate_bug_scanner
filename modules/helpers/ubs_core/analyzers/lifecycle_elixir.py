@@ -101,6 +101,10 @@ class ElixirLifecycleEngine(ElixirEngine):
 
     def acquire(self, expr, state, family, call):
         if family not in self.families:
+            # Other enabled checks can still branch on a task batch. Keep
+            # the handle identity without opening a reportable obligation.
+            if family == 'task':
+                return state, Value('resource', family, identity=self.identity(expr))
             return state, Value('parameter', identity=self.identity(expr))
         identity = self.identity(expr)
         if identity in self.opened(state):
@@ -133,7 +137,7 @@ class ElixirLifecycleEngine(ElixirEngine):
     def transferred(self, value, state):
         if value.kind == 'resource':
             return {value.identity}
-        if value.kind == 'tuple':
+        if value.kind == 'tuple' or (value.kind == 'list' and value.finite):
             return set().union(*(self.transferred(item, state) for item in value.items))
         if self.references(value) & self.opened(state):
             raise ElixirSyntaxError('Elixir callback or collection ownership transfer needs additional '
@@ -311,9 +315,9 @@ class ElixirLifecycleEngine(ElixirEngine):
     def callback_unmatched(self, state):
         return [self.terminate(state)]
 
-    def invoke_callback(self, expr, callback, args, state):
+    def invoke_callback(self, expr, callback, args, state, *, iteration=None):
         inherited = self.opened(state)
-        results = super().invoke_callback(expr, callback, args, state)
+        results = super().invoke_callback(expr, callback, args, state, iteration=iteration)
         for after, value in results:
             self.observe(after, value, inherited)
         return results
@@ -350,6 +354,99 @@ class ElixirLifecycleEngine(ElixirEngine):
             if self.references(result) & self.opened(after):
                 raise ElixirSyntaxError(f'Elixir resource returned across a task process at line '
                                         f'{expr.token.line}; analysis is incomplete')
+
+    def batch_options(self, expr, canonical, args):
+        """Resolve timeout and the two distinct early-return policies."""
+        error = (f'Unresolved {canonical} arguments at line {expr.token.line}; '
+                 'analysis is incomplete')
+        if not args or args[0].kind != 'list' or not args[0].finite:
+            raise ElixirSyntaxError(error)
+        options = {}
+        if len(args) > 1:
+            if canonical == 'Task.yield_many' and args[1].kind in {'pair', 'list'}:
+                if all(item.kind == 'pair' for item in args[1:]):
+                    keywords = Value('list', items=args[1:], finite=True)
+                elif len(args) == 2 and args[1].kind == 'list' and args[1].finite:
+                    keywords = args[1]
+                else:
+                    raise ElixirSyntaxError(error)
+                entries = self.keyword_entries(keywords)
+                if entries is None:
+                    raise ElixirSyntaxError(error)
+                options = dict(entries)
+                if len(options) != len(entries) or options.keys() - {'timeout', 'limit', 'on_timeout'}:
+                    raise ElixirSyntaxError(error)
+            elif len(args) == 2:
+                options['timeout'] = args[1]
+            else:
+                raise ElixirSyntaxError(error)
+        timeout = options.get('timeout', Value('number', 5000))
+        infinite = timeout.kind == 'atom' and timeout.literal == 'infinity'
+        limit = options.get('limit')
+        policy = options.get('on_timeout', Value('atom', 'nothing'))
+        if not infinite and not (timeout.kind == 'number' and isinstance(timeout.literal, int)
+                                 and timeout.literal >= 0):
+            raise ElixirSyntaxError(error)
+        if limit is not None and not (limit.kind == 'number' and isinstance(limit.literal, int)
+                                      and limit.literal > 0):
+            raise ElixirSyntaxError(error)
+        if policy.kind != 'atom' or policy.literal not in {'nothing', 'kill_task', 'ignore'}:
+            raise ElixirSyntaxError(error)
+        return infinite, limit.literal if limit is not None else len(args[0].items), policy.literal
+
+    def task_batch(self, expr, canonical, args, state):
+        """Correlate each returned slot with its original monitor, in input order."""
+        infinite, limit, on_timeout = self.batch_options(expr, canonical, args)
+        tasks, seen = args[0].items, set()
+        for task in tasks:
+            self.budget.spend()
+            if (task.kind != 'resource' or task.literal != 'task' or task.identity in seen
+                    or 'closed' in state.checks.get(self.resource_key(task.identity), ())):
+                raise ElixirSyntaxError(f'Unknown or reused {canonical} handle at line '
+                                        f'{expr.token.line}; analysis is incomplete')
+            seen.add(task.identity)
+        values = tuple(Value(identity=(*self.identity(expr), 'reply', index))
+                       for index in range(len(tasks)))
+        if canonical == 'Task.await_many':
+            after = state.copy()
+            for task in tasks:
+                after.checks[self.resource_key(task.identity)] = frozenset({'closed'})
+            return [(after, Value('list', items=values, finite=True))]
+
+        # A limit can be reached by any subset of tasks, not necessarily a
+        # prefix. At infinity there are no timeouts, but the limit still
+        # leaves outstanding monitors. Keep each result paired with its
+        # handle so a later pattern, callback or shutdown selects exactly it.
+        target = min(limit, len(tasks))
+        pending = [((), 0)]
+        for index, (task, reply) in enumerate(zip(tasks, values)):
+            following = []
+            success = Value('tuple', items=(Value('atom', 'ok'), reply))
+            failure = Value('tuple', items=(Value('atom', 'exit'), reply))
+            for prefix, ready in pending:
+                self.budget.spend()
+                choices = (success, failure) if ready < target else ()
+                if not infinite or ready + len(tasks) - index - 1 >= target:
+                    choices += (Value('nil'),)
+                for result in choices:
+                    pair = Value('tuple', items=(task, result))
+                    following.append(((*prefix, pair), ready + int(result.kind != 'nil')))
+                if len(following) > 512:
+                    raise AnalysisLimit('Elixir Task.yield_many outcome limit exceeded; analysis is incomplete')
+            pending = following
+        outcomes = []
+        for items, ready in pending:
+            after = state.copy()
+            # Reaching the limit returns immediately without invoking the
+            # timeout policy, even if on_timeout is :ignore or :kill_task.
+            cancel = ready < limit and on_timeout != 'nothing'
+            for pair in items:
+                self.budget.spend()
+                task, result = pair.items
+                if result.kind != 'nil' or cancel:
+                    after.checks[self.resource_key(task.identity)] = frozenset({'closed'})
+            outcomes.append((after, Value('list', items=items, finite=True)))
+        return self.outcomes(outcomes)
 
     def task_call(self, expr, canonical, args, state):
         name = canonical.rsplit('.', 1)[-1]
@@ -416,6 +513,8 @@ class ElixirLifecycleEngine(ElixirEngine):
         canonical = f'{module}.{name}' if qualified else name
         if canonical in {'raise', 'throw', 'exit', 'Kernel.raise', 'Kernel.throw', 'Kernel.exit'}:
             return [self.terminate(state, name, args[0] if args else Value())]
+        if canonical in {'Task.await_many', 'Task.yield_many'} and module not in self.attributes:
+            return self.task_batch(expr, canonical, args, state)
         if canonical in {'Task.async', 'Task.Supervisor.async', 'Task.Supervisor.async_nolink',
                          'Task.start', 'Task.start_link', 'Task.Supervisor.start_child',
                          'Task.await', 'Task.yield', 'Task.shutdown', 'Task.ignore'}:
@@ -471,7 +570,8 @@ class ElixirLifecycleEngine(ElixirEngine):
         if canonical in {'Map.get', 'Map.fetch', 'Map.fetch!', 'Keyword.get', 'Keyword.fetch',
                          'Keyword.fetch!', 'List.first', 'hd', 'Kernel.hd', 'elem', 'Kernel.elem',
                          'get_in', 'is_binary', 'is_map', 'is_list', 'is_atom', 'is_integer',
-                         'is_nil', 'is_tuple', 'Enum.each', 'Enum.map'}:
+                         'is_nil', 'is_tuple', 'Enum.each', 'Enum.map', 'Enum.reduce',
+                         'Enum.filter', 'Enum.reject', 'Enum.any?', 'Enum.all?'}:
             return super().builtin(expr, module, name, args, state, qualified)
         if any(self.references(arg) & self.opened(state) for arg in args):
             raise ElixirSyntaxError(f'Unresolved Elixir resource or callback call {canonical} at line '

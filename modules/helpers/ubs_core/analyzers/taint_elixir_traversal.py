@@ -1749,11 +1749,12 @@ class ElixirEngine:
             if callback.kind != 'callback' or callback.identity not in self.closures:
                 raise ElixirSyntaxError(f'Unknown Elixir Enum.{name} callback at line {expr.token.line}; analysis is incomplete')
             pending = [(state, initial_acc)]
-            for item in collection.items:
+            for index, item in enumerate(collection.items):
                 self.budget.spend()
                 following = []
                 for before, acc in pending:
-                    for after, next_acc in self.invoke_callback(expr, callback, (item, acc), before):
+                    for after, next_acc in self.invoke_callback(expr, callback, (item, acc), before,
+                                                                iteration=index):
                         following.append((after, next_acc))
                 if len(following) > 512:
                     raise AnalysisLimit('Elixir enumeration state limit exceeded; analysis is incomplete')
@@ -1765,11 +1766,13 @@ class ElixirEngine:
         if callback.kind != 'callback' or callback.identity not in self.closures:
             raise ElixirSyntaxError(f'Unknown Elixir Enum.{name} callback at line {expr.token.line}; analysis is incomplete')
         pending = [(state, ())]
-        for item in collection.items:
+        # Repeated executions of the same callback site allocate distinct
+        # values, even when the input list contains duplicate items.
+        for index, item in enumerate(collection.items):
             self.budget.spend()
             following = []
             for before, values in pending:
-                for after, value in self.invoke_callback(expr, callback, (item,), before):
+                for after, value in self.invoke_callback(expr, callback, (item,), before, iteration=index):
                     following.append((after, (*values, value) if name == 'map' else ()))
             if len(following) > 512:
                 raise AnalysisLimit('Elixir enumeration state limit exceeded; analysis is incomplete')

@@ -575,6 +575,8 @@ class ElixirScopedPublicTests(LoggedCase):
 # https://hexdocs.pm/elixir/File.html#open/3
 # https://hexdocs.pm/elixir/Port.html#close/1
 # https://hexdocs.pm/elixir/Task.html#yield/2
+# https://hexdocs.pm/elixir/Task.html#await_many/2
+# https://hexdocs.pm/elixir/Task.html#yield_many/2
 # https://hexdocs.pm/elixir/Task.Supervisor.html#start_child/3
 LIFECYCLE_SCAN_ROOT = ROOT
 LIFECYCLE_RULES = {
@@ -1047,10 +1049,207 @@ ELIXIR_LIFECYCLE_CASES = (
           finish = fn -> File.close(io) end
           finish.()
         end'''),
+    ElixirLifecycleCase('await_many_only_observes_selected_aliases', '''
+        def run do
+          first = Task.async(fn -> :one end)
+          saved = first
+          first = Task.async(fn -> :two end) # LEAK:task
+          other = Task.Supervisor.async_nolink(Workers, fn -> :three end)
+          Task.await_many([other, saved], :infinity)
+          :ok
+        end'''),
+    ElixirLifecycleCase('await_many_helper_observes_exact_task_list', '''
+        alias Task, as: Jobs
+        def run do
+          one = Jobs.async(fn -> :one end)
+          two = Jobs.async(fn -> :two end)
+          [one, two] |> finish()
+        end
+        defp finish(tasks), do: Jobs.await_many(tasks)
+        '''),
+    ElixirLifecycleCase('await_many_one_branch_leaves_second_open', '''
+        def run(flag) do
+          first = Task.async(fn -> :one end)
+          second = Task.async(fn -> :two end) # LEAK:task
+          selected = if flag do
+            [first, second]
+          else
+            [first]
+          end
+          Task.await_many(selected, 100)
+          :ok
+        end'''),
+    ElixirLifecycleCase('await_many_shadow_does_not_discharge', '''
+        def run do
+          task = Task.async(fn -> :one end) # LEAK:task
+          await_many([task])
+          :ok
+        end
+        defp await_many(_tasks), do: :ok
+        '''),
+    ElixirLifecycleCase('yield_many_nil_keeps_each_monitor_outstanding', '''
+        def run do
+          first = Task.async(fn -> :one end) # LEAK:task
+          second = Task.async(fn -> :two end) # LEAK:task
+          Task.yield_many([first, second], 0)
+          :ok
+        end'''),
+    ElixirLifecycleCase('yield_many_observes_infinity', '''
+        def run do
+          task = Task.async(fn -> :ok end)
+          Task.yield_many([task], :infinity)
+          :ok
+        end'''),
+    ElixirLifecycleCase('yield_many_each_shutdown_handles_unfinished', '''
+        def run do
+          first = Task.async(fn -> :one end)
+          second = Task.Supervisor.async_nolink(Workers, fn -> :two end)
+          Task.yield_many([second, first], timeout: 10)
+          |> Enum.each(fn {task, result} -> result || Task.shutdown(task, :brutal_kill) end)
+          :ok
+        end'''),
+    ElixirLifecycleCase('yield_many_wrong_fallback_uses_exact_handle', '''
+        def run do
+          first = Task.async(fn -> :one end)
+          second = Task.async(fn -> :two end) # LEAK:task
+          [{saved, result}, {_, _}] = Task.yield_many([first, second])
+          result || Task.shutdown(saved)
+          :ok
+        end'''),
+    ElixirLifecycleCase('yield_many_returns_in_input_order', '''
+        def run do
+          first = Task.async(fn -> :one end) # LEAK:task
+          second = Task.async(fn -> :two end)
+          [{saved, result}, {_, _}] = Task.yield_many([second, first])
+          result || Task.ignore(saved)
+          :ok
+        end'''),
+    ElixirLifecycleCase('yield_many_ignore_on_timeout', '''
+        def run do
+          task = Task.async(fn -> :one end)
+          Task.yield_many([task], [timeout: 0, on_timeout: :ignore])
+          :ok
+        end'''),
+    ElixirLifecycleCase('yield_many_kill_on_timeout', '''
+        def run do
+          task = Task.async(fn -> :one end)
+          Task.yield_many([task], timeout: 0, on_timeout: :kill_task)
+          :ok
+        end'''),
+    ElixirLifecycleCase('yield_many_limit_does_not_trigger_timeout_cleanup', '''
+        def run do
+          first = Task.async(fn -> :one end) # LEAK:task
+          second = Task.async(fn -> :two end) # LEAK:task
+          Task.yield_many([first, second], timeout: :infinity, limit: 1, on_timeout: :ignore)
+          :ok
+        end'''),
+    ElixirLifecycleCase('yield_many_limit_any_ready_subset', '''
+        def run do
+          first = Task.async(fn -> :one end)
+          second = Task.async(fn -> :two end)
+          Task.yield_many([first, second], limit: 1, on_timeout: :kill_task)
+          |> Enum.each(fn {task, result} -> result || Task.ignore(task) end)
+          :ok
+        end'''),
+    ElixirLifecycleCase('mapped_task_instances_are_distinct', '''
+        def run do
+          [first, second] = Enum.map([:same, :same], fn x -> Task.async(fn -> x end) end) # LEAK:task
+          Task.await(first)
+          :ok
+        end'''),
+    ElixirLifecycleCase('mapped_task_list_transfers_to_caller', '''
+        def run do
+          tasks() |> Task.await_many()
+        end
+        defp tasks do
+          Enum.map([:one, :two], fn x -> Task.async(fn -> x end) end)
+        end'''),
+    ElixirLifecycleCase('mapped_files_are_independent', '''
+        def run do
+          [first, second] = Enum.map(["one", "two"], fn path -> File.open!(path) end) # LEAK:file
+          File.close(first)
+          :ok
+        end'''),
+    ElixirLifecycleCase('mapped_files_each_close', '''
+        def run do
+          files = Enum.map(["one", "two"], fn path -> File.open!(path) end)
+          Enum.each(files, fn file -> File.close(file) end)
+        end'''),
+    ElixirLifecycleCase('mapped_ports_are_independent', '''
+        def run do
+          [first, second] = Enum.map([1, 2], fn _ -> Port.open({:spawn_executable, "/bin/cat"}, []) end) # LEAK:port
+          Port.close(second)
+          :ok
+        end'''),
+    ElixirLifecycleCase('reduced_task_instances_are_distinct', '''
+        def run do
+          {_, selected} = Enum.reduce([1, 2], {:none, :none}, fn _, {_, previous} ->
+            {previous, Task.async(fn -> :ok end)} # LEAK:task
+          end)
+          Task.await_many([selected])
+          :ok
+        end'''),
+    ElixirLifecycleCase('yield_many_empty_has_no_callback', '''
+        def run do
+          Enum.each(Task.yield_many([], 0), fn _ ->
+            File.open!("unreachable")
+            :ok
+          end)
+        end'''),
+    ElixirLifecycleCase('await_many_timeout_in_a_selected_helper', '''
+        def run do
+          task = Task.async(fn -> :ok end)
+          wait([task], 10)
+        end
+        defp wait(tasks, timeout), do: Task.await_many(tasks, timeout)
+        '''),
+    ElixirLifecycleCase('predicate_callback_lifecycle_preserves_early_stop', '''
+        def run do
+          first = File.open!("first")
+          second = File.open!("second") # LEAK:file
+          Enum.any?([first, second], fn file ->
+            File.close(file)
+            true
+          end)
+          :ok
+        end'''),
 )
 
 
 ELIXIR_LIFECYCLE_INCOMPLETE = (
+    ElixirLifecycleCase('yield_many_outcome_budget', '''
+        def run do
+          tasks = Enum.map([1, 2, 3, 4, 5, 6], fn x -> Task.async(fn -> x end) end)
+          Task.yield_many(tasks)
+          :ok
+        end'''),
+    ElixirLifecycleCase('await_many_duplicate_handle', '''
+        def run do
+          task = Task.async(fn -> :ok end)
+          Task.await_many([task, task])
+        end'''),
+    ElixirLifecycleCase('await_many_already_consumed', '''
+        def run do
+          task = Task.async(fn -> :ok end)
+          Task.await(task)
+          Task.await_many([task])
+        end'''),
+    ElixirLifecycleCase('yield_many_dynamic_timeout_policy', '''
+        def run(policy) do
+          task = Task.async(fn -> :ok end)
+          Task.yield_many([task], on_timeout: policy)
+        end'''),
+    ElixirLifecycleCase('yield_many_invalid_limit', '''
+        def run do
+          task = Task.async(fn -> :ok end)
+          Task.yield_many([task], limit: 0)
+        end'''),
+    ElixirLifecycleCase('await_many_wrong_family', '''
+        def run do
+          task = Task.async(fn -> :ok end)
+          io = File.open!("one")
+          Task.await_many([task, io])
+        end'''),
     ElixirLifecycleCase('delayed_write_close_can_leave_file_open', '''
         def run do
           io = File.open!("output.txt", [:write, :delayed_write])
@@ -1213,6 +1412,40 @@ class ElixirLifecycleTests(unittest.TestCase):
                 result, payload, target = self.execute(case)
                 self.assert_complete(case, 'python', result, payload, target)
                 print('ELIXIR_LIFECYCLE_SEMANTIC', case.name, 'PASS', flush=True)
+
+    def test_mapped_allocations_preserve_exact_unhandled_binding(self):
+        from ubs_core.analyzers.lifecycle_elixir import scan_file_findings
+        for name, expected in (
+            ('mapped_task_instances_are_distinct', 'second'),
+            ('mapped_files_are_independent', 'second'),
+            ('mapped_ports_are_independent', 'first'),
+            ('await_many_only_observes_selected_aliases', 'first'),
+        ):
+            with self.subTest(case=name):
+                case = next(item for item in ELIXIR_LIFECYCLE_CASES if item.name == name)
+                _, target = self.source_file(case)
+                rows = list(scan_file_findings(target))
+                self.assertEqual([(row['rule'], row['line'], row['col']) for row in rows], case.expected)
+                self.assertEqual([row['extras']['binding'] for row in rows], [expected])
+
+    def test_disabled_task_category_preserves_file_cleanup_branches(self):
+        from ubs_core.analyzers.lifecycle_elixir import scan_file_findings
+        case = ElixirLifecycleCase('category_mixed', '''
+            def run do
+              io = File.open!("one") # LEAK:file
+              task = Task.async(fn -> :ok end) # LEAK:task
+              [{saved, result}] = Task.yield_many([task], timeout: 0)
+              if result do
+                File.close(io)
+              end
+              :ok
+            end''')
+        _, target = self.source_file(case)
+        for family in ('file', 'task'):
+            with self.subTest(family=family):
+                rows = list(scan_file_findings(target, families=frozenset({family})))
+                self.assertEqual([(row['rule'], row['line'], row['col']) for row in rows],
+                                 [item for item in case.expected if item[0] == LIFECYCLE_RULES[family]])
 
     def test_unsupported_ownership_is_explicitly_incomplete(self):
         for case in ELIXIR_LIFECYCLE_INCOMPLETE:
@@ -1556,6 +1789,14 @@ class ElixirFileResultTests(unittest.TestCase):
               :ok
             end
         ''', name='unexecuted_callback')
+        self.check('''
+            def run do
+              Enum.any?([:first, :second], fn _ ->
+                File.write("a", "x")
+                true
+              end)
+            end
+        ''', ((3, 'File.write'),), name='predicate_callback')
 
     def test_many_independent_calls_do_not_fork_success_error_states(self):
         source = 'def run do\n' + ''.join('  File.write("x", "y")\n' for _ in range(40)) + '  :ok\nend'

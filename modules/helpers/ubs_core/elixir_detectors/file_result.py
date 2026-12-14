@@ -153,9 +153,9 @@ class FileResultEngine(ElixirLifecycleEngine):
             self.observe(after, value, inherited)
         return outcomes
 
-    def invoke_callback(self, expr, callback, args, state):
+    def invoke_callback(self, expr, callback, args, state, *, iteration=None):
         inherited = self.pending(state)
-        outcomes = ElixirEngine.invoke_callback(self, expr, callback, args, state)
+        outcomes = ElixirEngine.invoke_callback(self, expr, callback, args, state, iteration=iteration)
         for after, value in outcomes:
             self.observe(after, value, inherited)
             if self.task_depth and self.result_references(value) & self.pending(after):

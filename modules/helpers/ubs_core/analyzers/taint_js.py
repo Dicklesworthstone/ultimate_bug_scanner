@@ -5049,6 +5049,16 @@ class _Flow:
         for key in parts[1:]:
             receiver = self.property(receiver, key, state)
         refs = _refs(receiver)
+        # Resolve Drizzle calls before generic property probes (including Map
+        # dispatch), which deliberately mark SQL wrapper reads incomplete.
+        if self.rule == 'js.taint.sql' and refs:
+            if refs == {('builtin', 'drizzle.sql')} and not frozenset(receiver):
+                slots = state.heap.get(('builtin', 'drizzle.sql'), {})
+                if method in _SQL_FACTORIES and method not in slots and None not in slots:
+                    return 'sql-factory', receiver, method
+                return 'sql-unknown', receiver, method
+            if any(_sql_object_ref(ref) or _sql_name_ref(ref) for ref in refs):
+                return self.sql_method(receiver, method, state)
         natives = refs & _MAP_METHODS.keys()
         if natives:
             owners = (*refs, ('builtin', 'Function.prototype'), ('builtin', 'Object.prototype'))
@@ -5126,14 +5136,6 @@ class _Flow:
                       and not getattr(target, 'absent', False)
                       and not getattr(target, 'scalar_alternative', False))
             return 'array-from' if proven else 'array-from-unknown', target, 'from'
-        if self.rule == 'js.taint.sql' and refs:
-            if refs == {('builtin', 'drizzle.sql')} and not frozenset(receiver):
-                slots = state.heap.get(('builtin', 'drizzle.sql'), {})
-                if method in _SQL_FACTORIES and method not in slots and None not in slots:
-                    return 'sql-factory', receiver, method
-                return 'sql-unknown', receiver, method
-            if any(_sql_object_ref(ref) or _sql_name_ref(ref) for ref in refs):
-                return self.sql_method(receiver, method, state)
         object_native = (refs == {('builtin', 'Object')} and not frozenset(receiver)
                          and method not in state.heap.get(('builtin', 'Object'), {})
                          and None not in state.heap.get(('builtin', 'Object'), {}))

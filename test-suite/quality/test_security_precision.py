@@ -6896,6 +6896,18 @@ class DrizzleMutableSqlTests(unittest.TestCase):
                  '  query.append(statement.raw(value));\n'
                  '  return db.execute(query); // expect:sql',
                  imports='import { sql as statement } from "drizzle-orm";\n'),
+            case('map-raw-fragment-append',
+                 '  const query = sql`SELECT `;\n'
+                 '  const fragments = new Map();\n'
+                 '  fragments.set("clause", sql.raw(value));\n'
+                 '  query.append(fragments.get("clause"));\n'
+                 '  return db.execute(query); // expect:sql'),
+            case('map-bound-fragment-append',
+                 '  const query = sql`SELECT `;\n'
+                 '  const fragments = new Map();\n'
+                 '  fragments.set("clause", sql`${value}`);\n'
+                 '  query.append(fragments.get("clause"));\n'
+                 '  return db.execute(query);'),
             case('distinct-objects',
                  '  const changed = sql`SELECT 1`;\n'
                  '  const untouched = sql`SELECT 2`;\n'
@@ -7004,6 +7016,11 @@ class DrizzleMutableSqlTests(unittest.TestCase):
             case('parameter-shadow-control',
                  '  function query(sql) { return db.execute(sql`SELECT ${value}`); } // expect:sql\n'
                  '  return query(replacement);'),
+            case('extracted-append-remains-unsupported',
+                 '  const query = sql`SELECT 1`;\n'
+                 '  const append = query.append;\n'
+                 '  db.execute(query);\n'
+                 '  return db.execute("SELECT " + value); // expect:sql', partial=True),
             case('unknown-wrapper-escape',
                  '  const query = sql`SELECT 1`;\n'
                  '  externalMutation(query);\n'

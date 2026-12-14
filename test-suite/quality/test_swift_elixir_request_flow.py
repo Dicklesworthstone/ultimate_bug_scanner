@@ -684,6 +684,144 @@ class SwiftLifecycleBindings(LoggedCase):
     of a local variable or on an unrelated cleanup call elsewhere in a file.
     """
 
+    @staticmethod
+    def collection_cases():
+        # Swift Array has value semantics. A for-in loop captures its sequence
+        # and forEach calls its body for every element, even after body returns.
+        # https://docs.swift.org/swift-book/documentation/the-swift-programming-language/collectiontypes/
+        # https://developer.apple.com/documentation/swift/sequence/foreach(_:)
+        header = ('import Foundation\nfunc run(flag: Bool, session: URLSession, url: URL) {\n'
+                  ' let first = session.dataTask(with: url)\n let second = session.dataTask(with: url)\n')
+        for name, body, lines in (
+            ('array_for_all', 'let tasks = [first, second]\nfor task in tasks { task.resume() }', ()),
+            ('array_for_alias', 'let tasks = [first, second]\nlet saved = tasks\nfor task in saved { task.cancel() }', ()),
+            ('array_for_literal', 'for task in [first, second] { task.resume() }', ()),
+            ('array_for_defer', 'for task in [first, second] { defer { task.resume() } }', ()),
+            ('array_for_break', 'for task in [first, second] { task.resume(); break }', (4,)),
+            ('array_for_early_return', 'for task in [first, second] { task.resume(); return }', (4,)),
+            ('array_for_skipped_cleanup', 'for task in [first, second] { if flag { continue }; task.resume() }', (3, 4)),
+            ('array_for_cleanup_then_continue', 'for task in [first, second] { task.resume(); continue }', ()),
+            ('array_for_shadow', 'for first in [second] { first.resume() }', (3,)),
+            ('array_index_second', 'let tasks = [first, second]\ntasks[1].resume()', (3,)),
+            ('array_index_alias', 'let tasks = [first, second]\nlet saved = tasks[0]\nsaved.resume()\ntasks[1].cancel()', ()),
+            ('array_index_unknown', 'let tasks = [first, second]\ntasks[index].resume()', (3, 4)),
+            ('array_copy_survives_clear', 'var tasks = [first, second]\nlet saved = tasks\ntasks.removeAll()\nfor task in saved { task.resume() }', ()),
+            ('array_clear_loses_ownership', 'var tasks = [first, second]\ntasks.removeAll()\nfor task in tasks { task.resume() }', (3, 4)),
+            ('array_iteration_captures_copy', 'var tasks = [first, second]\nfor task in tasks { tasks.removeAll(); task.resume() }', ()),
+            ('array_append', 'var tasks = [first]\ntasks.append(second)\nfor task in tasks { task.resume() }', ()),
+            ('array_append_assignment', 'var tasks = [first]\ntasks += [second]\nfor task in tasks { task.resume() }', ()),
+            ('array_append_after_copy', 'var tasks = [first]\nlet saved = tasks\ntasks.append(second)\nfor task in saved { task.resume() }', (4,)),
+            ('array_replace_index', 'var tasks = [first, second]\ntasks[0] = second\nfor task in tasks { task.resume() }', (3,)),
+            ('array_alias_retains_old_index', 'var tasks = [first, second]\nlet saved = tasks\ntasks[0] = second\nfor task in saved { task.resume() }', ()),
+            ('array_foreach', 'let tasks = [first, second]\ntasks.forEach { task in task.resume() }', ()),
+            ('array_foreach_argument', 'let tasks = [first, second]\ntasks.forEach({ task in task.resume() })', ()),
+            ('array_foreach_implicit', '[first, second].forEach { $0.resume() }', ()),
+            ('array_foreach_return', '[first, second].forEach { task in task.resume(); return }', ()),
+            ('array_foreach_skipped_cleanup', '[first, second].forEach { task in if flag { return }; task.resume() }', (3, 4)),
+            ('array_foreach_callback', 'let stop = { (task: URLSessionDataTask) in task.cancel() }\n[first, second].forEach(stop)', ()),
+            ('array_foreach_throws', 'try [first, second].forEach { task in task.resume(); throw failure }', (4,)),
+            ('array_foreach_catch_cleanup', 'do { try [first, second].forEach { task in task.resume(); throw failure } }\ncatch { second.resume() }', ()),
+            ('array_foreach_catch_wrong_member', 'do { try [first, second].forEach { task in task.resume(); throw failure } }\ncatch { first.resume() }', (4,)),
+            ('array_foreach_throw_skips_later_acquisition', 'try [first, second].forEach { task in task.resume(); throw failure }\nlet unreachable = session.dataTask(with: url)', (4,)),
+            ('array_foreach_maybe_throws', 'do { try [first, second].forEach { task in if flag { throw failure }; task.resume() } }\ncatch { first.resume(); second.resume() }', ()),
+            ('array_typed', 'let tasks: [URLSessionDataTask] = [first, second]\nfor task in tasks { task.resume() }', ()),
+            ('array_typed_generic', 'let tasks: Array<URLSessionDataTask> = [first, second]\nfor task in tasks { task.resume() }', ()),
+            ('array_duplicate_aliases', 'for task in [first, first, second] { task.resume() }', ()),
+            ('array_escaping_clear', 'var tasks = [first, second]\nlet clear = { tasks.removeAll() }\nschedule(clear)\nfor task in tasks { task.resume() }', (3, 4)),
+            ('array_value_capture_survives_clear', 'var tasks = [first, second]\nlet stop = { [tasks] in tasks.forEach { $0.cancel() } }\ntasks.removeAll()\nstop()', ()),
+            ('array_unrelated_number_array', 'let values = [1, 2]\nvalues.map(transform)\nfirst.resume()\nsecond.resume()', ()),
+            ('array_element_evaluation_order', 'var selected = first\nlet replace = { selected = second; return first }\nlet tasks = [selected, replace()]\nfor task in tasks { task.resume() }', (4,)),
+            ('array_element_evaluation_order_clean', 'var selected = first\nlet replace = { selected = second; return second }\nlet tasks = [selected, replace()]\nfor task in tasks { task.resume() }', ()),
+            ('array_element_observes_earlier_mutation', 'var selected = first\nlet replace = { selected = second; return first }\nlet tasks = [replace(), selected]\nfor task in tasks { task.resume() }', ()),
+            ('array_foreach_receiver_before_captures', 'first.resume()\nvar tasks: [URLSessionDataTask] = []\nlet mutate = { tasks = [second]; return 0 }\ntasks.forEach { [ignored = mutate()] task in task.resume() }', (4,)),
+            ('array_foreach_argument_receiver_before_captures', 'first.resume()\nvar tasks: [URLSessionDataTask] = []\nlet mutate = { tasks = [second]; return 0 }\ntasks.forEach({ [ignored = mutate()] task in task.resume() })', (4,)),
+            ('array_foreach_original_members_before_captures', 'var tasks = [first]\nlet mutate = { tasks = [second]; return 0 }\ntasks.forEach { [ignored = mutate()] task in task.resume() }', (4,)),
+        ):
+            yield name, header + body + '\n}\n', [('swift.lifecycle.urlsession_task', line) for line in lines]
+
+    def test_collection_boundaries_preserve_unresolved_ownership(self):
+        from ubs_core.analyzers import lifecycle_swift
+        header = ('import Foundation\nfunc run(session: URLSession, url: URL) {\n'
+                  ' let first = session.dataTask(with: url)\n let second = session.dataTask(with: url)\n')
+        for name, body, ending in (
+            ('inout_mutation', 'var tasks = [first, second]\nmutate(&tasks)\nfor task in tasks { task.resume() }', ''),
+            ('inout_callback', 'var tasks = [first, second]\nlet clear = { (items: inout [URLSessionDataTask]) in items.removeAll() }\nclear(&tasks)\nfor task in tasks { task.resume() }', ''),
+            ('unknown_mutation', 'var tasks = [first, second]\ntasks.shuffle()\nfor task in tasks { task.resume() }', ''),
+            ('compound_index_mutation', 'var tasks = [first, second]\ntasks[0] += second\nfor task in tasks { task.resume() }', ''),
+            ('contextual_type', 'let tasks: TaskBag = [first, second]\nfor task in tasks { task.resume() }', ''),
+            ('custom_foreach', 'let tasks = [first, second]\ntasks.forEach { $0.resume() }',
+             '\nextension Array { func forEach(_ body: (Element) -> Void) { } }'),
+            ('custom_iterator', 'let tasks = [first, second]\nfor task in tasks { task.resume() }',
+             '\nextension Array { func makeIterator() -> EmptyIterator<Element> { EmptyIterator() } }'),
+            ('custom_mutable_collection', 'let tasks = [first, second]\ntasks.forEach { $0.resume() }',
+             '\nextension MutableCollection { func forEach(_ body: (Element) -> Void) { } }'),
+            ('custom_range_replaceable_collection', 'let tasks = [first, second]\ntasks.forEach { $0.resume() }',
+             '\nextension RangeReplaceableCollection { func forEach(_ body: (Element) -> Void) { } }'),
+            ('custom_random_access_collection', 'let tasks = [first, second]\ntasks.forEach { $0.resume() }',
+             '\nextension RandomAccessCollection { func forEach(_ body: (Element) -> Void) { } }'),
+            ('custom_bidirectional_collection', 'let tasks = [first, second]\ntasks.forEach { $0.resume() }',
+             '\nextension BidirectionalCollection { func forEach(_ body: (Element) -> Void) { } }'),
+            ('collection_bound', 'let tasks = [' + ', '.join(['first', 'second'] * 33) + ']\nfor task in tasks { task.resume() }', ''),
+        ):
+            with self.subTest(case=name):
+                source = header + body + '\n}\n' + ending
+                target = self.artifact / (name + '.swift')
+                target.write_text(source, encoding='utf-8')
+                findings = list(lifecycle_swift.run(RunContext(lang='swift', files=[target])))
+                self.assertEqual(sorted((row['rule'], row['line']) for row in findings),
+                                 [('swift.lifecycle.analysis-limited', 5),
+                                  ('swift.lifecycle.urlsession_task', 3),
+                                  ('swift.lifecycle.urlsession_task', 4)], (source, findings))
+
+    def test_source_defined_array_addition_assignment_cannot_prove_cleanup(self):
+        from ubs_core.analyzers import lifecycle_swift
+        source = ('func +=(lhs: inout [URLSessionDataTask], rhs: [URLSessionDataTask]) {}\n'
+                  'func run(session: URLSession, url: URL) {\n'
+                  ' let first = session.dataTask(with: url)\n'
+                  ' let second = session.dataTask(with: url)\n'
+                  ' var tasks = [first]\n tasks += [second]\n'
+                  ' for task in tasks { task.resume() }\n}')
+        target = self.artifact / 'overloaded-array-addition.swift'
+        target.write_text(source, encoding='utf-8')
+        findings = list(lifecycle_swift.run(RunContext(lang='swift', files=[target])))
+        self.assertEqual(sorted((row['rule'], row['line']) for row in findings),
+                         [('swift.lifecycle.analysis-limited', 6),
+                          ('swift.lifecycle.urlsession_task', 3),
+                          ('swift.lifecycle.urlsession_task', 4)], findings)
+
+    def test_inline_collection_acquisitions_keep_their_own_identity(self):
+        from ubs_core.analyzers import lifecycle_swift
+        for name, body, lines in (
+            ('literal_clean', 'let tasks = [\n session.dataTask(with: url),\n session.dataTask(with: url)\n]\nfor task in tasks { task.resume() }', ()),
+            ('literal_partial', 'let tasks = [\n session.dataTask(with: url),\n session.dataTask(with: url)\n]\ntasks[1].resume()', (3,)),
+            ('inline_for', 'for task in [session.dataTask(with: url)] { task.resume() }', ()),
+            ('inline_for_abandoned', 'for task in [session.dataTask(with: url)] { break }', (2,)),
+            ('inline_append_clean', 'var tasks: [URLSessionDataTask] = []\ntasks.append(session.dataTask(with: url))\nfor task in tasks { task.resume() }', ()),
+            ('inline_append_abandoned', 'var tasks: [URLSessionDataTask] = []\ntasks.append(session.dataTask(with: url))\ntasks.removeAll()', (3,)),
+            ('inline_replace_abandoned', 'var tasks = [session.dataTask(with: url)]\ntasks[0] = session.dataTask(with: url)\nfor task in tasks { task.resume() }', (2,)),
+            ('indexed_factory_receiver_abandoned', 'let task = [session][0].dataTask(with: url)', (2,)),
+            ('indexed_factory_receiver_clean', 'let task = [session][0].dataTask(with: url)\ntask.resume()', ()),
+            ('inline_indexed_cleanup', '[session.dataTask(with: url)][0].resume()', ()),
+            ('inline_foreach_cleanup', '[session.dataTask(with: url)].forEach { $0.resume() }', ()),
+        ):
+            with self.subTest(case=name):
+                source = 'func run(session: URLSession, url: URL) {\n' + body + '\n}'
+                target = self.artifact / (name + '.swift')
+                target.write_text(source, encoding='utf-8')
+                findings = list(lifecycle_swift.run(RunContext(lang='swift', files=[target])))
+                self.assertEqual(sorted((row['rule'], row['line']) for row in findings),
+                                 [('swift.lifecycle.urlsession_task', line) for line in lines], (source, findings))
+
+    def test_finite_resource_collections_preserve_member_ownership(self):
+        from ubs_core.analyzers import lifecycle_swift
+        for name, source, expected in self.collection_cases():
+            with self.subTest(case=name):
+                target = self.artifact / (name + '.swift')
+                target.write_text(source, encoding='utf-8')
+                findings = list(lifecycle_swift.run(RunContext(lang='swift', files=[target])))
+                self.assertEqual(sorted((row['rule'], row['line']) for row in findings), expected,
+                                 (source, findings))
+
     def test_publish_without_subscription_has_no_resource_obligation(self):
         from ubs_core.analyzers.lifecycle_swift import scan_text
         source = ('func update() { switch value {\n'
@@ -2121,12 +2259,10 @@ class SwiftLifecycleBindings(LoggedCase):
                                             for f in findings)
                             self.assertEqual(actual, sorted(('swift.lifecycle.' + kind, line) for kind, line in expected))
 
-    @unittest.skipUnless(os.environ.get('UBS_SWIFT_LIFECYCLE_E2E') == '1',
-                         'set UBS_SWIFT_LIFECYCLE_E2E=1 for real Swift lifecycle JSON/SARIF scans')
-    def test_selected_resource_bindings_through_public_json_and_sarif(self):
+    def check_public_resource_cases(self, cases):
         # Resource controls also use safe error handling, so enabling the AST
         # rules cannot add an unrelated force-try warning to a clean control.
-        for name, source, expected in self.cases():
+        for name, source, expected in cases:
             public_expected = sorted(expected)
             incomplete = any(kind == 'analysis-limited' for kind, _ in expected)
             target = self.artifact / (name + '.swift')
@@ -2173,6 +2309,16 @@ class SwiftLifecycleBindings(LoggedCase):
                                             for f in findings), context)
                     self.assertEqual(actual, public_expected, context)
                     print(f'[swift-lifecycle-{label}] PASS ({time.monotonic() - started:.3f}s)', flush=True)
+
+    @unittest.skipUnless(os.environ.get('UBS_SWIFT_LIFECYCLE_E2E') == '1',
+                         'set UBS_SWIFT_LIFECYCLE_E2E=1 for real Swift lifecycle JSON/SARIF scans')
+    def test_selected_resource_bindings_through_public_json_and_sarif(self):
+        self.check_public_resource_cases(self.cases())
+
+    @unittest.skipUnless(os.environ.get('UBS_SWIFT_LIFECYCLE_E2E') == '1',
+                         'set UBS_SWIFT_LIFECYCLE_E2E=1 for real Swift collection JSON/SARIF scans')
+    def test_resource_collections_through_public_json_and_sarif(self):
+        self.check_public_resource_cases(self.collection_cases())
 
 
 if __name__ == '__main__':

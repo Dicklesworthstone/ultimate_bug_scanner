@@ -316,18 +316,20 @@ class LifecycleState:
     repeated: set = field(default_factory=set)
     returned: set = field(default_factory=set)
     uncertain_return: bool = False
+    reachable: bool = True
 
     def copy(self):
         return LifecycleState(values=dict(self.values), uncertain_values=set(self.uncertain_values),
                               constants=dict(self.constants),
                               filters=dict(self.filters), active=set(self.active), repeated=set(self.repeated),
-                              returned=set(self.returned), uncertain_return=self.uncertain_return)
+                              returned=set(self.returned), uncertain_return=self.uncertain_return,
+                              reachable=self.reachable)
 
     def key(self):
         return (tuple(sorted(self.values.items())), tuple(sorted(self.uncertain_values)),
                 tuple(sorted(self.constants.items())),
                 tuple(sorted(self.filters.items())), tuple(sorted(self.active)), tuple(sorted(self.repeated)),
-                tuple(sorted(self.returned)), self.uncertain_return)
+                tuple(sorted(self.returned)), self.uncertain_return, self.reachable)
 
     def set_value(self, key, value, uncertain=False):
         self.values[key] = value
@@ -347,6 +349,14 @@ class LifecycleClosure:
     names: tuple
     captures: tuple
     owner: tuple
+
+
+@dataclass(frozen=True)
+class ResourceArray:
+    """A finite Swift value array containing individual resource references."""
+
+    items: tuple
+    origin: int
 
 
 class LifecycleEngine:
@@ -369,6 +379,7 @@ class LifecycleEngine:
         self.asynchronous_writes = set()
         self.closure_writes = []
         self.closure_bindings = {}
+        self.array_bindings = set()
 
     def limited(self, offset, reason):
         self.limitations.setdefault(offset, reason)
@@ -382,9 +393,12 @@ class LifecycleEngine:
         Paths where that object was already cleaned need no receiver proof.
         Returned objects remain relevant because the caller resumes ownership.
         """
+        states = [state for state in states if state.reachable]
         if not states:
+            target.reachable = False
             return
         states = [state.copy() if state is target else state for state in states]
+        target.reachable = True
         target.active = set().union(*(state.active for state in states))
         target.repeated = set().union(*(state.repeated for state in states))
         values, uncertain = {}, set()
@@ -485,7 +499,7 @@ class LifecycleEngine:
         return LifecycleClosure(tokens[0].start, body, tuple(parameters),
                                 tuple(sorted(names.items())), tuple(captures), self.owner)
 
-    def call_closure(self, closure, state, arguments=(), *, optional=True, exceptions=None):
+    def call_closure(self, closure, state, arguments=(), *, optional=True, exceptions=None, completion=None):
         """Analyze callback-local acquisitions without assuming it will run.
 
         Escaping callbacks may never run, so their cleanup cannot discharge
@@ -550,6 +564,8 @@ class LifecycleEngine:
                         self.leaked.update(set(state.values[key]) & after.active)
             return (), False
         normal = [after for after, outcome in outcomes if outcome != 'throw']
+        if completion is not None:
+            completion.append(bool(normal))
         returned = set().union(*(after.returned for after in normal))
         uncertain = any((resource in after.active or resource in after.returned) and (
             after.uncertain_return or resource not in after.returned)
@@ -580,13 +596,17 @@ class LifecycleEngine:
         binding = self.binding(tokens, environment)
         if binding is not None:
             return state.values.get(binding, ())
+        selected = self.array_element(tokens, state, environment)
+        if selected is not None:
+            return selected[0]
         if tokens:
             result = state.values.get(('call', tokens[0].start, tokens[-1].end))
             if result is not None:
                 return result
         if tokens and tokens[0].value == '[' and swift_close(tokens, 0) == len(tokens) - 1:
-            members = swift_parts(tokens[1:-1], {',', ':'})
-            if any(self.value(member, state, environment) for member in members):
+            if self.array_literal(tokens, state, environment) is not None:
+                return ()
+            if any(self.value(member, state, environment) for member in swift_parts(tokens[1:-1], {',', ':'})):
                 self.limited(tokens[0].start, 'resource collection ownership is unknown; member obligations remain live')
             return ()
         pieces = swift_parts(tokens, {','})
@@ -602,6 +622,9 @@ class LifecycleEngine:
             if tokens and tokens[0].value in {'?', '!'}:
                 tokens = tokens[1:]
         key = self.binding(tokens, environment)
+        selected = self.array_element(tokens, state, environment)
+        if selected is not None:
+            return selected[1]
         if key is None and tokens:
             key = ('call', tokens[0].start, tokens[-1].end)
         return key in state.uncertain_values
@@ -624,10 +647,111 @@ class LifecycleEngine:
         if len(tokens) == 1 and tokens[0].kind == 'literal':
             return ('literal', tokens[0].value)
         tokens = swift_ungroup(tokens)
+        array = self.array_literal(tokens, state, environment)
+        if array is not None:
+            return array
         if len(tokens) == 1 and tokens[0].value in {'true', 'false', 'nil'}:
             return tokens[0].value
         binding = self.binding(tokens, environment)
         return state.constants.get(binding)
+
+    def array_literal(self, tokens, state, environment):
+        if not tokens or tokens[0].value != '[' or swift_close(tokens, 0) != len(tokens) - 1:
+            return None
+        if len(swift_parts(tokens[1:-1], {':'})) != 1:
+            return None
+        members = tuple(swift_ungroup(part) for part in swift_parts(tokens[1:-1], {','}) if swift_ungroup(part))
+        if len(members) > 64:
+            self.limited(tokens[0].start, 'resource array exceeds the finite traversal limit; obligations remain live')
+            return None
+        evaluated = state.constants.get(('array-value', tokens[0].start, tokens[-1].end))
+        if isinstance(evaluated, ResourceArray):
+            return evaluated
+        return ResourceArray(self.argument_values(members, state, environment), tokens[0].start)
+
+    def array_element(self, tokens, state, environment):
+        """Only a statically selected element is an individual handle."""
+        if len(tokens) < 4 or tokens[-1].value != ']':
+            return None
+        cursor = 0
+        while cursor < len(tokens):
+            if tokens[cursor].value == '[':
+                end = swift_close(tokens, cursor)
+                if cursor and end == len(tokens) - 1:
+                    array = self.constant(tokens[:cursor], state, environment)
+                    index = self.array_index(tokens[cursor + 1:end])
+                    if (isinstance(array, ResourceArray) and self.array_dispatch_known(array)
+                            and index is not None and index < len(array.items)):
+                        return array.items[index]
+                    return None
+                cursor = end
+            cursor += 1
+        return None
+
+    @staticmethod
+    def array_index(tokens):
+        tokens = swift_ungroup(tokens)
+        if len(tokens) == 1 and tokens[0].kind == 'number' and tokens[0].value.isdigit():
+            return int(tokens[0].value)
+        return None
+
+    def array_foreach(self, array, closure, state, exceptions):
+        if not isinstance(closure, LifecycleClosure) or not self.array_dispatch_known(array):
+            if any(values for values, _ in array.items):
+                self.limited(array.origin, 'resource array callback identity is unknown; obligations remain live')
+            return False
+        for member in array.items:
+            self.budget.spend()
+            completion = []
+            self.call_closure(closure, state, (member,), optional=False,
+                              exceptions=exceptions, completion=completion)
+            if not completion or not completion[0]:
+                if completion:
+                    # Every callback path threw. Those paths were handed to
+                    # the caller's catch scopes; there is no normal return.
+                    state.reachable = False
+                break
+        return True
+
+    def array_dispatch_known(self, array):
+        if any(owner.split('<', 1)[0].split('.')[-1] in {
+                'Array', 'Sequence', 'Collection', 'MutableCollection',
+                'RangeReplaceableCollection', 'RandomAccessCollection', 'BidirectionalCollection'}
+               for owner in self.parser.extensions):
+            if any(values for values, _ in array.items):
+                self.limited(array.origin, 'resource array operations may be shadowed; obligations remain live')
+            return False
+        return True
+
+    def array_write(self, key):
+        # Escaping callbacks share an implicit mutable capture. Even when its
+        # invocation-time contents are unknown, a mutation invalidates later
+        # uses of the caller's creation-time collection snapshot.
+        for writes in self.closure_writes:
+            writes.add(key)
+
+    def call_start(self, tokens, cursor):
+        """Include indexed and parenthesized receivers in a call expression."""
+        start = cursor - 1
+        while start >= 0:
+            token = tokens[start]
+            if token.kind != 'code':
+                break
+            if token.value in {'try', 'await', 'in', 'return', 'throw'}:
+                break
+            if re.fullmatch(rf'(?:{IDENT}|\$\d+)', token.value) or token.value in {'.', '?', '!'}:
+                start -= 1
+            elif token.value in {']', ')'}:
+                opening, depth = (('[', ']') if token.value == ']' else ('(', ')')), 1
+                start -= 1
+                while start >= 0 and depth:
+                    self.budget.spend()
+                    if tokens[start].kind == 'code':
+                        depth += int(tokens[start].value == opening[1]) - int(tokens[start].value == opening[0])
+                    start -= 1
+            else:
+                break
+        return start + 1
 
     @staticmethod
     def named_arguments(tokens):
@@ -654,6 +778,13 @@ class LifecycleEngine:
     def acquire(self, statement, rhs, name, state, environment):
         # Reuse the public acquisition inventory, but bind its result to the
         # actual assignment, including typed and post-declaration assignments.
+        rhs = swift_ungroup(rhs)
+        if rhs and rhs[0].value == '[' and swift_close(rhs, 0) == len(rhs) - 1:
+            return None  # Each array element is evaluated and acquired separately.
+        opening = next((index for index, token in enumerate(rhs) if token.value == '('), -1)
+        if opening >= 3 and [token.value for token in rhs[opening - 2:opening]] == ['.', 'append']:
+            if self.binding(rhs[:opening - 2], environment) in self.array_bindings:
+                return None  # append returns Void; its argument owns any new handle.
         masked = ''
         # Preserve source positions while excluding comments and literal text.
         if rhs:
@@ -661,7 +792,11 @@ class LifecycleEngine:
             cursor = 0
             while cursor < len(rhs):
                 token = rhs[cursor]
-                if token.kind == 'code' and token.value == '{':
+                if token.kind == 'code' and (token.value == '{' or (
+                        token.value == '[' and rhs[0].value == '[')):
+                    # A literal receiver has already evaluated its members.
+                    # Only a factory called on its resulting value acquires a
+                    # new resource; an element's factory is not called twice.
                     cursor = swift_close(rhs, cursor) + 1
                     continue
                 if token.kind == 'code':
@@ -698,6 +833,8 @@ class LifecycleEngine:
 
     def release_calls(self, tokens, state, environment, exceptions=None, throwing=False):
         """Read receivers/operands and analyze closures at their own boundary."""
+        if not state.reachable:
+            return
         if len(tokens) == 1 and tokens[0].kind != 'code':
             for part in tokens[0].parts:
                 self.release_calls(part, state, environment, exceptions, throwing)
@@ -772,6 +909,8 @@ class LifecycleEngine:
             self.merge_states(state, [conditional] if evaluate else [state.copy(), conditional])
             return
         while cursor < len(tokens):
+            if not state.reachable:
+                return
             self.budget.spend()
             token = tokens[cursor]
             if token.kind != 'code':
@@ -779,9 +918,43 @@ class LifecycleEngine:
                     self.release_calls(part, state, environment, exceptions, throwing)
                 cursor += 1
                 continue
+            if token.value == '[':
+                finish = swift_close(tokens, cursor)
+                # Subscripts only evaluate their index. An array literal
+                # evaluates each acquisition once, in element order.
+                literal = cursor == 0 or tokens[cursor - 1].value in {'(', ',', ':', '=', 'in', 'try', 'await'}
+                members = []
+                for part in swift_parts(tokens[cursor + 1:finish], {','}):
+                    self.budget.spend()
+                    part = swift_ungroup(part)
+                    self.release_calls(part, state, environment, exceptions, throwing)
+                    if literal and part:
+                        acquired = self.acquire(SwiftStatement('simple', part), part, '<array element>', state, environment)
+                        if acquired is not None:
+                            state.set_value(('call', part[0].start, part[-1].end), acquired)
+                        # Capture this element before evaluating the next one,
+                        # which may mutate the binding that produced it.
+                        members.append((self.value(part, state, environment),
+                                        self.value_uncertain(part, state, environment)))
+                if literal and len(members) <= 64:
+                    state.constants[('array-value', token.start, tokens[finish].end)] = ResourceArray(
+                        tuple(members), token.start)
+                cursor = finish + 1
+                continue
             if token.value == '{':
                 finish = swift_close(tokens, cursor)
+                call = tokens[self.call_start(tokens, cursor):cursor]
+                array = None
+                if len(call) >= 3 and [item.value for item in call[-2:]] == ['.', 'forEach']:
+                    array = self.constant(call[:-2], state, environment)
+                # Swift evaluates the receiver before closure capture-list
+                # initializers, even when the closure uses trailing syntax.
                 closure = self.closure(tokens[cursor:finish + 1], state, environment)
+                if isinstance(array, ResourceArray):
+                    if not self.array_foreach(array, closure, state, exceptions):
+                        self.call_closure(closure, state, optional=True)
+                    cursor = finish + 1
+                    continue
                 cursor = finish + 1
                 immediate = cursor < len(tokens) and tokens[cursor].value == '('
                 arguments = ()
@@ -811,20 +984,53 @@ class LifecycleEngine:
                 state.set_value(('call', token.start, tokens[end].end), returned, uncertain)
                 cursor = end + 1
                 continue
-            start = cursor - 1
-            while start >= 0 and tokens[start].kind == 'code' and (
-                re.fullmatch(rf'(?:{IDENT}|\$\d+)', tokens[start].value) or tokens[start].value in {'.', '?', '!'}
-            ):
-                start -= 1
-            call = tuple(tokens[start + 1:cursor])
+            call = tuple(tokens[self.call_start(tokens, cursor):cursor])
             name = swift_text(call).replace('?.', '.').replace('!.', '.')
             arguments = tuple(swift_ungroup(part) for part in swift_parts(tokens[cursor + 1:finish], {','}))
-            self.release_calls(tokens[cursor + 1:finish], state, environment, exceptions, throwing)
             method = name.rsplit('.', 1)[-1]
             argument_count = sum(bool(argument) for argument in arguments)
+            if len(call) >= 3 and '.' in name and method == 'forEach' and argument_count == 1:
+                dot = max(i for i, item in enumerate(call) if item.value == '.')
+                array = self.constant(call[:dot], state, environment)
+                if isinstance(array, ResourceArray):
+                    callback = self.constant(arguments[0], state, environment)
+                    if arguments[0] and arguments[0][0].value == '{':
+                        callback = self.closure(arguments[0], state, environment)
+                    if self.array_foreach(array, callback, state, exceptions):
+                        cursor = finish + 1
+                        continue
+            self.release_calls(tokens[cursor + 1:finish], state, environment, exceptions, throwing)
+            if not state.reachable:
+                return
             known_release = False
             if len(call) >= 3 and '.' in name:
                 dot = max(i for i, item in enumerate(call) if item.value == '.')
+                array = self.constant(call[:dot], state, environment)
+                receiver = self.binding(call[:dot], environment)
+                if receiver in self.array_bindings and method != 'forEach':
+                    self.array_write(receiver)
+                if (receiver in self.array_bindings and method == 'append' and argument_count == 1
+                        and len(swift_parts(arguments[0], {':'})) == 1):
+                    acquired = self.acquire(SwiftStatement('simple', arguments[0]), arguments[0],
+                                            '<array element>', state, environment)
+                    if acquired is not None:
+                        state.set_value(('call', arguments[0][0].start, arguments[0][-1].end), acquired)
+                if isinstance(array, ResourceArray):
+                    known_array = self.array_dispatch_known(array)
+                    if known_array and method == 'removeAll' and not argument_count and receiver is not None:
+                        state.constants[receiver] = ResourceArray((), array.origin)
+                        known_release = True
+                    elif (known_array and method == 'append' and argument_count == 1
+                          and receiver is not None and len(array.items) < 64
+                          and len(swift_parts(arguments[0], {':'})) == 1):
+                        state.constants[receiver] = ResourceArray(
+                            array.items + self.argument_values(arguments, state, environment), array.origin)
+                        known_release = True
+                    else:
+                        if any(values for values, _ in array.items):
+                            self.limited(array.origin, 'resource array method has unknown effects; member obligations remain live')
+                        if receiver is not None:
+                            state.constants.pop(receiver, None)
                 values = self.value(call[:dot], state, environment)
                 # A merged callback exit can leave several possible aliases.
                 # Calling one receiver cannot prove every object was released.
@@ -851,6 +1057,18 @@ class LifecycleEngine:
                                for value, original in zip(selected, registration)):
                             state.active.discard(resource)
                         known_release = True
+            for argument in arguments:
+                pieces = swift_parts(argument, {':'})
+                operand = pieces[1] if len(pieces) == 2 else argument
+                if operand and operand[0].value == '&':
+                    key = self.binding(operand[1:], environment)
+                    array = state.constants.get(key)
+                    if key in self.array_bindings:
+                        self.array_write(key)
+                        state.constants.pop(key, None)
+                        if isinstance(array, ResourceArray) and any(values for values, _ in array.items):
+                            self.limited(array.origin,
+                                'resource array passed inout has unknown contents; obligations remain live')
             called = self.binding(call, environment)
             constant = state.constants.get(called)
             if isinstance(constant, LifecycleClosure):
@@ -887,6 +1105,27 @@ class LifecycleEngine:
         assignment = self.parser.assignment(statement.tokens)
         if assignment:
             name, lhs, rhs, operator, declaration = assignment
+            if not name and len(lhs) >= 4 and lhs[-1].value == ']':
+                opening = next((index for index, token in enumerate(lhs) if token.value == '['), -1)
+                receiver = self.binding(lhs[:opening], environment) if opening > 0 else None
+                if receiver in self.array_bindings:
+                    self.array_write(receiver)
+                array = state.constants.get(receiver)
+                if isinstance(array, ResourceArray):
+                    self.release_calls(rhs, state, environment, exceptions)
+                    acquired = self.acquire(SwiftStatement('simple', tuple(rhs)), rhs,
+                                            '<array element>', state, environment)
+                    index = self.array_index(lhs[opening + 1:-1])
+                    if (self.array_dispatch_known(array) and len(swift_parts(statement.tokens, {'='})) == 2
+                            and index is not None and index < len(array.items)):
+                        items = list(array.items)
+                        items[index] = ((self.value(rhs, state, environment) if acquired is None else acquired),
+                                        acquired is None and self.value_uncertain(rhs, state, environment))
+                        state.constants[receiver] = ResourceArray(tuple(items), array.origin)
+                    else:
+                        self.limited(array.origin, 'resource array index write is unknown; obligations remain live')
+                        state.constants.pop(receiver, None)
+                    return
             field_key = self.binding(lhs, environment)
             if not name and field_key is not None and field_key[:1] == ('field',):
                 name = swift_text(lhs)
@@ -922,10 +1161,39 @@ class LifecycleEngine:
             value = self.value(rhs, state, environment) if acquired is None else acquired
             uncertain = acquired is None and self.value_uncertain(rhs, state, environment)
             constant = self.closure(expression, state, environment) if closure else self.constant(rhs, state, environment)
+            if isinstance(constant, ResourceArray):
+                annotation = swift_parts(swift_parts(statement.tokens, {'=', '+=', '-=', '*=', '/='})[0], {':'})
+                if declaration and len(annotation) == 2:
+                    type_tokens = swift_ungroup(annotation[1])
+                    spelling = swift_text(type_tokens)
+                    standard = ((type_tokens and type_tokens[0].value == '['
+                                 and swift_close(type_tokens, 0) == len(type_tokens) - 1
+                                 and len(swift_parts(type_tokens[1:-1], {':'})) == 1)
+                                or spelling.startswith('Swift.Array<')
+                                or (spelling.startswith('Array<') and 'Array' not in self.parser.types))
+                    if not standard:
+                        if any(values for values, _ in constant.items):
+                            self.limited(constant.origin,
+                                'resource collection has a custom contextual type; obligations remain live')
+                        constant = None
+                if operator != '=':
+                    original = state.constants.get(key)
+                    if (operator == '+=' and isinstance(original, ResourceArray)
+                            and isinstance(constant, ResourceArray)
+                            and len(original.items) + len(constant.items) <= 64
+                            and not any(function.name == '+=' for function in self.parser.functions.values())
+                            and self.array_dispatch_known(original)):
+                        constant = ResourceArray(original.items + constant.items, original.origin)
+                    else:
+                        self.limited(statement.tokens[0].start,
+                            'resource array assignment operation is unknown; obligations remain live')
+                        constant = None
             environment[name] = key
             state.set_value(key, value, uncertain)
             if isinstance(constant, LifecycleClosure):
                 self.closure_bindings.setdefault(key, {})[constant.key] = constant
+            if isinstance(constant, ResourceArray):
+                self.array_bindings.add(key)
             if constant is not None and key not in self.asynchronous_writes:
                 state.constants[key] = constant
             else:
@@ -1019,6 +1287,8 @@ class LifecycleEngine:
         return [(state, names)], failed, exceptions
 
     def block(self, statements, initial, environment, depth=0):
+        if not initial.reachable:
+            return []
         if depth > 64:
             raise AnalysisLimit('Swift lifecycle scope limit exceeded; analysis is incomplete')
         # Each path retains the defers it actually reached. Their environment
@@ -1149,6 +1419,25 @@ class LifecycleEngine:
                             key = ('iteration', token.start, token.value)
                             loop_names[token.value] = key
                             state.set_value(key, ())
+                        array = self.constant(pieces[1], state, names) if len(pieces) == 2 else None
+                        if (isinstance(array, ResourceArray) and self.array_dispatch_known(array) and len(bindings) == 1
+                                and len(pattern) == 1 and pattern[0].value not in {'try', 'await'}):
+                            # Swift evaluates the sequence once. Mutating its
+                            # source variable cannot change this iteration.
+                            pending = [(state, '')]
+                            for values, uncertain in array.items:
+                                following = []
+                                for entry, _ in pending:
+                                    entry.set_value(loop_names[bindings[0].value], values, uncertain)
+                                    for child, outcome in self.block(statement.body, entry, loop_names, depth + 1):
+                                        if outcome in {'return', 'throw', 'break'}:
+                                            next_paths.append((child, dict(names), deferred,
+                                                               '' if outcome == 'break' else outcome))
+                                        else:
+                                            following.append((child, ''))
+                                pending = self.compact(following)
+                            next_paths.extend((child, dict(names), deferred, '') for child, _ in pending)
+                            continue
                     pending, visited = [state.copy()], set()
                     while pending:
                         entry = pending.pop()
@@ -1206,6 +1495,8 @@ class LifecycleEngine:
                 next_paths.append((state, names, deferred, ''))
             unique_paths = {}
             for state, names, deferred, control in next_paths:
+                if not state.reachable:
+                    continue
                 key = (state.key(), tuple(sorted(names.items())),
                        tuple((body, tuple(sorted(captured.items()))) for body, captured in deferred), control)
                 unique_paths.setdefault(key, (state, names, deferred, control))

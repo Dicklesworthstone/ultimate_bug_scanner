@@ -42,6 +42,9 @@ TASK_SUPERVISOR_SIGS = {
     ("asyncio", "wait_for"),
 }
 
+# Avoid materializing exponentially growing aliases such as [*xs, *xs].
+MAX_GROUP_MEMBERS = 2048
+
 MESSAGE_TEMPLATES = {
     "file_handle": "File handle {name} opened without context manager or close()",
     "socket_handle": "Socket {name} opened without close()",
@@ -81,7 +84,7 @@ class Binding:
     """A resource, collection, supervisor, or context owner; not binding history."""
 
     __slots__ = ("records", "items", "ordered", "awaited", "cancel_children", "context", "closes_context", "symbol",
-                 "releases")
+                 "releases", "mutable", "bulk", "wait_group", "method", "possible")
 
     def __init__(
         self,
@@ -89,6 +92,11 @@ class Binding:
         items: Optional[tuple[Binding, ...]] = None,
         *,
         ordered: bool = True,
+        mutable: bool = False,
+        bulk: bool = False,
+        wait_group: Optional[Binding] = None,
+        method: Optional[tuple[Binding, str]] = None,
+        possible: frozenset[Binding] = frozenset(),
         awaited: Optional[tuple[Binding, ...]] = None,
         cancel_children: bool = False,
         context: Optional[Binding] = None,
@@ -99,6 +107,13 @@ class Binding:
         self.records = records
         self.items = items
         self.ordered = ordered
+        self.mutable = mutable
+        # A summary of zero or more members from a repeated acquisition.
+        # Only a full traversal or supervisor can consume this binding.
+        self.bulk = bulk
+        self.wait_group = wait_group
+        self.method = method
+        self.possible = possible
         self.awaited = awaited
         self.cancel_children = cancel_children
         self.context = context
@@ -119,14 +134,29 @@ class Flow:
         self.live = live
         self.by_name: dict[str, Binding] = {}
         self.pending: set[ResourceRecord] = set()
+        # A single close after a loop cannot close earlier instances from
+        # the same allocation site. Track that obligation independently.
+        self.repeated: set[ResourceRecord] = set()
+        # Key by container identity so aliases observe writes. An epoch
+        # change distinguishes replacement from append-only growth.
+        self.writes: dict[Binding, tuple[Optional[tuple[Binding, ...]], object]] = {}
         self.deferred: set[ResourceRecord] = set()
 
     def fork(self) -> Flow:
         other = Flow(live=self.live)
         other.by_name = self.by_name.copy()
         other.pending = self.pending.copy()
+        other.repeated = self.repeated.copy()
+        other.writes = self.writes.copy()
         other.deferred = self.deferred.copy()
         return other
+
+    def members(self, binding: Binding) -> Optional[tuple[Binding, ...]]:
+        return self.writes.get(binding, (binding.items, binding))[0]
+
+    def replace(self, binding: Binding, items: Optional[tuple[Binding, ...]], *, append: bool = False) -> None:
+        epoch = self.writes.get(binding, (None, binding))[1] if append else object()
+        self.writes[binding] = (items, epoch)
 
     def join_binding(self, left: Binding, other: Flow, right: Binding) -> Binding:
         if left is right:
@@ -139,9 +169,29 @@ class Flow:
                    | (left.records - other.pending) | (right.records - self.pending))
         symbol = left.symbol if left.symbol == right.symbol else None
         releases = tuple(set(left.releases).intersection(right.releases))
-        if not records and not symbol and not releases:
+        possible = (left.possible | right.possible
+                    | frozenset(b for b in (left, right) if b.mutable))
+        if not records and not symbol and not releases and not possible:
             return UNKNOWN_BINDING
-        return Binding(records, symbol=symbol, releases=releases)
+        return Binding(records, symbol=symbol, releases=releases, possible=possible)
+
+    def _append_join(self, binding: Binding, other: Flow, result: Flow) -> None:
+        left, epoch = self.writes.get(binding, (binding.items, binding))
+        right, other_epoch = other.writes.get(binding, (binding.items, binding))
+        if epoch is not other_epoch or left is None or right is None:
+            result.replace(binding, None)
+            return
+        # Keep the identical prefix. A branch-local addition covers only a
+        # resource which is absent, already released or also present on the
+        # opposite branch. A conditional append of an existing task does not.
+        prefix = 0
+        while prefix < min(len(left), len(right)) and left[prefix] is right[prefix]:
+            prefix += 1
+        a = {r for item in left[prefix:] for r in item.records if item.bulk or r not in self.repeated}
+        b = {r for item in right[prefix:] for r in item.records if item.bulk or r not in other.repeated}
+        owned = ((a & b) | (a - other.pending - other.repeated) | (b - self.pending - self.repeated))
+        summary = Binding(records=frozenset(owned), bulk=True)
+        result.writes[binding] = (left[:prefix] + (summary,), epoch)
 
     def join(self, other: Flow) -> Flow:
         if not self.live:
@@ -150,6 +200,12 @@ class Flow:
             return self
         result = Flow()
         result.pending = self.pending | other.pending
+        result.repeated = self.repeated | other.repeated
+        for binding in self.writes.keys() | other.writes.keys():
+            if self.writes.get(binding) == other.writes.get(binding):
+                result.writes[binding] = self.writes[binding]
+            else:
+                self._append_join(binding, other, result)
         result.deferred = self.deferred & other.deferred
         for name in self.by_name.keys() | other.by_name.keys():
             result.by_name[name] = self.join_binding(
@@ -167,6 +223,7 @@ class Scope:
         self.breaks = Flow(live=False)
         self.continues = Flow(live=False)
         self.acquired: set[ResourceRecord] = set()
+        self.loop_entries: list[Flow] = []
         self.attribute_children: dict[str, set[str]] = {}
         self.globals: set[str] = set()
         self.nonlocals: set[str] = set()
@@ -178,7 +235,7 @@ class Scope:
     def finish(self) -> Flow:
         exits = self.flow.join(self.returns).join(self.raises)
         for record in self.acquired:
-            record.released = record not in exits.pending
+            record.released = record not in exits.pending and record not in exits.repeated
         return exits
 
 
@@ -349,12 +406,17 @@ class Analyzer(ast.NodeVisitor):
         parent = self.current_scope
         scope = Scope("class")
         scope.flow.pending = parent.flow.pending.copy()
+        scope.flow.repeated = parent.flow.repeated.copy()
+        scope.flow.writes = parent.flow.writes.copy()
         self.scope_stack.append(scope)
         try:
             self._block(node.body)
         finally:
             self.scope_stack.pop()
-        parent.flow.pending &= scope.finish().pending
+        exits = scope.finish()
+        parent.flow.pending &= exits.pending
+        parent.flow.repeated &= exits.repeated
+        parent.flow.writes = exits.writes
         self._bind_name(node.name, UNKNOWN_BINDING)
 
     # Imports -------------------------------------------------------------
@@ -373,6 +435,14 @@ class Analyzer(ast.NodeVisitor):
             self._bind_name(asname, Binding(symbol=symbol))
 
     # Control flow -------------------------------------------------------
+    @staticmethod
+    def _nonnull(test: ast.AST) -> Optional[str]:
+        if (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.IsNot)
+                and isinstance(test.left, ast.Name) and isinstance(test.comparators[0], ast.Constant)
+                and test.comparators[0].value is None):
+            return test.left.id
+        return None
+
     def visit_If(self, node: ast.If) -> None:
         self.visit(node.test)
         if isinstance(node.test, ast.Constant):
@@ -380,6 +450,10 @@ class Analyzer(ast.NodeVisitor):
             return
         scope = self.current_scope
         before = scope.flow.fork()
+        guard = self._nonnull(node.test)
+        if guard and guard in before.by_name:
+            # The None arm cannot own the object reached through this name.
+            before.pending.difference_update(before.by_name[guard].records)
         self._block(node.body)
         taken, scope.flow = scope.flow, before
         self._block(node.orelse)
@@ -439,9 +513,91 @@ class Analyzer(ast.NodeVisitor):
 
     def visit_For(self, node: ast.For) -> None:
         self.visit(node.iter)
-        self._loop(node)
+        source = self._binding_from_expr(node.iter)
+        members = self.current_scope.flow.members(source)
+        size = self._length(node.iter, members) if isinstance(node, ast.For) else None
+        if size == 0:
+            self._block(node.orelse)
+            return
+        if (isinstance(node, ast.For) and members and isinstance(node.target, ast.Name)
+                and self._cleanup_loop(node, source, members)):
+            return
+        self._loop(node, size, source)
 
     visit_AsyncFor = visit_For
+
+    def _length(self, expr: ast.AST, members: Optional[tuple[Binding, ...]]) -> Optional[int]:
+        if members is not None and not any(item.bulk for item in members):
+            return len(members)
+        if (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "range"
+                and self._lookup_symbol_binding("range") is None and not expr.keywords
+                and 1 <= len(expr.args) <= 3):
+            args = []
+            for arg in expr.args:
+                value = self._literal_index(arg)
+                if value is None:
+                    return None
+                args.append(value)
+            try:
+                return len(range(*args))
+            except (ValueError, OverflowError):
+                return None
+        return None
+
+    def _cleanup_loop(self, node: ast.For, source: Binding, members: tuple[Binding, ...]) -> bool:
+        # A direct cleanup traverses the entire collection. Summary members
+        # are valid here, but can never stand for an indexed or last element.
+        scope = self.current_scope
+        name = node.target.id
+        value = node.body[0].value if len(node.body) == 1 and isinstance(node.body[0], ast.Expr) else None
+        if (isinstance(value, ast.Await) and isinstance(value.value, ast.Name)
+                and value.value.id == name):
+            for member in members:
+                self._release_awaitable(member)
+        elif (isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute)
+              and value.func.attr in {"close", "wait", "communicate", "cancel"}
+              and isinstance(value.func.value, ast.Name) and value.func.value.id == name
+              and not value.args and not value.keywords):
+            for member in members:
+                self._release_method(member, value.func.attr)
+        else:
+            # Exact finite traversal is useful for early breaks, skips and
+            # partial cleanup. Never replay an acquisition or nested loop.
+            if (not source.ordered or len(members) > 64
+                    or any(not item.records or item.bulk for item in members)):
+                return False
+            work = 0
+            for statement in node.body:
+                for child in ast.walk(statement):
+                    work += len(members)
+                    if work > 1024 or isinstance(child, (
+                        ast.For, ast.AsyncFor, ast.While, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+                        ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp,
+                    )):
+                        return False
+                    if isinstance(child, ast.Call) and not (
+                            isinstance(child.func, ast.Attribute) and not child.args and not child.keywords
+                            and child.func.attr in {"close", "wait", "communicate", "cancel", "clear"}):
+                        return False
+            previous_breaks, previous_continues = scope.breaks, scope.continues
+            scope.breaks = Flow(live=False)
+            for index in range(len(members)):
+                current = scope.flow.members(source)
+                if not scope.flow.live or not current or index >= len(current):
+                    break
+                self._bind_name(name, current[index])
+                scope.continues = Flow(live=False)
+                self._block(node.body)
+                scope.flow = scope.flow.join(scope.continues)
+            broken = scope.breaks
+            scope.breaks, scope.continues = previous_breaks, previous_continues
+            self._block(node.orelse)
+            scope.flow = scope.flow.join(broken)
+            return True
+        exact = source.ordered and not any(item.bulk for item in members)
+        self._bind_name(name, members[-1] if exact else UNKNOWN_BINDING)
+        self._block(node.orelse)
+        return True
 
     def visit_While(self, node: ast.While) -> None:
         self.visit(node.test)
@@ -450,24 +606,73 @@ class Analyzer(ast.NodeVisitor):
         else:
             self._loop(node)
 
-    def _loop(self, node: ast.AST) -> None:
-        # A bounded pass: zero iterations or one body execution. The loop
-        # target may hide an earlier acquisition. Only exhaustion runs else.
+    def _loop(self, node: ast.AST, size: Optional[int] = None, source: Binding = UNKNOWN_BINDING) -> None:
+        # Visit the body once. A live obligation reaching the back edge can
+        # represent many resources, unlike an acquisition that always breaks.
         scope = self.current_scope
-        empty = scope.flow.fork()
+        entry = scope.flow.fork()
+        first_record = len(self.records)
         previous_breaks, previous_continues = scope.breaks, scope.continues
         scope.breaks, scope.continues = Flow(live=False), Flow(live=False)
         if not isinstance(node, ast.While):
             for name in self._collect_names(node.target):
                 self._bind_name(name, UNKNOWN_BINDING)
-        elif isinstance(node.test, ast.Constant):
-            empty = Flow(live=False)
+        scope.loop_entries.append(entry)
         self._block(node.body)
-        scope.flow = empty.join(scope.flow).join(scope.continues)
+        scope.loop_entries.pop()
+        back = scope.flow.join(scope.continues)
+        may_skip = size is None and not (isinstance(node, ast.While) and isinstance(node.test, ast.Constant))
+        scope.flow = entry.join(back) if may_skip else back
+        grew = source.mutable and back.members(source) != entry.members(source)
+        if (size != 1 or grew) and back.live:
+            carried = back.pending.intersection(self.records[first_record:])
+            carried.difference_update(self._released_at_header(node, back))
+            if carried:
+                self._accumulations(entry, back, carried)
+                scope.flow.repeated.update(carried)
         broken = scope.breaks
         scope.breaks, scope.continues = previous_breaks, previous_continues
         self._block(node.orelse)
         scope.flow = scope.flow.join(broken)
+
+    def _released_at_header(self, node: ast.AST, back: Flow) -> set[ResourceRecord]:
+        # When every next iteration starts by closing the preceding handle,
+        # only the final instance requires cleanup after the loop.
+        first = node.body[0]
+        guard = None
+        if isinstance(first, ast.If):
+            guard = self._nonnull(first.test)
+            if not guard:
+                return set()
+            first = first.body[0]
+        value = first.value if isinstance(first, ast.Expr) else None
+        if not (isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute)
+                and isinstance(value.func.value, ast.Name) and not value.args and not value.keywords):
+            return set()
+        name = value.func.value.id
+        if ((guard and guard != name) or isinstance(node, ast.While)
+                or name in self._collect_names(node.target)):
+            return set()
+        return {r for r in back.by_name.get(name, UNKNOWN_BINDING).records
+                if value.func.attr in RELEASE_METHODS[r.kind]}
+
+    def _accumulations(self, entry: Flow, back: Flow, carried: set[ResourceRecord]) -> None:
+        # Only append-only growth of a pre-existing list that survives the
+        # loop can retain every instance. A replaced, cleared or conditionally
+        # populated list cannot prove ownership of all previous iterations.
+        for binding in set(entry.by_name.values()) & back.writes.keys():
+            before, epoch = entry.writes.get(binding, (binding.items, binding))
+            after, current = back.writes[binding]
+            if before is None or after is None or epoch is not current or len(after) <= len(before):
+                continue
+            if any(back.by_name.get(n) is not binding for n, b in entry.by_name.items() if b is binding):
+                self.current_scope.flow.replace(binding, None)
+                continue
+            covered = frozenset(record for item in after[len(before):] for record in item.records
+                                if record in carried and (item.bulk or record not in back.repeated))
+            if covered:
+                group = Binding(records=covered, bulk=True)
+                self.current_scope.flow.replace(binding, before + (group,), append=True)
 
     def visit_Break(self, node: ast.Break) -> None:
         scope = self.current_scope
@@ -522,6 +727,7 @@ class Analyzer(ast.NodeVisitor):
         broken, continued = scope.breaks, scope.continues
         scope.flow = normal.join(returned).join(raised).join(broken).join(continued).fork()
         before = scope.flow.pending.copy()
+        repeated = scope.flow.repeated.copy()
         scope.returns, scope.raises = Flow(live=False), Flow(live=False)
         scope.breaks, scope.continues = Flow(live=False), Flow(live=False)
         self._block(body)
@@ -532,6 +738,7 @@ class Analyzer(ast.NodeVisitor):
                 return Flow(live=False)
             result = after.fork()
             result.pending -= before - entry.pending
+            result.repeated -= repeated - entry.repeated
             return result
 
         scope.flow = project(normal)
@@ -591,6 +798,85 @@ class Analyzer(ast.NodeVisitor):
         for target in node.targets:
             self.visit(target)
 
+    @staticmethod
+    def _literal_index(expr: ast.AST) -> Optional[int]:
+        sign = 1
+        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.USub):
+            sign, expr = -1, expr.operand
+        if isinstance(expr, ast.Constant) and type(expr.value) is int:
+            return sign * expr.value
+        return None
+
+    def _index(self, binding: Binding, expr: ast.AST) -> Optional[int]:
+        members = self.current_scope.flow.members(binding)
+        index = self._literal_index(expr)
+        if (not binding.ordered or not members or index is None or not -len(members) <= index < len(members)
+                or any(item.bulk for item in members)):
+            return None
+        return index % len(members)
+
+    def _write_index(self, target: ast.Subscript, value: Optional[Binding]) -> None:
+        binding = self._binding_from_expr(target.value)
+        for possible in binding.possible:
+            self.current_scope.flow.replace(possible, None)
+        if not binding.mutable:
+            return
+        flow = self.current_scope.flow
+        index = self._index(binding, target.slice)
+        members = flow.members(binding)
+        if index is None or members is None:
+            flow.replace(binding, None)
+        else:
+            replacement = (value,) if value is not None else ()
+            flow.replace(binding, members[:index] + replacement + members[index + 1:])
+
+    def visit_ListComp(self, node: ast.ListComp) -> None:
+        # A single eager comprehension captures the resources constructed by
+        # its element expression. Its target shadows, but never overwrites,
+        # outer bindings. Pre-existing resources are not necessarily selected.
+        if len(node.generators) != 1:
+            self.generic_visit(node)
+            return
+        generator = node.generators[0]
+        self.visit(generator.iter)
+        scope = self.current_scope
+        size = self._length(generator.iter, scope.flow.members(self._binding_from_expr(generator.iter)))
+        if size == 0:
+            self.expression_bindings[id(node)] = Binding(items=(), mutable=True)
+            return
+        entry = scope.flow.fork()
+        start = len(self.records)
+        targets = self._collect_names(generator.target)
+        for name in targets:
+            self._bind_name(name, UNKNOWN_BINDING)
+        selected = True
+        for condition in generator.ifs:
+            self.visit(condition)
+            if isinstance(condition, ast.Constant) and not condition.value:
+                selected = False
+                break
+        items = ()
+        if selected:
+            element_start = len(self.records)
+            self.visit(node.elt)
+            element = self._binding_from_expr(node.elt)
+            # Filter expressions can acquire resources even when a later
+            # predicate rejects the item. The result cannot own those.
+            owned = element.records.intersection(self.records[element_start:])
+            items = (Binding(records=owned, bulk=size != 1 or bool(generator.ifs)),)
+        if size != 1:
+            scope.flow.repeated.update(scope.flow.pending.intersection(self.records[start:]))
+        for name in targets:
+            if name in entry.by_name:
+                scope.by_name[name] = entry.by_name[name]
+            else:
+                scope.by_name.pop(name, None)
+        if size is None or generator.ifs:
+            scope.flow = entry.join(scope.flow)
+        self.expression_bindings[id(node)] = Binding(items=items, mutable=True, ordered=isinstance(node, ast.ListComp))
+
+    visit_SetComp = visit_ListComp
+
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         if node.value is not None:
             self.visit(node.value)
@@ -604,12 +890,19 @@ class Analyzer(ast.NodeVisitor):
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
         self.generic_visit(node)
+        if isinstance(node.target, ast.Subscript):
+            self._write_index(node.target, UNKNOWN_BINDING)
+        binding = self._binding_from_expr(node.target)
+        if binding.mutable:
+            self.current_scope.flow.replace(binding, None)
         for name in self._collect_names(node.target):
             self._bind_name(name, UNKNOWN_BINDING)
 
     def visit_Delete(self, node: ast.Delete) -> None:
         self.generic_visit(node)
         for target in node.targets:
+            if isinstance(target, ast.Subscript):
+                self._write_index(target, None)
             for name in self._collect_names(target):
                 self._bind_name(name, UNKNOWN_BINDING)
 
@@ -622,16 +915,21 @@ class Analyzer(ast.NodeVisitor):
             self._bind_name(name, bound)
 
     def _target_bindings(self, target: ast.AST, binding: Binding) -> Iterable[tuple[str, Binding]]:
+        if isinstance(target, ast.Subscript):
+            self._write_index(target, binding)
+            return
         if isinstance(target, ast.Starred):
             yield from self._target_bindings(target.value, binding)
             return
         if isinstance(target, (ast.Tuple, ast.List)):
-            items = binding.items if binding.ordered else None
+            items = self.current_scope.flow.members(binding) if binding.ordered else None
+            if items is not None and any(item.bulk for item in items):
+                items = None
             stars = [i for i, item in enumerate(target.elts) if isinstance(item, ast.Starred)]
             if len(stars) == 1 and items is not None and len(items) >= len(target.elts) - 1:
                 start = stars[0]
                 end = len(items) - (len(target.elts) - start - 1)
-                items = items[:start] + (Binding(items=items[start:end]),) + items[end:]
+                items = items[:start] + (Binding(items=items[start:end], mutable=True),) + items[end:]
             elif items is None or len(items) != len(target.elts):
                 items = (UNKNOWN_BINDING,) * len(target.elts)
             for child, item in zip(target.elts, items):
@@ -654,12 +952,35 @@ class Analyzer(ast.NodeVisitor):
                 record.name = name
 
     def _binding_from_expr(self, expr: ast.AST) -> Binding:
-        if isinstance(expr, (ast.Call, ast.IfExp)):
+        if isinstance(expr, (ast.Call, ast.IfExp, ast.ListComp, ast.SetComp)):
             return self.expression_bindings.get(id(expr), UNKNOWN_BINDING)
+        if isinstance(expr, ast.Subscript):
+            binding = self._binding_from_expr(expr.value)
+            index = self._index(binding, expr.slice)
+            members = self.current_scope.flow.members(binding)
+            if index is not None and binding.mutable and self._literal_index(expr.slice) >= 0:
+                # A fixed position in an accumulating list may name an earlier
+                # iteration, even when this is the first write at that site.
+                for entry in self.current_scope.loop_entries:
+                    if binding in entry.by_name.values():
+                        before = entry.members(binding)
+                        if before is None or index >= len(before):
+                            return UNKNOWN_BINDING
+            return members[index] if members and index is not None else UNKNOWN_BINDING
         if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+            items = []
+            for item in expr.elts:
+                if isinstance(item, ast.Starred):
+                    expanded = self.current_scope.flow.members(self._binding_from_expr(item.value))
+                    if expanded is None or len(items) + len(expanded) > MAX_GROUP_MEMBERS:
+                        return UNKNOWN_BINDING
+                    items.extend(expanded)
+                else:
+                    items.append(self._binding_from_expr(item))
             return Binding(
-                items=tuple(self._binding_from_expr(item) for item in expr.elts),
+                items=tuple(items),
                 ordered=not isinstance(expr, ast.Set),
+                mutable=not isinstance(expr, ast.Tuple),
             )
         if isinstance(expr, ast.NamedExpr):
             return self._binding_from_expr(expr.target)
@@ -668,6 +989,11 @@ class Analyzer(ast.NodeVisitor):
             binding = self._lookup_execution_binding(name) if name is not None else None
             if binding is not None:
                 return binding
+            if isinstance(expr, ast.Attribute) and expr.attr in {
+                    "append", "add", "clear", "pop", "extend", "remove", "discard", "insert", "copy"}:
+                receiver = self._binding_from_expr(expr.value)
+                if receiver.mutable:
+                    return Binding(method=(receiver, expr.attr))
             symbol = self._qualified_reference(expr)
             return Binding(symbol=symbol) if symbol is not None else UNKNOWN_BINDING
         return UNKNOWN_BINDING
@@ -709,7 +1035,60 @@ class Analyzer(ast.NodeVisitor):
                 context=self._binding_from_expr(argument) if argument is not None else UNKNOWN_BINDING,
                 closes_context=sig[1] == "closing",
             )
+        else:
+            captured = self._binding_from_expr(node.func).method
+            if captured:
+                self._collection_call(captured[0], node, captured[1])
+            else:
+                if isinstance(node.func, ast.Attribute):
+                    receiver = self._binding_from_expr(node.func.value)
+                    for possible in receiver.possible:
+                        self.current_scope.flow.replace(possible, None)
+                    if receiver.mutable:
+                        self._collection_call(receiver, node, node.func.attr)
+                # An unknown callee can remove elements through a list alias.
+                # This includes unbound calls such as list.clear(tasks).
+                safe = (isinstance(node.func, ast.Name) and node.func.id in {"len", "bool", "print"}
+                        and self._lookup_symbol_binding(node.func.id) is None)
+                if not safe:
+                    for arg in (*node.args, *(kw.value for kw in node.keywords)):
+                        if isinstance(arg, (ast.Name, ast.Attribute)):
+                            value = self._binding_from_expr(arg)
+                            for possible in value.possible:
+                                self.current_scope.flow.replace(possible, None)
+                            if value.mutable:
+                                self.current_scope.flow.replace(value, None)
         self._handle_release(node)
+
+    def _collection_call(self, receiver: Binding, node: ast.Call, method: str) -> None:
+        flow = self.current_scope.flow
+        members = flow.members(receiver)
+        if method == "clear" and not node.args and not node.keywords:
+            flow.replace(receiver, ())
+        elif members is None:
+            return
+        elif (method == ("append" if receiver.ordered else "add") and len(node.args) == 1
+              and not isinstance(node.args[0], ast.Starred) and not node.keywords
+              and len(members) < MAX_GROUP_MEMBERS):
+            item = self._binding_from_expr(node.args[0])
+            flow.replace(receiver, members + (item,), append=True)
+        elif method == "extend" and receiver.ordered and len(node.args) == 1 and not node.keywords:
+            extra = flow.members(self._binding_from_expr(node.args[0]))
+            if extra is not None and len(members) + len(extra) <= MAX_GROUP_MEMBERS:
+                flow.replace(receiver, members + extra, append=True)
+            else:
+                flow.replace(receiver, None)
+        elif method == "pop" and len(node.args) <= 1 and not node.keywords:
+            index = self._index(receiver, node.args[0] if node.args else ast.Constant(value=-1))
+            if index is not None:
+                self.expression_bindings[id(node)] = members[index]
+                flow.replace(receiver, members[:index] + members[index + 1:])
+            else:
+                flow.replace(receiver, None)
+        elif method == "copy" and not node.args and not node.keywords:
+            self.expression_bindings[id(node)] = Binding(items=members, mutable=True, ordered=receiver.ordered)
+        elif method not in {"count", "index"}:
+            flow.replace(receiver, None)
 
     def visit_Await(self, node: ast.Await) -> None:
         self.generic_visit(node)
@@ -738,9 +1117,12 @@ class Analyzer(ast.NodeVisitor):
                     )
 
     def _release_method(self, binding: Binding, method: str) -> None:
-        self.current_scope.flow.pending.difference_update(
-            record for record in binding.records if method in RELEASE_METHODS[record.kind]
-        )
+        flow = self.current_scope.flow
+        for record in binding.records:
+            if method in RELEASE_METHODS[record.kind]:
+                flow.pending.discard(record)
+                if binding.bulk:
+                    flow.repeated.discard(record)
 
     def _release_records(self, records: tuple[ResourceRecord, ...]) -> None:
         """Calling a closure releases what it releases, in this frame or later."""
@@ -772,7 +1154,7 @@ class Analyzer(ast.NodeVisitor):
                 return UNKNOWN_BINDING
             for arg in node.args:
                 if isinstance(arg, ast.Starred):
-                    items = self._binding_from_expr(arg.value).items
+                    items = self.current_scope.flow.members(self._binding_from_expr(arg.value))
                     if items is None:
                         return UNKNOWN_BINDING
                     children.extend(items)
@@ -797,11 +1179,9 @@ class Analyzer(ast.NodeVisitor):
                 and (completion is None or self._reference_signature(completion) == ("asyncio", "ALL_COMPLETED"))
             )
             if argument is not None and full_join:
-                items = self._binding_from_expr(argument).items
-                if items is not None:
-                    # wait() accepts Tasks/Futures, not wait_for/wait coroutines.
-                    if not any(item.awaited is not None and not item.cancel_children for item in items):
-                        children.extend(items)
+                # wait() is lazy. Unlike gather(*tasks), it sees the mutable
+                # collection when its coroutine starts, not at construction.
+                return Binding(awaited=(), wait_group=self._binding_from_expr(argument))
         return Binding(awaited=tuple(children), cancel_children=name == "gather")
 
     def _release_awaitable(self, binding: Binding) -> None:
@@ -812,9 +1192,17 @@ class Analyzer(ast.NodeVisitor):
             if id(current) in seen:
                 continue
             seen.add(id(current))
-            self.current_scope.flow.pending.difference_update(
-                record for record in current.records if record.kind == "asyncio_task"
-            )
+            flow = self.current_scope.flow
+            for record in current.records:
+                if record.kind == "asyncio_task":
+                    flow.pending.discard(record)
+                    if current.bulk:
+                        flow.repeated.discard(record)
+            if current.wait_group is not None:
+                items = flow.members(current.wait_group)
+                # wait() accepts Tasks/Futures, not wait_for/wait coroutines.
+                if items and not any(item.awaited is not None and not item.cancel_children for item in items):
+                    pending.extend(items)
             # A collection itself is not awaitable. Only an actual supervisor
             # observes its recorded children; shared DAGs are traversed once.
             if current.awaited is not None:

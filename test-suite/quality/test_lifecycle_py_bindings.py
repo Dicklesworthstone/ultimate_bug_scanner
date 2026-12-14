@@ -151,6 +151,183 @@ class LifecycleBindingsTests(unittest.TestCase):
         self.assertLeaks("f = open('f')\nfor f in values:\n    pass\nf.close()", [("file_handle", 1)])
         self.assertLeaks("while False:\n    f = open('dead')", [])
 
+    def test_releasing_only_the_last_loop_value_does_not_cover_earlier_ones(self):
+        for module, kind, acquire, release in (
+                ("", "file_handle", "open(path)", "item.close()"),
+                ("import subprocess", "popen_handle", "subprocess.Popen(command)", "item.wait()"),
+                ("import socket", "socket_handle", "socket.socket()", "item.close()"),
+                ("import asyncio", "asyncio_task", "asyncio.create_task(work())", "await item")):
+            for loop in ("for path in paths:", "async for path in paths:", "while more():",
+                         "for path in ['a', 'b']:", "for path in range(2):"):
+                for body, tail, leaked in (
+                        ("", release, True),
+                        ("continue", release, True),
+                        ("if stop:\n    break", release, True),
+                        ("break", release, False),
+                        (release, "", False),
+                        ("alias = item", release.replace("item", "alias"), True),
+                        (f"try:\n    continue\nfinally:\n    {release}", "", False)):
+                    with self.subTest(kind=kind, loop=loop, body=body, tail=tail):
+                        code = (f"{module or '# file'}\nasync def run(paths):\n    {loop}\n"
+                                f"        item = {acquire}\n" + textwrap.indent(body, "        ") +
+                                "\n" + textwrap.indent(tail, "    "))
+                        self.assertLeaks(code, [(kind, 4)] if leaked else [])
+
+    def test_empty_singleton_and_shadowed_loop_sources(self):
+        for source in ("[]", "()", "range(0)", "range(2, 2)", "range(10, 1, 3)"):
+            self.assertLeaks(f"for path in {source}:\n    handle = open(path)", [])
+        for source in ("['x']", "('x',)", "range(1)", "range(2, 1, -1)"):
+            self.assertLeaks(f"for path in {source}:\n    handle = open(path)\nhandle.close()", [])
+        self.assertLeaks("def run(range):\n    for path in range(1):\n        h = open(path)\n    h.close()",
+                         [("file_handle", 3)])
+        self.assertLeaks("for paths in groups:\n    for path in ['x']:\n        h = open(path)\nh.close()",
+                         [("file_handle", 3)])
+
+    def test_cleanup_of_exact_collections_and_partial_traversals(self):
+        source = "first = open('a')\nsecond = open('b')\nfiles = [first, second]\n"
+        for tail, leaked in (
+                ("for f in files:\n    f.close()", []),
+                ("for f in files:\n    f.close()\n    break", [2]),
+                ("for f in files:\n    if done:\n        continue\n    f.close()", [1, 2]),
+                ("for f in files:\n    if done:\n        break\n    f.close()", [1, 2]),
+                ("for f in files:\n    pass\nf.close()", [1]),
+                ("files[0].close()", [2]),
+                ("files[-1].close()", [1]),
+                ("files[0].close()\nfiles[-1].close()", []),
+                ("files[index].close()", [1, 2]),
+                ("alias = files\nalias.pop().close()\nfor f in files:\n    f.close()", []),
+                ("alias = files\nalias.clear()\nfor f in files:\n    f.close()", [1, 2]),
+                ("files[0] = second\nfor f in files:\n    f.close()", [1]),
+                ("del files[-1]\nfor f in files:\n    f.close()", [2]),
+                ("for f in files:\n    files.clear()\n    f.close()", [2])):
+            with self.subTest(tail=tail):
+                self.assertLeaks(source + tail, [("file_handle", line) for line in leaked])
+
+    def test_loop_collection_must_own_every_acquisition(self):
+        for body, tail, leaked in (
+                ("files.append(f)", "for stream in files:\n    stream.close()", False),
+                ("alias.append(f)", "for stream in files:\n    stream.close()", False),
+                ("files.append(f)", "for stream in alias:\n    stream.close()", False),
+                ("files.append(f)", "for stream in files:\n    stream.close()\n    break", True),
+                ("files.append(f)", "files[0].close()", True),
+                ("files.append(f)", "f.close()", True),
+                ("if enabled:\n    files.append(f)", "for stream in files:\n    stream.close()", True),
+                ("files.clear()\nfiles.append(f)", "for stream in files:\n    stream.close()", True),
+                ("files = [f]", "for stream in files:\n    stream.close()", True),
+                ("files.append(f)", "alias.clear()\nfor stream in files:\n    stream.close()", True),
+                ("files.append(f)", "for stream in [f]:\n    stream.close()", True)):
+            with self.subTest(body=body, tail=tail):
+                code = ("files = []\nalias = files\nfor p in paths:\n    f = open(p)\n" +
+                        textwrap.indent(body, "    ") + "\n" + tail)
+                self.assertLeaks(code, [("file_handle", 4)] if leaked else [])
+
+    def test_collection_comprehension_ownership_and_scope(self):
+        for tail, leaked in (
+                ("for h in handles:\n    h.close()", False),
+                ("for h in handles:\n    h.close()\n    break", True),
+                ("for h in handles:\n    if stop:\n        break\n    h.close()", True),
+                ("handles[0].close()", True),
+                ("for h in handles:\n    pass\nh.close()", True)):
+            with self.subTest(tail=tail):
+                self.assertLeaks("handles = [open(path) for path in paths]\n" + tail,
+                                 [("file_handle", 1)] if leaked else [])
+        self.assertLeaks("handles = [open(p) for p in []]", [])
+        self.assertLeaks("handles = [open(p) for p in paths if False]", [])
+        self.assertLeaks("handles = [open(p) for open in factories]\nh = open('real')", [("file_handle", 2)])
+        self.assertLeaks("h = open('a')\nclosed = [h.close() for path in paths]", [("file_handle", 1)])
+        self.assertLeaks("h = open('a')\nhandles = [h for path in paths]\nfor item in handles:\n    item.close()",
+                         [("file_handle", 1)])
+
+    def test_accumulated_tasks_require_a_real_full_join(self):
+        prefix = "import asyncio\nasync def run(xs):\n"
+        for construction, line in (
+                ("tasks = [asyncio.create_task(work(x)) for x in xs]", 3),
+                ("tasks = []\nfor x in xs:\n    tasks.append(asyncio.create_task(work(x)))", 5),
+                ("tasks = []\nfor x in xs:\n    child = asyncio.create_task(work(x))\n    tasks.append(child)", 5)):
+            for tail, leaked in (
+                    ("await asyncio.gather(*tasks)", False),
+                    ("await asyncio.wait(tasks)", False),
+                    ("for t in tasks:\n    await t", False),
+                    ("for t in tasks:\n    t.cancel()", False),
+                    ("for t in tasks:\n    await t\n    break", True),
+                    ("await asyncio.wait(tasks, timeout=timeout)", True),
+                    ("asyncio.gather(*tasks)", True),
+                    ("await tasks[-1]", True),
+                    ("tasks.clear()\nawait asyncio.gather(*tasks)", True),
+                    ("group = asyncio.gather(*tasks)\ntasks.clear()\nawait group", False),
+                    ("waiter = asyncio.wait(tasks)\ntasks.clear()\nawait waiter", True)):
+                with self.subTest(construction=construction, tail=tail):
+                    self.assertLeaks(prefix + textwrap.indent(construction + "\n" + tail, "    "),
+                                     [("asyncio_task", line)] if leaked else [])
+
+    def test_mutable_task_collection_is_shared_across_aliases(self):
+        for tail, leaked in (
+                ("copy = tasks\ncopy.clear()\nawait asyncio.gather(*tasks)", True),
+                ("tasks.pop()\nawait asyncio.wait(tasks)", True),
+                ("tasks[0] = other\nawait asyncio.gather(*tasks)", True),
+                ("if stop:\n    tasks.clear()\nawait asyncio.gather(*tasks)", True),
+                ("tasks = []\ntasks.append(task)\nawait asyncio.gather(*tasks)", False),
+                ("group = asyncio.gather(*tasks)\ntasks.clear()\nawait group", False),
+                ("waiter = asyncio.wait(tasks)\ntasks.clear()\nawait waiter", True)):
+            with self.subTest(tail=tail):
+                self.assertTaskLeaks("tasks = [task]\n" + tail, [("asyncio_task", 3)] if leaked else [])
+
+    def test_append_proof_across_breaks_and_conditional_construction(self):
+        for body, leaked in (
+                ("tasks.append(asyncio.create_task(work(x)))\nif stop:\n    break", False),
+                ("if enabled:\n    tasks.append(asyncio.create_task(work(x)))", False),
+                ("item = asyncio.create_task(work(x))\nif enabled:\n    tasks.append(item)", True),
+                ("item = asyncio.create_task(work(x))\nif enabled:\n    tasks.append(item)\nelse:\n    item.cancel()", False),
+                ("item = asyncio.create_task(work(x))\nif enabled:\n    tasks.append(item)\nelse:\n    break", True)):
+            with self.subTest(body=body):
+                source = ("import asyncio\nasync def run(xs):\n    tasks = []\n    for x in xs:\n" +
+                          textwrap.indent(body, "        ") + "\n    await asyncio.gather(*tasks)")
+                self.assertLeaks(source, [("asyncio_task", 5)] if leaked else [])
+
+    def test_collections_do_not_certify_removed_or_unresolved_members(self):
+        for mutation in ("list.clear(tasks)", "empty = tasks.clear\nempty()", "mutate(tasks)",
+                         "del tasks[:]", "tasks.remove(task)", "tasks[:] = []"):
+            with self.subTest(mutation=mutation):
+                self.assertTaskLeaks("tasks = [task]\n" + mutation + "\nawait asyncio.gather(*tasks)",
+                                     [("asyncio_task", 3)])
+        self.assertTaskLeaks("tasks = []\nadd = tasks.append\nadd(task)\nawait asyncio.gather(*tasks)", [])
+        self.assertTaskLeaks("tasks = [task]\nfor t in tasks:\n    await t", [])
+        self.assertTaskLeaks("tasks = [task]\ncopy = tasks.copy()\ntasks.clear()\nawait asyncio.wait(copy)", [])
+        self.assertTaskLeaks("tasks = [task]\n" + "tasks = [*tasks, *tasks]\n" * 100 +
+                             "await asyncio.gather(*tasks)", [("asyncio_task", 3)])
+
+    def test_previous_iteration_release_must_match_the_carried_receiver(self):
+        self.assertLeaks("f = open(first)\nfor p in paths:\n    f.close()\n    f = open(p)\nf.close()", [])
+        self.assertLeaks("f = None\nfor p in paths:\n    if f is not None:\n        f.close()\n"
+                         "    f = open(p)\nif f is not None:\n    f.close()", [])
+        self.assertLeaks("f = None\nfor p in paths:\n    if ready:\n        f.close()\n"
+                         "    f = open(p)\nf.close()", [("file_handle", 5)])
+        self.assertLeaks("for f in paths:\n    f.close()\n    f = open(path)\nf.close()", [("file_handle", 3)])
+        self.assertLeaks("for p in paths:\n    other.close()\n    f = open(p)\nf.close()", [("file_handle", 3)])
+
+    def test_inner_iterations_and_filtered_out_allocations_remain_owned(self):
+        self.assertLeaks("files = []\nfor group in groups:\n    for p in ('a', 'b'):\n"
+                         "        h = open(p)\n    files.append(h)\nfor h in files:\n    h.close()",
+                         [("file_handle", 4)])
+        self.assertLeaks("files = [h for p in paths if (h := open(p)) if accept(h)]\n"
+                         "for h in files:\n    h.close()", [("file_handle", 1)])
+        self.assertLeaks("paths = ['a']\nfor p in paths:\n    h = open(p)\n"
+                         "    if p == 'a':\n        paths.append('b')\nh.close()", [("file_handle", 3)])
+        self.assertLeaks("paths = ['a']\nfor p in paths:\n    h = open(p)\n"
+                         "    paths.append('b')\n    break\nh.close()", [])
+
+    def test_repeated_indices_and_possible_alias_writes(self):
+        for release, leaked in (("files[0].close()", True), ("files[-1].close()", False),
+                                ("files.pop(0).close()", False)):
+            with self.subTest(release=release):
+                self.assertLeaks("files = []\nfor p in ('a', 'b'):\n    files.append(open(p))\n    " + release,
+                                 [("file_handle", 3)] if leaked else [])
+        for alias in ("alias = files if test else []", "if test:\n    alias = files\nelse:\n    alias = []"):
+            for write in ("alias.clear()", "alias[0] = other", "mutate(alias)"):
+                with self.subTest(alias=alias, write=write):
+                    self.assertLeaks(f"files = [open('a')]\n{alias}\n{write}\nfor f in files:\n    f.close()",
+                                     [("file_handle", 1)])
+
     @unittest.skipIf(sys.version_info < (3, 10), "Python pattern matching requires 3.10")
     def test_match_arms_do_not_cleanup_sibling_handles(self):
         self.assertLeaks("f = open('x')\nmatch tag:\n    case 1:\n        f.close()", [("file_handle", 1)])

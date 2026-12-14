@@ -2948,3 +2948,267 @@ def scan_dotnet_packages(
                     )
     outcome["status"] = "partial" if len(errors) != before else "ok"
     return [outcome]
+
+
+def parse_swiftlint_report(
+    output: str | BinaryIO, files: Sequence[Path], root: Path,
+    sink: TextIO, errors: list[str],
+) -> dict[str, int]:
+    """Stream native JSONReporter diagnostics for the selected Swift files.
+
+    Native Location fields are nullable and its printable representation uses
+    one for missing coordinates. Count valid diagnostics before selection and
+    suppression: hiding a finding must not turn a finding exit into a failure.
+    """
+    selected = {path.resolve(): str(path) for path in files if path.suffix == ".swift"}
+    suppressions = SourceSuppressions("swift")
+    reader = _JSONReportReader(output)
+    problems = _ReportErrors(errors, "SwiftLint")
+    counts = {"reported": 0, "reported_errors": 0, "findings": 0}
+    try:
+        for _ in reader.elements():
+            row = reader.value()
+            try:
+                code = _text(row["rule_id"])
+                if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", code) is None:
+                    raise ValueError("unsupported SwiftLint rule identifier")
+                reason = _text(row["reason"])
+                native_severity = _text(row["severity"])
+                severity = {"error": "critical", "warning": "warning"}[native_severity.lower()]
+                title = _text(row["type"]) if "type" in row else None
+                native_line, native_column = row["line"], row["character"]
+                if row["file"] is None:
+                    # warning_threshold is a native project diagnostic with
+                    # no file and zero coordinates. Never invent a source
+                    # attribution for it or another unlocated diagnostic.
+                    for coordinate in (native_line, native_column):
+                        if coordinate is not None and (type(coordinate) is not int or coordinate < 0):
+                            raise ValueError("invalid unlocated SwiftLint coordinate")
+                    path = None
+                    line = column = 1
+                else:
+                    path = Path(_text(row["file"]))
+                    path = (path if path.is_absolute() else root / path).resolve()
+                    line = 1 if native_line is None else _positive(native_line)
+                    column = 1 if native_column is None else _positive(native_column)
+            except (KeyError, TypeError, ValueError, OSError, RuntimeError):
+                problems.append("SwiftLint: malformed or unsupported finding")
+                continue
+            counts["reported"] += 1
+            counts["reported_errors"] += severity == "critical"
+            if path is None:
+                problems.append(f"SwiftLint {code}: {reason}; diagnostic has no selected source location")
+                continue
+            rule = "swift.swiftlint." + code
+            if path not in selected or suppressions.is_suppressed(path, line, rule):
+                continue
+            extras = {
+                "tool": "swiftlint", "rule_id": code, "severity": native_severity,
+                "native_line": native_line, "native_character": native_column,
+            }
+            if title is not None:
+                extras["type"] = title
+            sink.write(json.dumps({
+                "rule": rule, "category_id": "swift.code-quality", "category": 15,
+                "path": selected[path], "line": line, "col": column,
+                "severity": severity, "message": f"SwiftLint {code}: {reason}",
+                "suppressed": False, "extras": extras,
+            }, ensure_ascii=False) + "\n")
+            counts["findings"] += 1
+        if reader.token():
+            raise reader.error("unexpected data after SwiftLint report")
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
+        problems.append(f"SwiftLint: invalid or incomplete report: {exc}")
+    return counts
+
+
+def _swiftlint_file_batches(files: Sequence[Path], budget: int) -> list[list[Path]]:
+    """Bound script-input environment entries, including names and pointers."""
+    batches: list[list[Path]] = []
+    batch: list[Path] = []
+    used = 64
+    for path in files:
+        size = len(os.fsencode(path)) + 40
+        if size + 64 > budget:
+            raise ValueError(f"selected Swift path exceeds the script-input environment budget: {path}")
+        if batch and used + size > budget:
+            batches.append(batch)
+            batch, used = [], 64
+        batch.append(path)
+        used += size
+    if batch:
+        batches.append(batch)
+    return batches
+
+
+def scan_swiftlint(
+    files: Sequence[Path], sink: TextIO, project_dir: str,
+    timeout: float, errors: list[str],
+) -> list[dict]:
+    """Collect fresh SwiftLint findings without expanding the source selection.
+
+    SwiftLint's LintOrAnalyzeCommand exits 0 for clean/warning reports and 2
+    for error-level findings. Configuration failures also use 2, so that exit
+    requires independently valid error diagnostics. Native caches are disabled.
+    """
+    candidates = [path for path in files if path.suffix == ".swift"]
+    outcome = {
+        "tool": "swiftlint", "scope": "files", "status": "skipped",
+        "selected_files": len(candidates), "reported": 0,
+        "reported_errors": 0, "findings": 0,
+    }
+    if not candidates:
+        outcome["reason"] = "no selected Swift source files"
+        return [outcome]
+    installed = shutil.which("swiftlint")
+    if not installed:
+        outcome["reason"] = "SwiftLint is not installed"
+        return [outcome]
+    before = len(errors)
+    if os.environ.get("UBS_KEEP_TEMP") == "1":
+        reason = "SwiftLint refused: UBS_KEEP_TEMP=1 cannot retain external Swift analyzer scratch"
+        errors.append(reason)
+        outcome.update(status="partial", reason=reason)
+        return [outcome]
+    if not math.isfinite(timeout) or timeout <= 0:
+        reason = "SwiftLint: timeout must be a positive finite number"
+        errors.append(reason)
+        outcome.update(status="partial", reason=reason)
+        return [outcome]
+    deadline = time.monotonic() + timeout
+    problems = _ReportErrors(errors, "SwiftLint")
+    try:
+        project = Path(project_dir or ".").resolve()
+        root = project.parent if project.is_file() else project
+        if not root.is_dir():
+            raise ValueError(f"analysis root is not a directory: {root}")
+        # Keep an explicitly selected .swift symlink's spelling for native
+        # extension/config discovery, while deduplicating its physical file.
+        sources, seen = [], set()
+        for candidate in candidates:
+            try:
+                path = Path(os.path.abspath(candidate))
+                identity = path.resolve()
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                if not path.is_file():
+                    raise ValueError("selected source is not a regular file")
+                str(path).encode("utf-8")
+                with path.open("rb") as source:
+                    source.read(0)
+                sources.append(path)
+            except (OSError, UnicodeError, ValueError, RuntimeError) as exc:
+                problems.append(f"SwiftLint: cannot read selected source {candidate}: {exc}")
+        if not sources:
+            outcome["status"] = "partial"
+            outcome["reason"] = "no readable selected Swift source files"
+            return [outcome]
+        if len(errors) == before:
+            outcome["selected_files"] = len(sources)
+
+        environment = {
+            key: value for key, value in os.environ.items()
+            if not key.startswith("SCRIPT_INPUT_FILE")
+            and key not in {"BUILD_WORKSPACE_DIRECTORY", "FORCE_COLOR", "CLICOLOR_FORCE"}
+        }
+        environment.update(NO_COLOR="1", CLICOLOR="0")
+        try:
+            argument_limit = os.sysconf("SC_ARG_MAX")
+        except (AttributeError, OSError, ValueError):
+            argument_limit = 128 * 1024
+        if argument_limit <= 0:
+            argument_limit = 128 * 1024
+        environment_size = sum(len(os.fsencode(key)) + len(os.fsencode(value)) + 16
+                               for key, value in environment.items())
+        budget = min(48 * 1024, argument_limit // 2 - environment_size - 8192)
+        if budget < 1024:
+            raise ValueError("environment is too large for bounded script-input execution")
+        input_size = 64 + sum(len(os.fsencode(path)) + 40 for path in sources)
+        use_file_list = input_size > budget and all(
+            not any(character in str(path) for character in "\r\n\v\f\x85\u2028\u2029")
+            for path in sources
+        )
+        # A file list retains one native lint context for large selections,
+        # including cross-file rules and configured warning thresholds.
+        batches = [sources] if use_file_list else _swiftlint_file_batches(sources, budget)
+        outcome["input_mode"] = "script-input-file-lists" if use_file_list else "script-input-files"
+        if len(batches) > 1:
+            # xcfilelist cannot encode line breaks in filenames. Keep their
+            # findings via bounded environment batches, but do not certify
+            # the cross-file context that separate processes cannot share.
+            problems.append("SwiftLint: newline-containing paths require multiple input batches; "
+                            "cross-file rules and warning thresholds have incomplete coverage")
+        installed = os.path.abspath(installed)
+    except (OSError, UnicodeError, ValueError, RuntimeError) as exc:
+        reason = f"SwiftLint: could not prepare selected inputs: {exc}"
+        errors.append(reason)
+        outcome.update(status="partial", reason=reason)
+        return [outcome]
+
+    exit_codes: list[int] = []
+    try:
+        with temporary_directory(prefix="ubs-swiftlint-") as scratch:
+            for index, batch in enumerate(batches):
+                batch_environment = dict(environment)
+                if use_file_list:
+                    input_list = Path(scratch) / "selected.xcfilelist"
+                    with input_list.open("w", encoding="utf-8", newline="\n") as stream:
+                        for path in batch:
+                            stream.write(str(path) + "\n")
+                    batch_environment.update(SCRIPT_INPUT_FILE_LIST_COUNT="1",
+                                             SCRIPT_INPUT_FILE_LIST_0=str(input_list))
+                    input_argument = "--use-script-input-file-lists"
+                else:
+                    batch_environment["SCRIPT_INPUT_FILE_COUNT"] = str(len(batch))
+                    batch_environment.update({f"SCRIPT_INPUT_FILE_{number}": str(path)
+                                              for number, path in enumerate(batch)})
+                    input_argument = "--use-script-input-files"
+                # write_baseline in the user's config otherwise modifies a
+                # project file even in lint mode. Override only its output
+                # destination; preserve configured baseline filtering/rules.
+                command = [
+                    installed, "lint", "--quiet", "--no-cache", "--reporter", "json",
+                    "--force-exclude", input_argument,
+                    "--write-baseline", str(Path(scratch) / f"baseline-{index}.json"),
+                ]
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    problems.append("SwiftLint: shared scan deadline exhausted before all selected files were scanned")
+                    break
+                with run_command_stream("SwiftLint", command, root, remaining,
+                                        errors, env=batch_environment) as output:
+                    if output is None:
+                        problems.append("SwiftLint: analyzer did not provide a captured report")
+                        continue
+                    collected = parse_swiftlint_report(output.stdout, batch, root, sink, errors)
+                    for key, value in collected.items():
+                        outcome[key] += value
+                    exit_codes.append(output.returncode)
+                    if output.returncode not in (0, 2):
+                        problems.append(f"SwiftLint: exit {output.returncode}")
+                    elif (output.returncode == 2) != bool(collected["reported_errors"]):
+                        problems.append(f"SwiftLint: exit {output.returncode} contradicts "
+                                        f"{collected['reported_errors']} error diagnostic(s)")
+                    if output.stderr:
+                        outcome["stderr_preview"] = (outcome.get("stderr_preview", "") + output.stderr)[:4096]
+                    stderr_lines = (
+                        iter_output_lines(output.stderr_stream, errors, context="SwiftLint stderr")
+                        if output.stderr_stream is not None
+                        else enumerate(StringIO(output.stderr), 1)
+                    )
+                    for _number, text in stderr_lines:
+                        text = re.sub(r"\x1b\[[0-9;]*m", "", text).strip()
+                        if text:
+                            # --quiet removes ordinary progress. SwiftLint
+                            # can warn and fall back to default configuration
+                            # or skip unreadable source while still exiting 0.
+                            problems.append("SwiftLint stderr: " + text)
+    except (OSError, UnicodeError, ValueError) as exc:
+        problems.append(f"SwiftLint: could not prepare or retain analyzer scratch: {exc}")
+    if exit_codes:
+        outcome["exit_code"] = next((code for code in exit_codes if code not in (0, 2)), max(exit_codes))
+        if len(exit_codes) > 1:
+            outcome["exit_codes"] = exit_codes
+    outcome["status"] = "partial" if len(errors) != before else "ok"
+    return [outcome]

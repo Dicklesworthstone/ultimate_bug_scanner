@@ -1061,7 +1061,7 @@ class SwiftOptionalCacheTests(unittest.TestCase):
             'import os, pathlib, shutil, subprocess, sys\n'
             'with open(os.environ["SCAN_COUNT"], "a") as out: out.write("scan\\n")\n'
             'tool = os.environ.get("OPTIONAL_ANALYZER", "swiftlint")\n'
-            'if "--format=text" in sys.argv and shutil.which(tool):\n'
+            'if (tool == "swiftlint" or "--format=text" in sys.argv) and shutil.which(tool):\n'
             '    result = subprocess.run([tool], capture_output=True, text=True)\n'
             '    print(result.stdout, end="")\n'
             '    print(result.stderr, end="", file=sys.stderr)\n'
@@ -1095,12 +1095,14 @@ class SwiftOptionalCacheTests(unittest.TestCase):
     def service(self):
         return daemon.ScanService(self.root, self.scanner, 10, 1024 * 1024)
 
-    def test_external_optional_policy_is_rechecked_for_every_swift_text_scan(self):
-        for name in ('swiftlint', 'swiftformat', 'periphery', 'xcodebuild'):
-            with self.subTest(tool=name), patch.dict(os.environ, {'OPTIONAL_ANALYZER': name}):
+    def test_external_optional_policy_is_rechecked_for_supported_formats(self):
+        cases = [(name, 'text') for name in ('swiftlint', 'swiftformat', 'periphery', 'xcodebuild')]
+        cases += [('swiftlint', format_) for format_ in ('json', 'jsonl', 'sarif')]
+        for name, format_ in cases:
+            with self.subTest(tool=name, format=format_), patch.dict(os.environ, {'OPTIONAL_ANALYZER': name}):
                 self.tool(name)
                 service = self.service()
-                request = self.request(['a.swift'], format='text')
+                request = self.request(['a.swift'], format=format_)
                 self.policy.write_text('clean')
                 first = service.handle(request)
                 self.assertEqual(first['exit_code'], 0, first)
@@ -1115,19 +1117,27 @@ class SwiftOptionalCacheTests(unittest.TestCase):
                 self.assertFalse(repeated['cached'], repeated)
                 self.assertFalse(changed['cached'], changed)
                 self.assertEqual(service.cache_size, 0)
-        self.assertEqual((self.work / 'scans').read_text().count('scan\n'), 12)
+        self.assertEqual((self.work / 'scans').read_text().count('scan\n'), 21)
 
-    def test_new_optional_tool_cannot_reuse_an_earlier_clean_report(self):
-        service = self.service()
-        request = self.request(['a.swift'], format='text')
-        self.assertFalse(service.handle(request)['cached'])
-        self.assertTrue(service.handle(request)['cached'])
-        self.tool('swiftlint', fixed='issue')
-        changed = service.handle(request)
-        self.assertEqual(changed['exit_code'], 1, changed)
-        self.assertFalse(changed['cached'], changed)
-        self.assertEqual(changed['stdout'], 'issue\n')
-        self.assertEqual((self.work / 'scans').read_text(), 'scan\nscan\n')
+    def test_new_swiftlint_cannot_reuse_an_earlier_clean_report_in_any_format(self):
+        original_bin = self.bin
+        for format_ in ('text', 'json', 'jsonl', 'sarif'):
+            with self.subTest(format=format_):
+                self.bin = self.work / ('bin-' + format_)
+                self.bin.mkdir()
+                (self.bin / 'python3').symlink_to(sys.executable)
+                with patch.dict(os.environ, {'PATH': str(self.bin)}):
+                    service = self.service()
+                    request = self.request(['a.swift'], format=format_)
+                    self.assertFalse(service.handle(request)['cached'])
+                    self.assertTrue(service.handle(request)['cached'])
+                    self.tool('swiftlint', fixed='issue')
+                    changed = service.handle(request)
+                    self.assertEqual(changed['exit_code'], 1, changed)
+                    self.assertFalse(changed['cached'], changed)
+                    self.assertEqual(changed['stdout'], 'issue\n')
+        self.bin = original_bin
+        self.assertEqual((self.work / 'scans').read_text(), 'scan\n' * 8)
 
     def test_bash_provided_analyzer_cannot_replay_an_earlier_clean_report(self):
         bash = shutil.which('bash', path=self.host_path)
@@ -1165,7 +1175,7 @@ class SwiftOptionalCacheTests(unittest.TestCase):
         self.assertEqual(changed['exit_code'], 1, changed)
         self.assertFalse(changed['cached'], changed)
 
-    def test_unavailable_tools_other_languages_and_structured_formats_still_reuse(self):
+    def test_unavailable_tools_and_other_languages_still_reuse(self):
         self.tool('swiftlint', executable=False)
         service = self.service()
         request = self.request(['a.swift'], format='text')
@@ -1174,14 +1184,26 @@ class SwiftOptionalCacheTests(unittest.TestCase):
         self.tool('swiftlint')
         (self.root / 'a.py').write_text('value = 1\n')
         (self.root / 'a.js').write_text('const value = 1;\n')
-        cases = [(['a.swift'], format_) for format_ in ('json', 'jsonl', 'sarif')]
-        cases += [(['a.py'], 'text'), (['a.js'], 'text'), (['a.py', 'a.js'], 'text')]
+        cases = [(['a.py'], 'text'), (['a.js'], 'text'), (['a.py', 'a.js'], 'text')]
         for paths, format_ in cases:
             with self.subTest(paths=paths, format=format_):
                 service = self.service()
                 request = self.request(paths, format=format_)
                 self.assertFalse(service.handle(request)['cached'])
                 self.assertTrue(service.handle(request)['cached'])
+
+    def test_text_only_swift_tools_do_not_disable_structured_report_reuse(self):
+        for tool in ('swiftformat', 'periphery', 'xcodebuild'):
+            self.tool(tool, fixed='issue')
+        for format_ in ('json', 'jsonl', 'sarif'):
+            with self.subTest(format=format_):
+                service = self.service()
+                request = self.request(['a.swift'], format=format_)
+                cold = service.handle(request)
+                warm = service.handle(request)
+                self.assertEqual(cold['exit_code'], 0, cold)
+                self.assertFalse(cold['cached'], cold)
+                self.assertTrue(warm['cached'], warm)
 
     def test_relative_tool_path_is_resolved_in_served_repository(self):
         self.tool('swiftformat')

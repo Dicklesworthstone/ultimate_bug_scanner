@@ -9,7 +9,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT%2BOpenAI%2FAnthropic%20Rider-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
-[![Version](https://img.shields.io/badge/version-5.5.291-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
+[![Version](https://img.shields.io/badge/version-5.5.292-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
 
 <div align="center">
 
@@ -1979,6 +1979,40 @@ to disable it. `UBS_DOTNET_TIMEOUT` sets the total deadline in seconds
 available query reports incomplete coverage because the SDK's own scratch
 cannot be retained. Formatting, builds and tests are separate from this
 dependency integration.
+
+### SwiftLint findings
+
+When SwiftLint is installed, Swift code-quality category 15 includes its
+individual diagnostics in the canonical findings stream. Text, JSON, JSONL
+and SARIF retain the rule, message and source location. SwiftLint errors are
+critical findings; warnings contribute to the warning count and the normal
+`--fail-on-warning` policy. Source suppressions use the corresponding
+`swift.swiftlint.RULE_ID`, for example:
+
+```swift
+let value = 1 // ubs:ignore[swift.swiftlint.identifier_name]
+```
+
+Only selected Swift source files are sent through SwiftLint's script-input
+interface. The analyzer runs from the selected project directory so its
+configuration remains effective. Diagnostics for unselected files do not
+enter the results. Missing native line or column coordinates default to one.
+
+SwiftLint runs outside the native source cache on every enabled invocation,
+including structured output. Configuration edits and newly installed tools
+therefore remain visible when source files have not changed. The Swift
+summary's `extras.external_tools` records the outcome. Missing SwiftLint is
+an optional skip; failed commands, deadlines and malformed or truncated
+reports produce partial coverage (exit 2), preserving valid diagnostics
+already received and native Swift findings.
+
+Set `UBS_SKIP_EXTRA_TOOLS=1` to disable optional Swift analyzers, or exclude
+category 15 to omit SwiftLint. `UBS_SWIFTLINT_TIMEOUT` sets the total SwiftLint
+deadline in seconds (default 120); a nonzero `--timeout-seconds=N` on the
+Swift module takes precedence. With `UBS_KEEP_TEMP=1`, an available SwiftLint
+invocation reports incomplete coverage because its own scratch cannot be
+retained. SwiftFormat, Periphery and Xcode analysis remain text-mode tools;
+their execution failures also report incomplete analysis.
 
 ### Python dependency vulnerability audits
 

@@ -13,9 +13,9 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class SwiftOptionalToolTests(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.work = Path(directory.name)
+        artifacts = ROOT / "test-suite/artifacts"
+        artifacts.mkdir(exist_ok=True)
+        self.work = Path(tempfile.mkdtemp(prefix="swift-optionals-", dir=artifacts))
         self.source = self.work / "Example.swift"
         self.source.write_text("if value == nil { log() }\nshow(value!)\n", encoding="utf-8")
         for tool, output, status in (
@@ -26,6 +26,13 @@ class SwiftOptionalToolTests(unittest.TestCase):
             stub.write_text(f'#!/bin/sh\nprintf "%s" "${output}"\nexit "${status}"\n',
                             encoding="utf-8")
             stub.chmod(0o755)
+
+    def lint_violation(self, **changes):
+        return {
+            "file": str(self.source), "line": 2, "character": 6,
+            "severity": "Warning", "rule_id": "fixture_rule",
+            "reason": "SwiftLint fixture diagnostic", "type": "Fixture Rule", **changes,
+        }
 
     def scan(self, *, lint="[]", lint_exit=0, formatter="", format_exit=0, runner=False,
              target=None, tool_env=None):
@@ -55,7 +62,9 @@ class SwiftOptionalToolTests(unittest.TestCase):
                 self.assertEqual(report["status"], "partial")
                 self.assertEqual(report["module_error"], "ANALYZER_ERROR")
                 self.assertIn("SwiftLint", report["message"])
-                self.assertIn(f"exit {status}", report["message"])
+                outcome, = report["extras"]["external_tools"]
+                self.assertEqual(outcome["exit_code"], status)
+                self.assertEqual(outcome["status"], "partial")
                 self.assertIn("SwiftFormat did not complete (exit 70)", report["message"])
                 self.assertTrue(any(row["rule"] == "swift.narrowing.negative_nil_guard" and
                                     row["line"] == 2 for row in report["findings"]), report)
@@ -64,27 +73,39 @@ class SwiftOptionalToolTests(unittest.TestCase):
                 self.assertNotIn("No SwiftFormat findings", result.stdout)
 
     def test_valid_rows_survive_mixed_reports_and_unexpected_exits(self):
-        for rows, status in (([{"severity": "Warning"}, {}], 0), ([{"severity": "Warning"}], 70)):
+        for rows, status in (([self.lint_violation(), {}], 0), ([self.lint_violation()], 70)):
             with self.subTest(rows=rows, status=status):
                 result, report = self.scan(lint=json.dumps(rows), lint_exit=status)
                 self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
                 self.assertEqual(report["status"], "partial")
-                self.assertIn("errors=0 warnings=1", result.stdout)
+                findings = [row for row in report["findings"]
+                            if row["rule"] == "swift.swiftlint.fixture_rule"]
+                self.assertEqual(len(findings), 1)
+                self.assertEqual((findings[0]["severity"], findings[0]["line"]), ("warning", 2))
+                self.assertIn("SwiftLint fixture diagnostic", result.stdout)
                 self.assertIn("SwiftLint", report["message"])
 
     def test_documented_violation_exits_are_complete_and_quiet_lint_differences_are_visible(self):
-        result, report = self.scan(lint='[{"severity":"Error"},{"severity":"Warning"}]',
+        result, report = self.scan(lint=json.dumps([
+            self.lint_violation(severity="Error", rule_id="fixture_error"),
+            self.lint_violation(),
+        ]),
                                    lint_exit=2, format_exit=1)
-        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        self.assertEqual(result.returncode, 1, (result.stdout, result.stderr))
         self.assertEqual(report["status"], "ok")
-        self.assertIn("errors=1 warnings=1", result.stdout)
+        findings = [row for row in report["findings"] if row["rule"].startswith("swift.swiftlint.")]
+        self.assertEqual(sorted(row["severity"] for row in findings), ["critical", "warning"])
+        for severity in ("critical", "warning", "info"):
+            self.assertEqual(report[severity], sum(row.get("count", 1) for row in report["findings"]
+                                                  if row["severity"] == severity))
         self.assertIn("SwiftFormat reported formatting differences", result.stdout)
         self.assertNotIn("No SwiftFormat findings", result.stdout)
 
         result, report = self.scan()
         self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
         self.assertEqual(report["status"], "ok")
-        self.assertIn("No SwiftLint findings", result.stdout)
+        outcome, = report["extras"]["external_tools"]
+        self.assertEqual((outcome["status"], outcome["findings"]), ("ok", 0))
         self.assertIn("No SwiftFormat findings", result.stdout)
 
     def configure_xcode(self):
@@ -119,6 +140,34 @@ class SwiftOptionalToolTests(unittest.TestCase):
             "XCODE_CALLS": str(calls), "SDK_KIND": "ios",
             "XCODE_LIST_REPORT": '{"project":{"schemes":["Release Tests"]}}', **options})
         return result, report, [json.loads(line) for line in calls.read_text().splitlines()]
+
+    def test_periphery_failure_preserves_unused_symbol_and_native_evidence(self):
+        project = self.work / "periphery-project"
+        project.mkdir()
+        (project / self.source.name).write_bytes(self.source.read_bytes())
+        calls = self.work / "periphery-calls"
+        diagnostic = "Example.swift:1: warning: unused fixture symbol"
+        periphery = self.work / "periphery"
+        periphery.write_text(
+            '#!/bin/sh\nprintf "called\\n" >> "$PERIPHERY_CALLS"\n'
+            f"printf '%s\\n' '{diagnostic}'\n"
+            "printf '%s\\n' 'fixture build service unavailable' >&2\nexit 70\n",
+            encoding="utf-8")
+        periphery.chmod(0o755)
+        result, report = self.scan(tool_env={"PERIPHERY_CALLS": str(calls)})
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        self.assertEqual(report["status"], "ok")
+        self.assertFalse(calls.exists(), "Periphery must skip a single-file scan")
+        result, report = self.scan(target=project, tool_env={"PERIPHERY_CALLS": str(calls)})
+        self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
+        self.assertEqual(report["status"], "partial")
+        self.assertEqual(report["module_error"], "ANALYZER_ERROR")
+        self.assertIn("Periphery did not complete (exit 70)", report["message"])
+        self.assertIn(diagnostic, result.stdout)
+        self.assertNotIn("No obvious dead code reported", result.stdout)
+        self.assertEqual(calls.read_text().splitlines(), ["called"])
+        self.assertTrue(any(row["rule"] == "swift.narrowing.negative_nil_guard"
+                            and row["line"] == 2 for row in report["findings"]), report)
 
     def test_xcode_listing_failure_never_guesses_a_scheme_or_reports_clean(self):
         project = self.configure_xcode()

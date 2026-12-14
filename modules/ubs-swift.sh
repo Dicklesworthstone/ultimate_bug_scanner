@@ -17,7 +17,7 @@ set -Eeuo pipefail
 
 # Shared primitives (bead A1): locale export, json_escape, format contract,
 # NUL-safe file listing. Shipped and checksum-verified next to the modules.
-UBS_LIB_CHECKSUM="bd67b43886868b4938310884b9786c21af936ed524099c3c61f67ca4db7c98ec"
+UBS_LIB_CHECKSUM="41faa8f4dcf253c13755dbff191f69d9c856ae66dbf662aef4963b4b0da8edaa"
 UBS_MODULE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -n "${UBS_VERIFIED_ASSET_DIR:-}" ]]; then
   if [[ -f "${UBS_VERIFIED_ASSET_DIR}/lib/ubs-common.sh" ]]; then
@@ -194,10 +194,11 @@ Options:
   --list-rules               Print embedded ast-grep rule IDs and exit
   --dump-rules=DIR           Write the merged ast-grep rules to DIR and exit
   --explain-rule=ID          Print YAML for a rule id and exit
-  --keep-temp                Retain scanner scratch. In text mode, installed
-                             optional tools with unretained scratch report partial coverage.
+  --keep-temp                Retain scanner scratch. Installed optional tools
+                             with unretained scratch report partial coverage.
 
-  --timeout-seconds=N        Global per-tool timeout budget
+  --timeout-seconds=N        Per-tool timeout budget (SwiftLint defaults to 120s
+                             when unset/zero; UBS_SWIFTLINT_TIMEOUT overrides it)
   --baseline=FILE            Compare against a previous run's summary JSON
   --max-file-size=SIZE       Limit ripgrep file size (default: $MAX_FILE_SIZE)
   --force-color              Force ANSI even if not TTY
@@ -225,6 +226,8 @@ Options:
   --no-ignore                Ignore ALL ignore files for ripgrep
   --version                  Print version and exit
   -h, --help                 Show help
+
+Set UBS_SKIP_EXTRA_TOOLS=1 to disable installed optional analyzers.
 
 contract: v2
 USAGE
@@ -329,7 +332,7 @@ check_ast_grep(){
   if command -v sg >/dev/null 2>&1; then
     local out=""
     out="$(sg --version 2>&1 || true)"
-    if printf '%s\n' "$out" | grep -qi "ast-grep"; then
+    if grep -qi "ast-grep" <<<"$out"; then
       HAS_AST_GREP=1; return 0
     fi
   fi
@@ -417,66 +420,6 @@ opt_push_counts(){
   esac
 }
 
-run_swiftlint(){
-  print_subheader "SwiftLint"
-  if ! command -v swiftlint >/dev/null 2>&1; then
-    say " ${GRAY}${INFO} SwiftLint not installed${RESET}"
-    return 0
-  fi
-  local tmp rc=0 counts errs warns invalid
-  tmp="$(mktemp 2>/dev/null || mktemp -t ubs_swiftlint.XXXXXX)" || {
-    swift_optional_error "SwiftLint could not allocate its report"; return 0
-  }
-  cleanup_add "$tmp"
-  if [[ -d "$PROJECT_DIR" ]]; then
-    (cd "$PROJECT_DIR" && with_timeout swiftlint --reporter json --strict) >"$tmp" 2>/dev/null || rc=$?
-  else
-    (cd "$(dirname "$PROJECT_DIR")" && with_timeout swiftlint --reporter json --strict "$(basename "$PROJECT_DIR")") >"$tmp" 2>/dev/null || rc=$?
-  fi
-  if ! counts="$(python3 - "$tmp" <<'PY'
-import json
-import sys
-
-try:
-    with open(sys.argv[1], encoding="utf-8") as report:
-        rows = json.load(report)
-    if not isinstance(rows, list):
-        raise ValueError("expected a list of violations")
-except (OSError, ValueError, RecursionError):
-    sys.exit(1)
-
-errors = warnings = invalid = 0
-for row in rows:
-    severity = row.get("severity") if isinstance(row, dict) else None
-    level = severity.lower() if isinstance(severity, str) else ""
-    if level in ("error", "serious"):
-        errors += 1
-    elif level == "warning":
-        warnings += 1
-    else:
-        invalid += 1
-print(errors, warnings, invalid)
-PY
-)"; then
-    swift_optional_error "SwiftLint returned no valid JSON report (exit $rc)"
-    return 0
-  fi
-  read -r errs warns invalid <<<"$counts"
-  if (( errs + warns > 0 )); then
-    say " ${YELLOW}${WARN} SwiftLint suggestions:${RESET} ${WHITE}errors=${errs} warnings=${warns}${RESET}"
-    opt_push_counts warning "$warns"
-    opt_push_counts critical "$errs"
-  fi
-  # SwiftLint --strict uses exit 2 for serious violations in a completed report.
-  if (( rc != 0 && (rc != 2 || errs + warns == 0) )); then
-    swift_optional_error "SwiftLint did not complete (exit $rc)"
-  elif (( invalid > 0 )); then
-    swift_optional_error "SwiftLint returned $invalid invalid violation record(s) (exit $rc)"
-  elif (( errs + warns == 0 )); then
-    say " ${GREEN}${CHECK} No SwiftLint findings${RESET}"
-  fi
-}
-
 run_swiftformat(){
   print_subheader "SwiftFormat (lint mode)"
   if ! command -v swiftformat >/dev/null 2>&1; then
@@ -508,19 +451,35 @@ run_swiftformat(){
 run_periphery(){
   print_subheader "Periphery (dead code)"
   if command -v periphery >/dev/null 2>&1; then
-    local tmp; tmp="$(mktemp 2>/dev/null || mktemp -t ubs_periphery.XXXXXX)"
-    cleanup_add "$tmp"
-    if [[ -d "$PROJECT_DIR" ]]; then
-      (cd "$PROJECT_DIR" && with_timeout periphery scan --quiet >"$tmp" 2>/dev/null || true)
-    else
+    if [[ ! -d "$PROJECT_DIR" ]]; then
       say " ${GRAY}${INFO} Periphery skipped (requires directory scan)${RESET}"
       return 0
     fi
-    local unused; unused=$(grep -cE 'unused' "$tmp" 2>/dev/null || echo 0)
-    if [[ "$unused" -gt 0 ]]; then
+    local tmp rc=0 read_rc=0 unused=0
+    tmp="$(mktemp 2>/dev/null || mktemp -t ubs_periphery.XXXXXX)" || {
+      swift_optional_error "Periphery could not allocate its report"; return 0
+    }
+    cleanup_add "$tmp"
+    (cd "$PROJECT_DIR" && with_timeout periphery scan --quiet >"$tmp" 2>&1) || rc=$?
+    unused=$(grep -c 'unused' "$tmp" 2>/dev/null) || read_rc=$?
+    if (( read_rc > 1 )); then
+      swift_optional_error "Periphery report could not be read"
+      unused=0
+    fi
+    if (( unused > 0 )); then
       say " ${YELLOW}${WARN} Periphery unused symbols:${RESET} ${WHITE}${unused}${RESET}"
       opt_push_counts info "$unused"
-    else
+      if [[ "$QUIET" == 0 ]]; then
+        LC_ALL=C awk -v limit="$DETAIL_LIMIT" '/unused/ {
+          gsub(/[[:cntrl:]]/, " ")
+          print "  " substr($0, 1, 400)
+          if (++shown >= limit) exit
+        }' "$tmp" || swift_optional_error "Periphery report could not be read"
+      fi
+    fi
+    if (( rc != 0 )); then
+      swift_optional_error "Periphery did not complete (exit $rc)"
+    elif (( read_rc <= 1 && unused == 0 )); then
       say " ${GREEN}${CHECK} No obvious dead code reported${RESET}"
     fi
   else
@@ -613,10 +572,7 @@ PY
 }
 
 swift_retention_blockers(){
-  local tool
-  for tool in swiftlint swiftformat; do
-    if command -v "$tool" >/dev/null 2>&1; then printf '%s\n' "$tool"; fi
-  done
+  if command -v swiftformat >/dev/null 2>&1; then printf '%s\n' swiftformat; fi
   if [[ -d "$PROJECT_DIR" ]] && command -v periphery >/dev/null 2>&1; then
     printf '%s\n' periphery
   fi
@@ -638,6 +594,7 @@ from pathlib import Path
 sink, files_raw, exit_raw, completion, json_out, text_out, project, version, blocked = sys.argv[1:]
 files_n = int(files_raw)
 incomplete = int(exit_raw) not in (0, 1)
+ledger_valid = True
 records = []
 counts = {"critical": 0, "warning": 0, "info": 0}
 try:
@@ -658,22 +615,31 @@ try:
                     counts[severity] += count
             except (TypeError, ValueError, RecursionError):
                 incomplete = True
+                ledger_valid = False
 except OSError:
     incomplete = True
+    ledger_valid = False
 receipt = {}
 try:
     receipt = json.loads(Path(completion).read_text(encoding="utf-8"))
     expected = {"files": files_n, **counts}
-    complete = (isinstance(receipt, dict) and receipt.get("language") == "swift"
-                and receipt.get("status") == "ok"
-                and all(type(receipt.get(key)) is int and receipt[key] == value
-                        for key, value in expected.items()))
+    valid_receipt = (isinstance(receipt, dict) and receipt.get("language") == "swift"
+                     and receipt.get("status") in ("ok", "partial")
+                     and all(type(receipt.get(key)) is int and receipt[key] == value
+                             for key, value in expected.items()))
+    complete = valid_receipt and receipt.get("status") == "ok"
 except (OSError, ValueError, RecursionError):
+    valid_receipt = False
     complete = False
 incomplete = incomplete or not complete or bool(blocked)
 if incomplete:
-    message = blocked or (receipt.get("message", "") if isinstance(receipt, dict) else "")
-    if not isinstance(message, str) or not message:
+    messages = []
+    if isinstance(receipt, dict) and isinstance(receipt.get("message"), str) and receipt["message"]:
+        messages.append(receipt["message"])
+    if blocked and blocked not in messages:
+        messages.append(blocked)
+    message = "; ".join(messages)
+    if not message:
         message = f"Swift analysis did not complete (analyzer exit {exit_raw}); no valid complete report"
     sys.stderr.write("ubs-swift: analysis incomplete: " + message + "\n")
     if json_out:
@@ -696,6 +662,13 @@ if incomplete:
         lines = [line for line in lines if not line.lstrip().startswith("✓ OK")]
         lines.append("Partial: [ANALYZER_ERROR] " + message)
         Path(text_out).write_text("\n".join(lines) + "\n", encoding="utf-8")
+# A SwiftLint-only failure must not prevent other requested text analyzers
+# from reporting their own diagnostics. This does not certify the scan as
+# complete: its partial status and exit 2 remain unchanged.
+native_complete = (ledger_valid and valid_receipt and receipt.get("native_complete") is True
+                   and ((int(exit_raw) in (0, 1) and receipt.get("status") == "ok")
+                        or (int(exit_raw) == 2 and receipt.get("status") == "partial")))
+print("1" if native_complete else "0")
 sys.exit(2 if incomplete else 0)
 PYCOMPLETE
 }
@@ -732,6 +705,10 @@ run_contract_v2_swift(){
     v2_skip="${SKIP_CATEGORIES:+$SKIP_CATEGORIES,}$keep"
   fi
   local -a scan_args=(--files-from "$list_file" --sink "$sink" --project-dir "$PROJECT_DIR" --completion-out "$completion_out")
+  local external_timeout="${TIMEOUT_SECONDS:-0}"
+  [[ "$external_timeout" != 0 ]] || external_timeout="${UBS_SWIFTLINT_TIMEOUT:-120}"
+  scan_args+=(--external-timeout "$external_timeout")
+  [[ "${UBS_SKIP_EXTRA_TOOLS:-0}" == 1 ]] && scan_args+=(--no-swiftlint)
   [[ -n "$v2_skip" ]] && scan_args+=(--skip "$v2_skip")
   [[ "${FAIL_ON_WARNING:-0}" -eq 1 ]] && scan_args+=(--fail-on-warning)
   [[ "${UBS_SKIP_TYPE_NARROWING:-0}" -eq 1 ]] && scan_args+=(--skip-type-narrowing)
@@ -779,24 +756,25 @@ generate(Path('$ast_rule_dir'), Path('$USER_RULE_DIR') if '$USER_RULE_DIR' else 
   PYTHONPATH="$helpers_dir${PYTHONPATH:+:$PYTHONPATH}" python3 -m ubs_core.swift_scan \
     "${scan_args[@]}" --max-detailed "$MAX_DETAILED" --version "$VERSION" || exit_code=$?
 
-  local blocked="" tools=""
-  if [[ "$FORMAT" == text && "$KEEP_TEMP" == 1 && "$exit_code" -le 1 ]]; then
+  local blocked="" tools="" native_complete=0
+  native_complete="$(validate_v2_completion_swift "$sink" "$list_file" "$exit_code" "$completion_out" \
+    "$v2_json_out" "$text_out")" || exit_code=2
+  if [[ "$FORMAT" == text && "$KEEP_TEMP" == 1 && "$native_complete" == 1 && "${UBS_SKIP_EXTRA_TOOLS:-0}" != 1 ]]; then
     tools="$(swift_retention_blockers | paste -sd, -)"
     if [[ -n "$tools" ]]; then
       blocked="UBS_KEEP_TEMP=1 cannot retain external Swift analyzer scratch: $tools"
+      validate_v2_completion_swift "$sink" "$list_file" "$exit_code" "$completion_out" \
+        "$v2_json_out" "$text_out" "$blocked" >/dev/null || exit_code=2
     fi
   fi
-  validate_v2_completion_swift "$sink" "$list_file" "$exit_code" "$completion_out" \
-    "$v2_json_out" "$text_out" "$blocked" || exit_code=2
 
   local optional_out=""
-  if [[ "$FORMAT" == "text" && "$exit_code" -le 1 ]]; then
+  if [[ "$FORMAT" == "text" && "$native_complete" == 1 && -z "$blocked" && "${UBS_SKIP_EXTRA_TOOLS:-0}" != 1 ]]; then
     if optional_out="$(mktemp 2>/dev/null || mktemp -t ubs-swv2-optionals.XXXXXX)"; then
       cleanup_add "$optional_out"
       {
         print_header "OPTIONAL ANALYZERS (if installed)"
         resolve_timeout || true
-        run_swiftlint
         run_swiftformat
         run_periphery
         run_xcodebuild_analyze
@@ -807,7 +785,7 @@ generate(Path('$ast_rule_dir'), Path('$USER_RULE_DIR') if '$USER_RULE_DIR' else 
     if [[ -n "$SWIFT_OPTIONAL_ERRORS" ]]; then
       exit_code=2
       validate_v2_completion_swift "$sink" "$list_file" "$exit_code" "$completion_out" \
-        "$v2_json_out" "$text_out" "$SWIFT_OPTIONAL_ERRORS" || exit_code=2
+        "$v2_json_out" "$text_out" "$SWIFT_OPTIONAL_ERRORS" >/dev/null || exit_code=2
     fi
   fi
 

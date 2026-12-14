@@ -291,12 +291,14 @@ def external_report_tools(paths: list[Path], format_: str) -> tuple[str, ...]:
         # an absent SDK, but never replay its live reports when it is present.
         tools += ('dotnet',)
     swift_extensions = {'.swift', '.mm', '.m', '.metal', '.plist', '.xib', '.storyboard', '.xcconfig'}
-    if format_ == 'text' and any(
+    if any(
             path.suffix.lower() in swift_extensions or path.name in {'Podfile', '.swiftlint.yml'}
             or path.name == 'project.pbxproj' and path.parent.suffix == '.xcodeproj'
             or path.name == 'contents.xcworkspacedata' and path.parent.suffix == '.xcworkspace'
             for path in paths):
-        tools += SWIFT_OPTIONAL_TOOLS
+        # SwiftLint contributes to the canonical ledger in every format.
+        # The remaining Swift tools still run only in the text module path.
+        tools += SWIFT_OPTIONAL_TOOLS if format_ == 'text' else ('swiftlint',)
     return tools
 
 

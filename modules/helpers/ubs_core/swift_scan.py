@@ -22,6 +22,8 @@ One process replaces the legacy multi-spawn scan in modules/ubs-swift.sh:
                   generated pack rule (swift.urlsession.task-no-resume) feeds
                   both run_urlsession_task_correlation and the rule-pack
                   summary findings, exactly like the legacy AG stream.
+  optional tools  selected-file SwiftLint reports, collected fresh outside
+                  the native source cache and appended to the same ledger.
 
 Output contract (identical to py_scan/ruby_scan): NDJSON findings sink records
 {rule, category_id, path, line, col, severity, count, message, suppressed};
@@ -44,6 +46,7 @@ from typing import Any, Callable, Iterable, Sequence
 from ubs_core.io import iter_ndjson_lines, read_ndjson
 from ubs_core.lexer import strip_comments_and_strings
 from ubs_core.suppression import SourceSuppressions
+from ubs_core.external_tools import scan_swiftlint
 
 MARKER = "ubs:ignore"
 
@@ -913,7 +916,8 @@ class _Renderer:
             if rec.get("path") and int(rec.get("line", 0) or 0) > 0
         ][:limit]
 
-    def render(self, skip: set[int], complete: bool = True) -> None:
+    def render(self, skip: set[int], complete: bool = True,
+               external_tools: Sequence[dict] = ()) -> None:
         self.complete = complete
         for cat in range(1, 24):
             if cat in skip:
@@ -924,7 +928,41 @@ class _Renderer:
                 if spec.subheader:
                     self.subheader(spec.subheader)
                 self.render_spec(spec)
+            if cat == 15:
+                self.render_swiftlint(external_tools)
         self.render_ast_section()
+
+    def render_swiftlint(self, external_tools: Sequence[dict]) -> None:
+        groups: dict[tuple[str, str], list[dict]] = {}
+        for rule, bucket in self.buckets.items():
+            if rule.startswith("swift.swiftlint."):
+                for record in bucket:
+                    key = (rule, str(record.get("severity", "warning")))
+                    groups.setdefault(key, []).append(record)
+        outcomes = [row for row in external_tools if row.get("tool") == "swiftlint"]
+        if not groups and not outcomes:
+            return
+        self.subheader("SwiftLint")
+        for (rule, severity), records in sorted(groups.items()):
+            self.finding(severity, sum(int(row.get("count", 1) or 0) for row in records),
+                         "SwiftLint: " + rule.removeprefix("swift.swiftlint."), None)
+            limit = min(max(0, self.args.detail_limit),
+                        max(0, self.args.max_detailed - self.detailed))
+            for record in records[:limit]:
+                self.detailed += 1
+                self.lines.append(
+                    f" {record.get('path', '')}:{record.get('line', 1)}:{record.get('col', 1)} "
+                    f"[rule:{rule}] → {record.get('message', '')}"
+                )
+            if len(records) > limit:
+                self.lines.append(f" (and {len(records) - limit} more)")
+        for outcome in outcomes:
+            if outcome.get("status") == "skipped":
+                self.lines.append(" SwiftLint skipped: " + str(outcome.get("reason", "not requested")))
+            elif outcome.get("status") == "partial":
+                self.lines.append(" SwiftLint did not complete; see analysis diagnostics.")
+            elif not groups:
+                self.finding("good", 0, "No SwiftLint findings", None)
 
     def render_spec(self, spec: CheckSpec) -> None:
         if spec.rule_id in {"swift.taint.analysis-limited", "swift.lifecycle.analysis-limited"}:
@@ -1045,9 +1083,11 @@ def _skip_set(args) -> set[int]:
 
 def _legacy_report(records: list[dict], version: str) -> dict:
     """Legacy issue-64 payload: per-rule aggregated findings with samples."""
-    by_rule: dict[str, list[dict]] = {}
+    by_rule: dict[tuple[str, str], list[dict]] = {}
     for rec in records:
-        by_rule.setdefault(rec.get("rule", ""), []).append(rec)
+        rule = str(rec.get("rule", ""))
+        severity = str(rec.get("severity", "info")) if rule.startswith("swift.swiftlint.") else ""
+        by_rule.setdefault((rule, severity), []).append(rec)
     findings = []
     for rule, recs in by_rule.items():
         first = recs[0]
@@ -1088,6 +1128,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sink", required=True, help="NDJSON findings sink path")
     parser.add_argument("--completion-out", default="", help="Receipt written after all analysis and reports finish")
     parser.add_argument("--project-dir", default="", help="scan root for rel-path parity")
+    parser.add_argument("--no-swiftlint", action="store_true",
+                        default=os.environ.get("UBS_SKIP_EXTRA_TOOLS") == "1",
+                        help="disable optional SwiftLint inspection")
+    parser.add_argument("--external-timeout", type=float, default=120.0,
+                        help="seconds allowed for the optional SwiftLint analyzer")
     parser.add_argument("--skip", default="", help="comma-separated category numbers to skip")
     parser.add_argument("--ast-rule-dir", default="", help="consolidated ast-grep rule dir")
     parser.add_argument("--ast-available", action="store_true",
@@ -1259,8 +1304,27 @@ def main(argv: list[str] | None = None) -> int:
     cache_file = os.environ.get("UBS_CACHE_FILE") or (os.path.splitext(args.sink)[0] + ".cache")
     cache.write_stats(cache_file)
 
+    # Tool availability and SwiftLint configuration can change without any
+    # selected source edit. Keep this evidence out of the native file cache.
+    external_errors: list[str] = []
+    tool_outcomes: list[dict] = []
+    if 15 not in skip and not args.no_swiftlint:
+        with Path(args.sink).open("a", encoding="utf-8") as sink_file:
+            tool_outcomes = scan_swiftlint(
+                ctx.files, sink_file, args.project_dir, args.external_timeout, external_errors,
+            )
+    metrics_dir = os.environ.get("UBS_METRICS_DIR")
+    if metrics_dir:
+        try:
+            Path(metrics_dir, "external-tools.json").write_text(
+                json.dumps({"external_tools": tool_outcomes}, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            external_errors.append(f"Could not deliver SwiftLint analyzer outcomes: {exc}")
+
     # The sink is the single source of truth: recount severities from it so
-    # every layer (patterns, derived, detectors, analyzers, ast) is reflected.
+    # every layer, including optional tools, is reflected.
     counters = {"critical": 0, "warning": 0, "info": 0}
     with Path(args.sink).open(encoding="utf-8") as stream:
         for record in iter_ndjson_lines(stream, args.sink):
@@ -1275,6 +1339,8 @@ def main(argv: list[str] | None = None) -> int:
         taint_drops, taint_warn = [], []
     for warning in taint_warn:
         sys.stderr.write("ubs-swift: ubs:ignore[taint-source] ignored at %s:%s (needs exactly [taint-source] + a non-empty reason)\n" % (warning['path'], warning['line']))
+    native_complete = not scan_errors
+    scan_errors.extend(external_errors)
     exit_code = 1 if counters["critical"] else 0
     if args.fail_on_warning and (counters["critical"] + counters["warning"]) > 0:
         exit_code = 1
@@ -1307,7 +1373,7 @@ def main(argv: list[str] | None = None) -> int:
             "status": "partial" if scan_errors else "ok",
             "findings": records,
             "report": _legacy_report(records, args.version),
-            "extras": {"profile": profile_data},
+            "extras": {"profile": profile_data, "external_tools": tool_outcomes},
         }
         doc["taint_source_drops"] = taint_drops
         if taint_warn:
@@ -1324,7 +1390,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.text_out:
         records = read_ndjson(args.sink)
         renderer = _Renderer(args, records)
-        renderer.render(skip, complete=not scan_errors)
+        renderer.render(skip, complete=not scan_errors, external_tools=tool_outcomes)
         if taint_drops or taint_warn:
             renderer.lines.append("taint-source drops: %d" % len(taint_drops))
             for drop in taint_drops:
@@ -1340,10 +1406,11 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"ubs-swift: analysis incomplete: {problem}\n")
     sys.stderr.write(json.dumps({"counters": counters, "patterns": len(patterns),
                                  "prefilter": prefilter_res.to_dict(),
+                                 "external_tools": tool_outcomes,
                                  "errors": scan_errors}) + "\n")
     if args.completion_out:
         receipt = {"language": "swift", "status": "partial" if scan_errors else "ok",
-                   "files": len(files), **counters}
+                   "native_complete": native_complete, "files": len(files), **counters}
         if scan_errors:
             receipt["message"] = ("Swift analysis did not complete: " + "; ".join(scan_errors[:5]))[:500]
         Path(args.completion_out).write_text(json.dumps(receipt) + "\n", encoding="utf-8")

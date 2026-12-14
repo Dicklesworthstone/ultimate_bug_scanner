@@ -56,6 +56,17 @@ def ruff_diagnostic(**changes: object) -> dict:
     return result
 
 
+def swiftlint_diagnostic(**changes: object) -> dict:
+    """SwiftLint's JSON reporter schema, including its nullable positions."""
+    result = {
+        "file": "Example.swift", "line": 2, "character": 1,
+        "severity": "Warning", "rule_id": "trailing_whitespace",
+        "reason": "SwiftLint whitespace fixture", "type": "Trailing Whitespace",
+    }
+    result.update(changes)
+    return result
+
+
 def uv_lock(*pins: tuple[str, str], revision: int = 3) -> str:
     return f"version = 1\nrevision = {revision}\n" + "".join(
         f'\n[[package]]\nname = {json.dumps(name)}\nversion = {json.dumps(version)}\n'
@@ -3131,6 +3142,518 @@ class CsharpNugetExecutionStatus(unittest.TestCase):
                 result = self.read(document, 2)
                 self.assertEqual(result["module_error"], module_error)
                 self.assertEqual(result["extras"]["external_tools"], self.outcomes)
+
+
+class SwiftLintResults(unittest.TestCase):
+    def setUp(self):
+        artifacts = ROOT / "test-suite/artifacts"
+        artifacts.mkdir(exist_ok=True)
+        self.root = Path(tempfile.mkdtemp(prefix="swiftlint-results-", dir=artifacts))
+        self.source = self.root / "Example.swift"
+        self.source.write_text("let value = 1\nprint(value)\n", encoding="utf-8")
+
+    def parse(self, rows=(), *, raw=None, files=None):
+        sink, errors = io.StringIO(), []
+        output = json.dumps(list(rows)) if raw is None else raw
+        counts = external_tools.parse_swiftlint_report(
+            output, [self.source] if files is None else files, self.root, sink, errors)
+        return counts, [json.loads(line) for line in sink.getvalue().splitlines()], errors
+
+    def scan(self, report, *, code=0, stderr="", stderr_stream=None, files=None,
+             installed=True, timeout=10, env=None):
+        sink, errors, calls = io.StringIO(), [], []
+        payload = report if isinstance(report, str) else json.dumps(report)
+
+        @contextmanager
+        def command(tool, argv, root, remaining, problems, **kwargs):
+            environment = kwargs.get("env", {})
+            selected = [environment[f"SCRIPT_INPUT_FILE_{index}"]
+                        for index in range(int(environment.get("SCRIPT_INPUT_FILE_COUNT", 0)))]
+            for index in range(int(environment.get("SCRIPT_INPUT_FILE_LIST_COUNT", 0))):
+                selected.extend(Path(environment[f"SCRIPT_INPUT_FILE_LIST_{index}"])
+                                .read_text().splitlines())
+            calls.append({"tool": tool, "argv": list(argv), "root": Path(root),
+                          "timeout": remaining, "env": environment, "selected": selected})
+            yield external_tools.ToolStreamOutput(
+                code, io.BytesIO(payload.encode()), stderr,
+                io.BytesIO(stderr_stream) if stderr_stream is not None else None)
+
+        with patch.object(external_tools.shutil, "which",
+                          return_value="/fixture/swiftlint" if installed else None), \
+                patch.object(external_tools, "run_command_stream", command), \
+                patch.dict(os.environ, {"UBS_KEEP_TEMP": "0", **(env or {})}):
+            outcomes = external_tools.scan_swiftlint(
+                [self.source] if files is None else files, sink, str(self.root), timeout, errors)
+        rows = [json.loads(line) for line in sink.getvalue().splitlines()]
+        return outcomes, rows, errors, calls
+
+    def test_native_rules_locations_and_severities_survive(self):
+        counts, rows, errors = self.parse([
+            swiftlint_diagnostic(character=3),
+            swiftlint_diagnostic(rule_id="fixture_error", severity="Error", line=1, character=7,
+                                 reason="SwiftLint error fixture"),
+        ])
+        self.assertFalse(errors, errors)
+        self.assertEqual(counts, {"reported": 2, "reported_errors": 1, "findings": 2})
+        self.assertEqual([(row["rule"], row["severity"], row["line"], row["col"]) for row in rows],
+                         [("swift.swiftlint.trailing_whitespace", "warning", 2, 3),
+                          ("swift.swiftlint.fixture_error", "critical", 1, 7)])
+        self.assertEqual({row["path"] for row in rows}, {str(self.source)})
+        self.assertEqual({row["category_id"] for row in rows}, {"swift.code-quality"})
+        self.assertIn("SwiftLint error fixture", rows[1]["message"])
+        sarif = findings_merge.to_sarif({
+            "tool": "ubs-swift", "language": "swift", "status": "ok", "findings": rows,
+        })
+        self.assertEqual(sum(len(run["results"]) for run in sarif["runs"]), 2)
+
+    def test_native_null_positions_use_the_file_location(self):
+        counts, rows, errors = self.parse([
+            swiftlint_diagnostic(line=None, character=None, rule_id="file_name"),
+            swiftlint_diagnostic(line=2, character=None, rule_id="line_length"),
+        ])
+        self.assertFalse(errors, errors)
+        self.assertEqual(counts["findings"], 2)
+        self.assertEqual([(row["line"], row["col"]) for row in rows], [(1, 1), (2, 1)])
+
+    def test_reported_files_are_filtered_to_exact_selected_sources(self):
+        foreign = self.root / "Unselected/Example.swift"
+        foreign.parent.mkdir()
+        foreign.write_text("let excluded = 1\n")
+        counts, rows, errors = self.parse([
+            swiftlint_diagnostic(file=str(self.source)),
+            swiftlint_diagnostic(file=str(foreign), severity="Error"),
+        ])
+        self.assertFalse(errors, errors)
+        self.assertEqual(counts, {"reported": 2, "reported_errors": 1, "findings": 1})
+        self.assertEqual([row["path"] for row in rows], [str(self.source)])
+
+    def test_unlocated_global_diagnostic_is_partial_without_an_invented_file(self):
+        _counts, rows, errors = self.parse([
+            swiftlint_diagnostic(file=None, line=None, character=None, severity="Error"),
+        ])
+        self.assertFalse(rows)
+        self.assertTrue(errors)
+
+    def test_source_suppression_does_not_erase_native_exit_evidence(self):
+        self.source.write_text(
+            "let value = 1\nprint(value) // ubs:ignore[swift.swiftlint.trailing_whitespace]\n")
+        counts, rows, errors = self.parse([swiftlint_diagnostic(severity="Error")])
+        self.assertFalse(errors, errors)
+        self.assertEqual(counts, {"reported": 1, "reported_errors": 1, "findings": 0})
+        self.assertFalse(rows)
+
+    def test_marker_text_inside_a_string_is_not_source_suppression(self):
+        self.source.write_text(
+            'let marker = "// ubs:ignore[swift.swiftlint.trailing_whitespace]"\nprint(marker)\n')
+        counts, rows, errors = self.parse([swiftlint_diagnostic(line=1)])
+        self.assertFalse(errors, errors)
+        self.assertEqual((counts["findings"], len(rows)), (1, 1))
+
+    def test_malformed_rows_preserve_valid_neighbors(self):
+        for invalid in (None, {}, swiftlint_diagnostic(line=True),
+                        swiftlint_diagnostic(line=0), swiftlint_diagnostic(character=-1),
+                        swiftlint_diagnostic(severity="unknown"), swiftlint_diagnostic(rule_id="")):
+            with self.subTest(invalid=invalid):
+                _counts, rows, errors = self.parse([
+                    swiftlint_diagnostic(rule_id="first"), invalid,
+                    swiftlint_diagnostic(rule_id="last"),
+                ])
+                self.assertTrue(errors)
+                self.assertEqual({row["rule"] for row in rows},
+                                 {"swift.swiftlint.first", "swift.swiftlint.last"})
+
+    def test_truncated_invalid_utf8_and_trailing_data_keep_completed_diagnostics(self):
+        row = json.dumps(swiftlint_diagnostic())
+        for raw in ("[" + row + ",", "[" + row + "] trailing",
+                    io.BytesIO(("[" + row + ",").encode() + b"\xff")):
+            with self.subTest(raw=raw):
+                counts, rows, errors = self.parse(raw=raw)
+                self.assertTrue(errors)
+                self.assertEqual((counts["reported"], counts["findings"], len(rows)), (1, 1, 1))
+
+    def test_missing_and_wrong_shape_reports_never_mean_clean(self):
+        for raw in ("", "null", "{}", '{"violations":[]}', "not-json"):
+            with self.subTest(raw=raw):
+                counts, rows, errors = self.parse(raw=raw)
+                self.assertTrue(errors)
+                self.assertEqual(counts["findings"], 0)
+                self.assertFalse(rows)
+        counts, rows, errors = self.parse([])
+        self.assertEqual((rows, errors), ([], []))
+        self.assertEqual(counts, {"reported": 0, "reported_errors": 0, "findings": 0})
+
+    def test_streaming_has_no_total_report_size_limit(self):
+        rows = [swiftlint_diagnostic(rule_id=f"fixture_{index}") for index in range(40)]
+        with patch.object(external_tools, "OUTPUT_RECORD_LIMIT", 512):
+            counts, records, errors = self.parse(raw=io.BytesIO(json.dumps(rows).encode()))
+        self.assertFalse(errors, errors)
+        self.assertEqual((counts["reported"], counts["findings"], len(records)), (40, 40, 40))
+
+    def test_collector_owns_selected_inputs_and_redirects_baseline_writes(self):
+        other = self.root / "Other File.swift"
+        other.write_text("let other = 1\n")
+        non_swift = self.root / "Info.plist"
+        non_swift.write_text("<plist/>\n")
+        outcomes, rows, errors, calls = self.scan([], files=[self.source, other, non_swift], env={
+            "SCRIPT_INPUT_FILE_COUNT": "99", "SCRIPT_INPUT_FILE_98": "/outside/Unselected.swift",
+            "SCRIPT_INPUT_FILE_LIST_COUNT": "1", "SCRIPT_INPUT_FILE_LIST_0": "/outside/inputs",
+            "BUILD_WORKSPACE_DIRECTORY": "/outside/workspace",
+        })
+        self.assertEqual((rows, errors), ([], []))
+        self.assertEqual(outcomes[0]["status"], "ok")
+        self.assertEqual(outcomes[0]["scope"], "files")
+        self.assertEqual(len(calls), 1)
+        call = calls[0]
+        self.assertEqual(set(call["selected"]), {str(self.source), str(other)})
+        self.assertEqual(call["root"], self.root)
+        self.assertNotIn("SCRIPT_INPUT_FILE_98", call["env"])
+        self.assertNotIn("SCRIPT_INPUT_FILE_LIST_0", call["env"])
+        self.assertNotIn("BUILD_WORKSPACE_DIRECTORY", call["env"])
+        args = call["argv"]
+        self.assertIn("--quiet", args)
+        self.assertIn("--no-cache", args)
+        self.assertEqual(args[args.index("--reporter") + 1], "json")
+        self.assertIn("--use-script-input-files", args)
+        self.assertIn("--write-baseline", args)
+        self.assertNotIn("--strict", args)
+        self.assertNotIn("--lenient", args)
+        self.assertNotIn("--fix", args)
+        self.assertNotIn(str(self.root), args)
+        baseline = Path(args[args.index("--write-baseline") + 1])
+        self.assertNotEqual(baseline.parent, self.root)
+
+    def test_native_exit_contract_retains_findings_and_rejects_false_success(self):
+        warning, error = swiftlint_diagnostic(), swiftlint_diagnostic(severity="Error")
+        for code, report, status, count in (
+            (0, [], "ok", 0), (0, [warning], "ok", 1), (2, [error], "ok", 1),
+            (0, [error], "partial", 1), (2, [], "partial", 0),
+            (2, [warning], "partial", 1), (1, [error], "partial", 1),
+            (70, [warning], "partial", 1), (0, "", "partial", 0),
+        ):
+            with self.subTest(code=code, report=report):
+                outcomes, rows, errors, calls = self.scan(report, code=code)
+                self.assertEqual(outcomes[0]["status"], status, outcomes)
+                self.assertEqual(bool(errors), status == "partial", errors)
+                self.assertEqual(len(rows), count)
+                self.assertEqual(len(calls), 1)
+
+    def test_suppressed_error_still_establishes_a_completed_violation_exit(self):
+        self.source.write_text(
+            "let value = 1\nprint(value) // ubs:ignore[swift.swiftlint.trailing_whitespace]\n")
+        outcomes, rows, errors, _calls = self.scan([swiftlint_diagnostic(severity="Error")], code=2)
+        self.assertEqual((rows, errors), ([], []))
+        self.assertEqual(outcomes[0]["status"], "ok")
+        self.assertEqual((outcomes[0]["reported_errors"], outcomes[0]["findings"]), (1, 0))
+
+    def test_full_stderr_is_checked_even_when_its_preview_is_blank(self):
+        outcomes, rows, errors, _calls = self.scan(
+            [swiftlint_diagnostic()], stderr="\n" * 4096,
+            stderr_stream=b"\n" * 8192 + b"warning: configuration could not be loaded\n")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(outcomes[0]["status"], "partial")
+        self.assertTrue(errors)
+
+    def test_absent_empty_and_retained_scans_do_not_launch(self):
+        for files, installed, retention, status in (
+            ([self.source], False, "0", "skipped"), ([], True, "0", "skipped"),
+            ([self.source], True, "1", "partial"),
+        ):
+            with self.subTest(status=status):
+                outcomes, rows, errors, calls = self.scan(
+                    [], files=files, installed=installed, env={"UBS_KEEP_TEMP": retention})
+                self.assertEqual(outcomes[0]["status"], status)
+                self.assertFalse(rows)
+                self.assertFalse(calls)
+                self.assertEqual(bool(errors), status == "partial", errors)
+
+
+@unittest.skipUnless(os.name == "posix", "Swift module requires a POSIX shell")
+class SwiftLintIntegration(unittest.TestCase):
+    """Public scans with an inert native-report fixture and the real source cache."""
+
+    def setUp(self):
+        artifacts = ROOT / "test-suite/artifacts"
+        artifacts.mkdir(exist_ok=True)
+        self.work = Path(tempfile.mkdtemp(prefix="swiftlint-public-", dir=artifacts))
+        self.project = self.work / "project"
+        self.project.mkdir()
+        self.source = self.project / "Example.swift"
+        self.source.write_text("let value = 1\nprint(value)\n", encoding="utf-8")
+        self.policy = self.project / ".swiftlint.yml"
+        self.policy.write_text("write_baseline: should-not-write.json\n")
+        self.files = self.work / "selected-files"
+        self.files.write_bytes(os.fsencode(self.source) + b"\0")
+        self.bin = self.work / "bin"
+        self.bin.mkdir()
+        (self.bin / "python3").symlink_to(sys.executable)
+        self.config = self.work / "swiftlint.json"
+        self.calls = self.work / "calls.jsonl"
+        self.other_calls = self.work / "other-calls"
+        executable = self.bin / "swiftlint"
+        executable.write_text(f"#!{sys.executable}\n" + r'''
+import json, os, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+files = [os.environ[f"SCRIPT_INPUT_FILE_{index}"]
+         for index in range(int(os.environ.get("SCRIPT_INPUT_FILE_COUNT", 0)))]
+for index in range(int(os.environ.get("SCRIPT_INPUT_FILE_LIST_COUNT", 0))):
+    files.extend(Path(os.environ[f"SCRIPT_INPUT_FILE_LIST_{index}"]).read_text().splitlines())
+if not files:
+    print("fixture requires explicit selected input files", file=sys.stderr)
+    raise SystemExit(64)
+baseline = (Path(args[args.index("--write-baseline") + 1])
+            if "--write-baseline" in args else Path("should-not-write.json"))
+baseline.write_text("[]")
+with open(os.environ["UBS_SWIFTLINT_TEST_CALLS"], "a") as log:
+    log.write(json.dumps({"argv": args, "cwd": str(Path.cwd()), "selected": files,
+                          "baseline": str(baseline)}) + "\n")
+spec = json.loads(Path(os.environ["UBS_SWIFTLINT_TEST_CONFIG"]).read_text())
+sys.stdout.write(spec["stdout"].replace('"__selected__"', json.dumps(files[0])))
+sys.stdout.flush()
+sys.stderr.write(spec.get("stderr", ""))
+sys.stderr.flush()
+time.sleep(spec.get("delay", 0))
+raise SystemExit(spec.get("exit", 0))
+''')
+        executable.chmod(0o755)
+        for tool in ("swiftformat", "periphery", "xcodebuild"):
+            other = self.bin / tool
+            other.write_text(
+                f'#!/bin/sh\nprintf "%s\\n" "{tool}" >> "$UBS_SWIFTLINT_TEST_OTHER_CALLS"\nexit 0\n')
+            other.chmod(0o755)
+        temporary = self.work / "tmp"
+        temporary.mkdir()
+        self.env = {key: value for key, value in os.environ.items()
+                    if not key.startswith(("UBS_", "XDG_", "SCRIPT_INPUT_FILE"))}
+        self.env.update(
+            PATH=f"{self.bin}:/usr/bin:/bin", NO_COLOR="1", CI="1", TMPDIR=str(temporary),
+            PYTHONDONTWRITEBYTECODE="1", UBS_KEEP_TEMP="0", UBS_NO_AUTO_UPDATE="1",
+            UBS_CACHE_DIR=str(self.work / "cache"), UBS_NO_CACHE="0",
+            UBS_TEST_FORCE_NO_AST_GREP="1", UBS_SWIFTLINT_TEST_CONFIG=str(self.config),
+            UBS_SWIFTLINT_TEST_CALLS=str(self.calls),
+            UBS_SWIFTLINT_TEST_OTHER_CALLS=str(self.other_calls))
+        self.runs = 0
+
+    def scan(self, report, *, code=0, fmt="json", meta=False, target=None,
+             extra=(), env=None, delay=0, stderr=""):
+        self.config.write_text(json.dumps({
+            "stdout": report if isinstance(report, str) else json.dumps(report),
+            "exit": code, "delay": delay, "stderr": stderr,
+        }))
+        self.runs += 1
+        artifact = self.work / f"run-{self.runs}-{fmt}"
+        summary = artifact.with_suffix(".summary.json")
+        records = artifact.with_suffix(".findings.jsonl")
+        cache = artifact.with_suffix(".cache.json")
+        if meta:
+            command = [
+                "bash", str(ROOT / "ubs"), str(target or self.project), "--only=swift", "--ci",
+                f"--format={fmt}", f"--report-json={summary}",
+                f"--module-dir={ROOT / 'modules'}", *extra,
+            ]
+        else:
+            command = [
+                "bash", str(ROOT / "modules/ubs-swift.sh"), str(target or self.project),
+                "--ci", f"--format={fmt}", "--only=11,15",
+                f"--files-from={self.files}", f"--summary-json={summary}",
+                f"--report-json={records}", *extra,
+            ]
+        original, policy = self.source.read_bytes(), self.policy.read_bytes()
+        proc = subprocess.run(
+            command, cwd=self.work,
+            env={**self.env, "UBS_CACHE_FILE": str(cache), **(env or {})},
+            text=True, capture_output=True, timeout=60, check=False)
+        artifact.with_suffix(".stdout").write_text(proc.stdout)
+        artifact.with_suffix(".stderr").write_text(proc.stderr)
+        self.assertEqual(self.source.read_bytes(), original)
+        self.assertEqual(self.policy.read_bytes(), policy)
+        self.assertFalse((self.project / "should-not-write.json").exists())
+        self.assertTrue(summary.is_file(), proc.stdout + proc.stderr)
+        doc = json.loads(summary.read_text())
+        if not meta:
+            self.assertTrue(records.is_file(), proc.stdout + proc.stderr)
+            self.assertEqual(doc["findings"],
+                             [json.loads(line) for line in records.read_text().splitlines()])
+        counts = doc["totals"] if meta else doc
+        for severity in ("critical", "warning", "info"):
+            self.assertEqual(counts[severity],
+                             sum(row.get("count", 1) for row in doc["findings"]
+                                 if row["severity"] == severity), doc)
+        return proc, doc, json.loads(cache.read_text()) if cache.is_file() else {}
+
+    @staticmethod
+    def lint_rows(doc):
+        return [row for row in doc["findings"]
+                if row.get("rule", row.get("rule_id", "")).startswith("swift.swiftlint.")]
+
+    @staticmethod
+    def tool_outcomes(doc):
+        summary = (next(row for row in doc["scanners"] if row["language"] == "swift")
+                   if "scanners" in doc else doc)
+        return summary.get("extras", {}).get("external_tools", [])
+
+    def assert_native_finding(self, doc):
+        rows = [row for row in doc["findings"]
+                if row.get("rule", row.get("rule_id")) == "swift.debug.print-minimal"]
+        self.assertEqual(sum(row.get("count", 1) for row in rows), 1, doc)
+
+    @staticmethod
+    def native_report(severity="Warning", **changes):
+        return swiftlint_diagnostic(file="__selected__", severity=severity, **changes)
+
+    def test_native_violation_and_failure_exits_reach_every_public_format(self):
+        for report, code, status, expected_exit in (
+            ([], 0, "ok", 0), ([self.native_report()], 0, "ok", 0),
+            ([self.native_report("Error")], 2, "ok", 1),
+            ([self.native_report()], 70, "partial", 2),
+        ):
+            for fmt in ("text", "json", "sarif"):
+                with self.subTest(code=code, count=len(report), fmt=fmt):
+                    proc, doc, _cache = self.scan(
+                        report, code=code, fmt=fmt, env={"UBS_INCLUDE_OPTIONALS_IN_TOTALS": "0"})
+                    self.assertEqual(proc.returncode, expected_exit, proc.stdout + proc.stderr)
+                    self.assertEqual(doc["status"], status, doc)
+                    rows = self.lint_rows(doc)
+                    self.assertEqual(len(rows), len(report))
+                    self.assert_native_finding(doc)
+                    outcome, = self.tool_outcomes(doc)
+                    self.assertEqual((outcome["tool"], outcome["scope"], outcome["status"]),
+                                     ("swiftlint", "files", status))
+                    if rows:
+                        self.assertEqual((rows[0]["line"], rows[0]["col"]), (2, 1))
+                    if fmt == "json":
+                        self.assertEqual(json.loads(proc.stdout)["findings"], doc["findings"])
+                    elif fmt == "sarif":
+                        run = json.loads(proc.stdout)["runs"][0]
+                        results = [row for row in run["results"]
+                                   if row["ruleId"].startswith("swift.swiftlint.")]
+                        self.assertEqual(len(results), len(report))
+                        if status == "partial":
+                            self.assertFalse(run["invocations"][0]["executionSuccessful"])
+                        else:
+                            self.assertFalse(any(inv.get("executionSuccessful") is False
+                                                 for inv in run.get("invocations", [])))
+                    elif rows:
+                        self.assertIn("SwiftLint whitespace fixture", proc.stdout)
+                    if status == "partial":
+                        self.assertEqual(doc["module_error"], "ANALYZER_ERROR")
+
+    def test_results_refresh_with_unchanged_source_and_changed_tool_configuration(self):
+        original = self.source.read_bytes()
+        for index, (report, code, status, expected_exit) in enumerate((
+            ([], 0, "ok", 0), ([self.native_report("Error")], 2, "ok", 1),
+            ([self.native_report()], 70, "partial", 2), ([], 0, "ok", 0),
+        )):
+            self.policy.write_text(f"write_baseline: should-not-write.json\n# policy pass {index}\n")
+            proc, doc, cache = self.scan(report, code=code)
+            self.assertEqual(proc.returncode, expected_exit, proc.stdout + proc.stderr)
+            self.assertEqual(doc["status"], status)
+            self.assertEqual(len(self.lint_rows(doc)), len(report))
+            self.assertEqual(self.tool_outcomes(doc)[0]["status"], status)
+            self.assert_native_finding(doc)
+            self.assertEqual(self.source.read_bytes(), original)
+            if index:
+                self.assertGreater(cache["hits"], 0, cache)
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(all(call["selected"] == [str(self.source)] for call in calls))
+        self.assertTrue(all(call["cwd"] == str(self.project) for call in calls))
+
+    def test_selected_file_scan_cannot_import_a_neighbor_diagnostic(self):
+        foreign = self.project / "Excluded.swift"
+        foreign.write_text("let excluded = 1\n")
+        report = [self.native_report(), swiftlint_diagnostic(file=str(foreign), severity="Error")]
+        proc, doc, _cache = self.scan(report, code=2)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(doc["status"], "ok")
+        self.assertEqual(len(self.lint_rows(doc)), 1)
+        self.assertEqual(self.lint_rows(doc)[0]["path"], str(self.source))
+        call = json.loads(self.calls.read_text().splitlines()[-1])
+        self.assertEqual(call["selected"], [str(self.source)])
+
+    def test_truncated_and_timed_out_reports_preserve_valid_prefix_and_native_findings(self):
+        row = json.dumps(self.native_report())
+        for report, delay, extra in (
+            ("[" + row + ",", 0, ()),
+            ("[" + row + "]", 3, ("--timeout-seconds=1",)),
+        ):
+            with self.subTest(delay=delay):
+                proc, doc, _cache = self.scan(report, delay=delay, extra=extra)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertEqual(doc["status"], "partial")
+                self.assertEqual(doc["module_error"], "ANALYZER_ERROR")
+                self.assertEqual(len(self.lint_rows(doc)), 1)
+                self.assertEqual(self.tool_outcomes(doc)[0]["status"], "partial")
+                self.assert_native_finding(doc)
+                if delay:
+                    self.assertIn("timed out", proc.stderr + doc["message"])
+
+    def test_category_and_global_controls_disable_external_execution(self):
+        for extra, env, fmt in (
+            (("--skip=15",), {}, "json"), (("--only=11",), {}, "text"),
+            ((), {"UBS_SKIP_EXTRA_TOOLS": "1"}, "text"),
+        ):
+            with self.subTest(extra=extra, env=env):
+                before = (len(self.other_calls.read_text().splitlines())
+                          if self.other_calls.exists() else 0)
+                proc, doc, _cache = self.scan(
+                    [self.native_report("Error")], code=2, extra=extra, env=env, fmt=fmt)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(doc["status"], "ok")
+                self.assertFalse(self.lint_rows(doc))
+                self.assertTrue(all(item["status"] == "skipped" for item in self.tool_outcomes(doc)))
+                self.assertFalse(self.calls.exists())
+                self.assert_native_finding(doc)
+                if env:
+                    after = (len(self.other_calls.read_text().splitlines())
+                             if self.other_calls.exists() else 0)
+                    self.assertEqual(after, before)
+
+    def test_suppression_cannot_reenter_totals_through_the_legacy_optional_switch(self):
+        self.source.write_text(
+            "let value = 1\nprint(value) // ubs:ignore[swift.swiftlint.trailing_whitespace]\n")
+        proc, doc, _cache = self.scan(
+            [self.native_report("Error")], code=2, fmt="text",
+            env={"UBS_INCLUDE_OPTIONALS_IN_TOTALS": "1"})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(doc["status"], "ok")
+        self.assertEqual((doc["critical"], doc["warning"]), (0, 0))
+        self.assertFalse(self.lint_rows(doc))
+        outcome, = self.tool_outcomes(doc)
+        self.assertEqual((outcome["status"], outcome["reported_errors"], outcome["findings"]),
+                         ("ok", 1, 0))
+        self.assert_native_finding(doc)
+
+    @unittest.skipUnless(shutil.which("jq"), "meta-runner aggregation requires jq")
+    def test_meta_runner_preserves_swiftlint_identity_in_all_formats(self):
+        report = [self.native_report(), self.native_report(
+            "Error", rule_id="fixture_error", reason="SwiftLint error fixture")]
+        for fmt in ("text", "json", "sarif"):
+            with self.subTest(fmt=fmt):
+                proc, doc, _cache = self.scan(report, code=2, fmt=fmt, meta=True)
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertEqual(doc["status"], "ok", doc)
+                rows = self.lint_rows(doc)
+                self.assertEqual(len(rows), 2)
+                self.assertEqual(len({row["fingerprint"] for row in rows}), 2)
+                self.assertEqual({row["severity"] for row in rows}, {"critical", "warning"})
+                self.assert_native_finding(doc)
+                outcome, = self.tool_outcomes(doc)
+                self.assertEqual((outcome["status"], outcome["reported_errors"], outcome["findings"]),
+                                 ("ok", 1, 2))
+                if fmt == "sarif":
+                    results = [row for run in json.loads(proc.stdout)["runs"]
+                               for row in run["results"]
+                               if row["ruleId"].startswith("swift.swiftlint.")]
+                    self.assertEqual(len(results), 2)
+                elif fmt == "json":
+                    self.assertEqual(len(self.lint_rows(json.loads(proc.stdout))), 2)
+                else:
+                    self.assertIn("SwiftLint whitespace fixture", proc.stdout)
+                    self.assertIn("SwiftLint error fixture", proc.stdout)
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(all(len(call["selected"]) == 1 for call in calls))
 
 
 if __name__ == "__main__":

@@ -2718,6 +2718,165 @@ ATTRIBUTE_INGRESS_CASES = tuple(
 )
 
 
+# Dynamic iteration binds one value at a time inside the content block.
+# https://developer.hashicorp.com/terraform/language/expressions/dynamic-blocks
+DYNAMIC_INGRESS_CASES = (
+    Case("dynamic_ingress_list_and_exact_binding", '''
+        locals {
+          rules = [
+            { port = 443, cidrs = ["0.0.0.0/0"] },
+            { port = 22, cidrs = ["10.0.0.0/8"] },
+            { port = 3389, cidrs = ["0.0.0.0/0"] }
+          ]
+        }
+        resource "aws_security_group" "admin" {
+          dynamic "ingress" {
+            for_each = local.rules
+            content { # expect:network
+              protocol = "tcp"
+              from_port = ingress.value.port
+              to_port = ingress.value["port"]
+              cidr_blocks = ingress.value.cidrs
+            }
+          }
+        }
+    '''),
+    Case("dynamic_ingress_cannot_mix_distinct_rows", '''
+        resource "aws_security_group" "mixed" {
+          dynamic "ingress" {
+            for_each = [
+              { port = 443, cidr = "0.0.0.0/0" },
+              { port = 22, cidr = "10.0.0.0/8" }
+            ]
+            content {
+              protocol = "tcp"
+              from_port = ingress.value.port
+              to_port = ingress.value.port
+              cidr_blocks = [ingress.value.cidr]
+            }
+          }
+        }
+    '''),
+    Case("dynamic_ingress_map_key_custom_iterator", '''
+        resource "aws_security_group" "admin" {
+          dynamic "ingress" {
+            for_each = { "0.0.0.0/0" = 22 }
+            iterator = rule
+            content { # expect:network
+              protocol = "tcp"
+              from_port = rule.value
+              to_port = rule.value
+              cidr_blocks = [rule.key]
+            }
+          }
+        }
+    '''),
+    Case("dynamic_ingress_empty_never_evaluates_content", '''
+        resource "aws_security_group" "empty" {
+          dynamic "ingress" {
+            for_each = []
+            content {
+              protocol = var.protocol
+              from_port = var.port
+              to_port = var.port
+              cidr_blocks = var.cidrs
+            }
+          }
+        }
+    '''),
+    Case("dynamic_ingress_unknown_row_retains_known_warning", '''
+        resource "aws_security_group" "mixed" {
+          dynamic "ingress" {
+            for_each = [22, var.unknown_port, 3389]
+            content { # expect:network
+              protocol = "tcp"
+              from_port = ingress.value
+              to_port = ingress.value
+              cidr_blocks = ["0.0.0.0/0"]
+            }
+          }
+        }
+    ''', True),
+    Case("dynamic_ingress_locals_do_not_capture_iterator", '''
+        locals { port = ingress.value }
+        resource "aws_security_group" "invalid" {
+          dynamic "ingress" {
+            for_each = [22]
+            content {
+              protocol = "tcp"
+              from_port = local.port
+              to_port = local.port
+              cidr_blocks = ["0.0.0.0/0"]
+            }
+          }
+        }
+    ''', True),
+    Case("dynamic_ingress_unknown_iteration_remains_partial", '''
+        resource "aws_security_group" "unknown" {
+          dynamic "ingress" {
+            for_each = var.rules
+            content {
+              protocol = "tcp"
+              from_port = 22
+              to_port = 22
+              cidr_blocks = ["0.0.0.0/0"]
+            }
+          }
+        }
+    ''', True),
+    Case("dynamic_ingress_named_iterator_is_not_a_string", '''
+        resource "aws_security_group" "invalid" {
+          dynamic "ingress" {
+            for_each = [22]
+            iterator = "entry"
+            content {
+              protocol = "tcp"
+              from_port = entry.value
+              to_port = entry.value
+              cidr_blocks = ["0.0.0.0/0"]
+            }
+          }
+        }
+    ''', True),
+    Case("dynamic_ingress_composed_collections", '''
+        locals {
+          base = [{ port = 443, cidrs = ["0.0.0.0/0"] }]
+          selected = concat(local.base, [
+            merge({ port = 443 }, { port = 22, cidrs = ["0.0.0.0/0"] })
+          ])
+        }
+        resource "aws_default_security_group" "admin" {
+          dynamic "ingress" {
+            for_each = local.selected
+            content { # expect:network
+              protocol = "tcp"
+              from_port = ingress.value.port
+              to_port = ingress.value.port
+              cidr_blocks = ingress.value.cidrs
+            }
+          }
+        }
+    '''),
+    JSONCase("dynamic_ingress_json_custom_iterator", '''
+        {
+          "locals": {"rules": {"::/0": 3389}},
+          "resource": {"aws_security_group": {"admin": {
+            "dynamic": {"ingress": {
+              "for_each": "${local.rules}",
+              "iterator": "entry",
+              "content": {
+                "protocol": "tcp",
+                "from_port": "${entry.value}",
+                "to_port": "${entry.value}",
+                "ipv6_cidr_blocks": ["${entry.key}"]
+              }
+            }}
+          }}}
+        }
+    ''', locations=(("network", 7, 7),)),
+)
+
+
 class EvidenceTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -2762,6 +2921,60 @@ class HCLNativeTests(EvidenceTest):
             self.assertEqual(record["path"], str(source), record)
             self.assertEqual(record["category_id"], CATEGORY_IDS[record["rule"]], record)
             self.assertTrue(record["message"], record)
+
+    def test_dynamic_ingress_semantics(self):
+        for case in DYNAMIC_INGRESS_CASES:
+            with self.subTest(case=case.name):
+                self.check_native(case)
+
+    def test_dynamic_ingress_retains_findings_when_expansion_hits_budget(self):
+        analyzer = importlib.import_module("ubs_core.hcl_scan")
+        case = DYNAMIC_INGRESS_CASES[0]
+        with mock.patch.object(analyzer, "MAX_INGRESS_RULES", 2):
+            records, errors = analyzer.analyze_source(case.source.replace("443", "22"))
+        self.assertEqual([(row["rule"], row["line"], row["col"]) for row in records], case.expected)
+        self.assertTrue(any("budget" in message for message in errors), errors)
+
+    def test_dynamic_ingress_rejects_invalid_labels_and_literal_iterators(self):
+        source = DYNAMIC_INGRESS_CASES[2].source.replace(" # expect:network", "")
+        for literal in ("true", "false", "null"):
+            with self.subTest(iterator=literal):
+                self.check_native(Case("iterator_" + literal,
+                    source.replace("rule", literal), True))
+        self.check_native(Case("unexpected_dynamic_labels",
+            source.replace("iterator = rule", "iterator = rule\n    labels = []"), True))
+        json_source = DYNAMIC_INGRESS_CASES[9].source
+        self.check_native(JSONCase("json_literal_root_is_not_a_reference",
+            json_source.replace('"entry"', '"true"').replace("entry.", "true."), True))
+
+    def test_dynamic_ingress_cannot_discard_cyclic_dependencies(self):
+        source = DYNAMIC_INGRESS_CASES[4].source.replace(" # expect:network", "")
+        for name, local, expression in (
+                ("cyclic_row", "cycle = local.cycle", "[local.cycle]"),
+                ("cyclic_metadata", "cycle = local.cycle", "[{ port = 22, unused = local.cycle }]"),
+                ("overwritten_cycle", "cycle = merge({port = local.cycle.port}, {port = 22})", "[local.cycle]"),
+                ("cyclic_index", 'cycle = merge({port = local.ports[local.cycle.port]}, {port = 22})\nports = [22]', "[local.cycle]")):
+            with self.subTest(case=name):
+                case = ("locals {\n" + local + "\n}\n" + source
+                        .replace("[22, var.unknown_port, 3389]", expression)
+                        .replace("ingress.value", "22"))
+                self.check_native(Case(name, case, True))
+
+    def test_dynamic_iterator_and_function_names_have_independent_scopes(self):
+        source = (DYNAMIC_INGRESS_CASES[2].source.replace("rule", "concat")
+                  .replace("[concat.key]", "concat([concat.key], [])"))
+        self.check_native(Case("iterator_function_scope", source))
+
+    def test_dynamic_ingress_collection_expansion_is_bounded(self):
+        analyzer = importlib.import_module("ubs_core.hcl_scan")
+        declarations = ["r0 = [22]"]
+        declarations += [f"r{i} = concat(local.r{i-1}, local.r{i-1})" for i in range(1, 20)]
+        source = ("locals {\n" + "\n".join(declarations) + "\n}\n" + DYNAMIC_INGRESS_CASES[4].source
+                  .replace("[22, var.unknown_port, 3389]", "local.r19"))
+        with mock.patch.object(analyzer, "MAX_EVALUATIONS", 128):
+            records, errors = analyzer.analyze_source(source)
+        self.assertEqual(records, [])
+        self.assertTrue(any("budget" in message for message in errors), errors)
 
     def test_selected_module_files_supply_protection_and_locals(self):
         analyzer = importlib.import_module("ubs_core.hcl_scan")
@@ -3661,6 +3874,14 @@ class HCLPublicTests(EvidenceTest):
                 actual.append((Path(row.get("path", row.get("file"))).name, row.get("rule", row.get("rule_id")),
                                row["line"], row["col"]))
         self.assertEqual(sorted(actual), expected, context)
+
+    def test_dynamic_ingress_public_formats_and_partial_retention(self):
+        for index in (0, 1, 4, 9):
+            case = DYNAMIC_INGRESS_CASES[index]
+            directory = self.materialize((case,), case.name)
+            for mode in ("module-json", "module-sarif", "json", "sarif"):
+                with self.subTest(case=case.name, mode=mode):
+                    self.assert_report(*self.execute(directory, mode), mode, (case,), partial=case.incomplete)
 
     def test_real_json_sarif_and_autodetection(self):
         # Files share a Terraform module: the clean control needs its own

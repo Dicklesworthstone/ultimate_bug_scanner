@@ -449,6 +449,7 @@ class JSONParser:
                 if name in attributes:
                     raise Incomplete(f"line {anchor.line}: duplicate attribute {name}")
                 static = (literal or kind == "variable"
+                          or kind == "dynamic" and name == "iterator"
                           or kind == "provider" and name in {"alias", "version"}
                           or kind == "output" and name in {"description", "sensitive"}
                           or kind == "module" and name in {"source", "version", "providers"}
@@ -494,10 +495,10 @@ class Values:
                         self.duplicate_locals.add(name)
                     self.locals[name] = attribute
 
-    def evaluate_attribute(self, attribute: Attribute, visiting=()):
+    def evaluate_attribute(self, attribute: Attribute, visiting=(), *, bindings=None):
         if attribute.json_value is not None:
-            return self.evaluate_json(attribute.json_value, visiting)
-        return self.evaluate(attribute.tokens, visiting)
+            return self.evaluate_json(attribute.json_value, visiting, bindings=bindings)
+        return self.evaluate(attribute.tokens, visiting, bindings=bindings)
 
     def limited(self, reason):
         self.limits.add(reason)
@@ -520,25 +521,25 @@ class Values:
             pass
         return Unknown("HCL number requires unsupported precision")
 
-    def evaluate_json(self, node: JSONValue, visiting=()):
+    def evaluate_json(self, node: JSONValue, visiting=(), *, bindings=None):
         self.evaluation_depth += 1
         try:
             if self.evaluation_depth > MAX_NESTING:
                 return self.limited("HCL expression nesting budget exhausted")
-            return self.json_value(node, visiting)
+            return self.json_value(node, visiting, bindings)
         finally:
             self.evaluation_depth -= 1
 
-    def json_value(self, node: JSONValue, visiting):
+    def json_value(self, node: JSONValue, visiting, bindings):
         self.evaluations += 1
         if self.evaluations > MAX_EVALUATIONS:
             return self.limited("HCL expression evaluation budget exhausted")
         if node.kind == "array":
-            return [self.evaluate_json(item, visiting) for item in node.items]
+            return [self.evaluate_json(item, visiting, bindings=bindings) for item in node.items]
         if node.kind == "object":
             result = {}
             for key_node, value_node in node.items:
-                key = self.evaluate_json(key_node, visiting)
+                key = self.evaluate_json(key_node, visiting, bindings=bindings)
                 if isinstance(key, Unknown):
                     return Unknown("unresolved Terraform JSON object key", cyclic=key.cyclic)
                 if type(key) is bool:
@@ -553,22 +554,59 @@ class Values:
                     return Unknown("Terraform JSON object key cannot be converted to a string")
                 if key in result:
                     return Unknown("duplicate Terraform JSON expression object key")
-                result[key] = self.evaluate_json(value_node, visiting)
+                result[key] = self.evaluate_json(value_node, visiting, bindings=bindings)
             return result
         if node.kind == "number":
             return self.number(node.anchor.value)
-        return self.evaluate(node.tokens, visiting)
+        return self.evaluate(node.tokens, visiting, bindings=bindings)
 
-    def evaluate(self, tokens: tuple[Token, ...], visiting: tuple[str, ...] = ()):
+    def evaluate(self, tokens: tuple[Token, ...], visiting: tuple[str, ...] = (), *, bindings=None):
         self.evaluation_depth += 1
         try:
             if self.evaluation_depth > MAX_NESTING:
                 return self.limited("HCL expression nesting budget exhausted")
-            return self.native_value(tokens, visiting)
+            return self.native_value(tokens, visiting, bindings)
         finally:
             self.evaluation_depth -= 1
 
-    def native_value(self, tokens: tuple[Token, ...], visiting: tuple[str, ...]):
+    def project(self, value, tokens, visiting, bindings):
+        """Select exact object members or tuple positions in a lexical scope."""
+        cursor = 0
+        while cursor < len(tokens):
+            if isinstance(value, Unknown):
+                return value
+            if (tokens[cursor].kind == "symbol" and tokens[cursor].value == "."
+                    and cursor + 1 < len(tokens) and tokens[cursor + 1].kind == "word"):
+                key = tokens[cursor + 1].value
+                cursor += 2
+            elif tokens[cursor].kind == "symbol" and tokens[cursor].value == "[":
+                depth, end = 1, cursor + 1
+                while end < len(tokens):
+                    if tokens[end].kind == "symbol":
+                        depth += int(tokens[end].value == "[") - int(tokens[end].value == "]")
+                    if depth == 0:
+                        break
+                    end += 1
+                if end == len(tokens):
+                    return Unknown("unclosed collection index")
+                key = self.evaluate(tokens[cursor + 1:end], visiting, bindings=bindings)
+                cursor = end + 1
+            else:
+                return Unknown("unsupported value traversal")
+            if isinstance(key, Unknown):
+                return key
+            self.evaluations += 1
+            if self.evaluations > MAX_EVALUATIONS:
+                return self.limited("HCL expression evaluation budget exhausted")
+            if isinstance(value, dict) and isinstance(key, str):
+                value = value.get(key, Unknown("unresolved object member " + key))
+            elif isinstance(value, list) and type(key) is int and 0 <= key < len(value):
+                value = value[key]
+            else:
+                return Unknown("collection index or member is unresolved")
+        return value
+
+    def native_value(self, tokens: tuple[Token, ...], visiting: tuple[str, ...], bindings):
         self.evaluations += 1
         if self.evaluations > MAX_EVALUATIONS:
             return self.limited("HCL expression evaluation budget exhausted")
@@ -583,6 +621,10 @@ class Values:
             return Unknown("empty expression")
         if len(visiting) > MAX_NESTING:
             return Unknown("local expression budget exhausted")
+        if (bindings is not None and tokens[0].kind == "word" and tokens[0].value in bindings
+                and tokens[0].value not in {"true", "false", "null"}
+                and not (len(tokens) > 1 and tokens[1].kind == "symbol" and tokens[1].value == "(")):
+            return self.project(bindings[tokens[0].value], tokens[1:], visiting, bindings)
         if len(tokens) == 1:
             token = tokens[0]
             if token.kind == "unknown":
@@ -594,8 +636,9 @@ class Values:
             if token.value in {"true", "false", "null"}:
                 return {"true": True, "false": False, "null": None}[token.value]
         raw = "".join(t.value for t in tokens)
-        if re.fullmatch(r"local\.[A-Za-z_][\w-]*(?:\.[A-Za-z_][\w-]*)*", raw):
-            name, *members = raw.split(".")[1:]
+        if (len(tokens) >= 3 and tokens[0].kind == "word" and tokens[0].value == "local"
+                and tokens[1].kind == "symbol" and tokens[1].value == "." and tokens[2].kind == "word"):
+            name = tokens[2].value
             if name in visiting or name in self.duplicate_locals:
                 return Unknown(f"cyclic or duplicate local {name}", cyclic=name in visiting)
             if name not in self.locals:
@@ -608,11 +651,7 @@ class Values:
                 self.memo[name] = (Unknown(f"cyclic local expression {name}", cyclic=True)
                                    if unknown(value, cycles_only=True) else value)
             value = self.memo[name]
-            if isinstance(value, Unknown):
-                return value
-            for member in members:
-                value = value.get(member, Unknown(f"unresolved local member {member}")) if isinstance(value, dict) else Unknown("unresolved local object")
-            return value
+            return self.project(value, tokens[3:], visiting, bindings)
         if (len(tokens) == 7 and all(tokens[index].kind == "word" for index in (0, 2, 4, 6))
                 and all(tokens[index].kind == "symbol" and tokens[index].value == "." for index in (1, 3, 5))
                 and tokens[0].value == "data" and tokens[2].value == "aws_iam_policy_document"
@@ -626,18 +665,37 @@ class Values:
             if name not in self.policy_memo:
                 self.policy_memo[name] = self.resolve_policy(name, (*visiting, identity))
             return self.policy_memo[name]
-        if (len(tokens) >= 3 and tokens[0].kind == "word" and tokens[0].value == "jsonencode"
-                and tokens[1].value == "(" and tokens[-1].value == ")"):
-            # Only the built-in single-argument function is evaluated. No file
-            # reads, provider functions, templates or external code are run.
+        if (len(tokens) >= 3 and tokens[0].kind == "word" and tokens[0].value in {"jsonencode", "concat", "merge"}
+                and tokens[1].kind == "symbol" and tokens[1].value == "("
+                and tokens[-1].kind == "symbol" and tokens[-1].value == ")"):
+            # Evaluate only selected pure built-ins. Charge collection copies
+            # before expansion so repeated locals cannot grow without bound.
             opening = next(index for index, token in enumerate(original) if token.value == "(")
             arguments = split_items(original[opening + 1:-1])
-            if len(arguments) != 1:
-                return Unknown("jsonencode requires one supported argument")
-            value = self.evaluate(arguments[0], visiting)
-            return self.encode_json(value)
+            method = tokens[0].value
+            if method == "jsonencode":
+                if len(arguments) != 1:
+                    return Unknown("jsonencode requires one supported argument")
+                return self.encode_json(self.evaluate(arguments[0], visiting, bindings=bindings))
+            values = [self.evaluate(argument, visiting, bindings=bindings) for argument in arguments]
+            if any(unknown(value, cycles_only=True) for value in values):
+                return Unknown("cyclic collection argument", cyclic=True)
+            expected = list if method == "concat" else dict
+            if (method == "concat" and len(values) < 2
+                    or any(not isinstance(value, expected) for value in values)):
+                return Unknown(method + " requires supported collections",
+                               cyclic=any(unknown(value, cycles_only=True) for value in values))
+            self.evaluations += sum(len(value) for value in values)
+            if self.evaluations > MAX_EVALUATIONS:
+                return self.limited("HCL collection expansion budget exhausted")
+            if method == "concat":
+                return [item for value in values for item in value]
+            result = {}
+            for value in values:
+                result.update(value)
+            return result
         if tokens[0].value == "[" and tokens[-1].value == "]":
-            return [self.evaluate(part, visiting) for part in split_items(original[1:-1])]
+            return [self.evaluate(part, visiting, bindings=bindings) for part in split_items(original[1:-1])]
         if tokens[0].value == "{" and tokens[-1].value == "}":
             # Preserve newline boundaries in HCL object literals.
             result = {}
@@ -648,10 +706,10 @@ class Values:
                     return Unknown("unsupported object expression")
                 if part[0].value in result:
                     return Unknown("duplicate object key")
-                result[part[0].value] = self.evaluate(part[2:], visiting)
+                result[part[0].value] = self.evaluate(part[2:], visiting, bindings=bindings)
             return result
         if tokens[0].value == "(" and tokens[-1].value == ")":
-            return self.evaluate(original[1:-1], visiting)
+            return self.evaluate(original[1:-1], visiting, bindings=bindings)
         return Unknown("unresolved expression " + raw[:100])
 
     def attribute(self, block: Block, name: str, default=None, *, visiting: tuple[str, ...] = ()):
@@ -1058,6 +1116,39 @@ class Module:
                 invalid = True
         self.ingress_cidrs[identity] = (entries, (exposed, invalid))
         return exposed, invalid
+
+    def dynamic_ingress(self, block):
+        """Expand finite ingress content with the iterator scoped to each row."""
+        contents = [child for child in block.children if child.kind == "content" and not child.labels]
+        if (block.attributes.keys() - {"for_each", "iterator"}
+                or len(contents) != 1 or len(block.children) != 1 or contents[0].children):
+            self.error(block, "dynamic ingress requires one supported content block")
+            return
+        iterator = "ingress"
+        if "iterator" in block.attributes:
+            tokens = block.attributes["iterator"].tokens
+            kind = "string" if block.path.endswith(".tf.json") else "word"
+            if (len(tokens) != 1 or tokens[0].kind != kind
+                    or not re.fullmatch(r"[A-Za-z_][\w-]*", tokens[0].value)
+                    or kind == "word" and tokens[0].value in {"true", "false", "null"}):
+                self.error(block, "dynamic ingress iterator must be an identifier")
+                return
+            iterator = tokens[0].value
+        rows = self.values.attribute(block, "for_each", Unknown("missing for_each"))
+        if not isinstance(rows, (list, dict)) or unknown(rows, cycles_only=True):
+            self.error(block, "dynamic ingress for_each requires a resolved list or object")
+            return
+        content = contents[0]
+        exposed = False
+        for key, value in (rows.items() if isinstance(rows, dict) else enumerate(rows)):
+            if not self.ingress_rule_budget():
+                break
+            bindings = {iterator: {"key": key, "value": value}}
+            configuration = {name: self.values.evaluate_attribute(attribute, bindings=bindings)
+                             for name, attribute in content.attributes.items()}
+            exposed |= bool(self.ingress(content, configuration=configuration))
+        if exposed:
+            self.emit(content, "", NETWORK, "a generated ingress rule permits all addresses to reach SSH/RDP or all IP protocols")
 
     def ingress(self, block: Block, *, modern: bool = False, configuration=None):
         if not self.ingress_budget() or configuration is None and not self.ingress_rule_budget():
@@ -1469,7 +1560,7 @@ class Module:
                     if child.kind == "ingress":
                         self.ingress(child)
                     elif child.kind == "dynamic" and child.labels == ("ingress",):
-                        self.error(child, "dynamic ingress is unresolved")
+                        self.dynamic_ingress(child)
             elif kind == "aws_security_group_rule":
                 direction = self.values.attribute(block, "type")
                 if direction == "ingress":
@@ -1564,7 +1655,7 @@ def main(argv=None) -> int:
     context = hashlib.sha256(json.dumps(sources, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
     cache = ScanCache(lang="hcl", project_dir=args.project_dir,
                       skip=",".join(map(str, sorted((CATEGORIES - args.only) | args.skip))),
-                      extra="aws-config-v7:" + context)
+                      extra="aws-config-v8:" + context)
     cached, pending = cache.partition_files(files)
     sink = CapturingSink()
     if pending:

@@ -1250,6 +1250,87 @@ class SwiftOptionalCacheTests(unittest.TestCase):
             self.assertIn('cannot retain external Swift analyzer scratch', changed['stdout'] + changed['stderr'])
 
 
+@unittest.skipUnless(os.name == 'posix', 'repository snapshots require POSIX')
+class DotnetOptionalCacheTests(unittest.TestCase):
+    """Live dependency-tool policy must not become a cached C# report."""
+
+    request = ServiceTests.request
+    service = SwiftOptionalCacheTests.service
+    tool = SwiftOptionalCacheTests.tool
+
+    def setUp(self):
+        # Reuse the retained fixtures outside the checkout's Git ancestry.
+        # The scanner/tool subprocesses are inert protocol doubles; NuGet's
+        # actual report format is exercised by the optional-analyzer suite.
+        SwiftOptionalCacheTests.setUp(self)
+        self.source = self.root / 'a.cs'
+        self.source.write_text('class Sample {}\n')
+        self.scanner.write_text(
+            '#!/usr/bin/env python3\n'
+            'import os, shutil, subprocess, sys\n'
+            'with open(os.environ["SCAN_COUNT"], "a") as out: out.write("scan\\n")\n'
+            'if shutil.which("dotnet"):\n'
+            '    result = subprocess.run(["dotnet"], capture_output=True, text=True)\n'
+            '    print(result.stdout, end="")\n'
+            '    print(result.stderr, end="", file=sys.stderr)\n'
+            '    sys.exit(result.returncode)\n'
+            'print("clean")\n')
+
+    def test_dependency_policy_is_rechecked_in_every_format(self):
+        self.tool('dotnet')
+        for format_ in ('text', 'json', 'jsonl', 'sarif'):
+            with self.subTest(format=format_):
+                service = self.service()
+                request = self.request(['a.cs'], format=format_)
+                self.policy.write_text('clean')
+                first = service.handle(request)
+                self.assertEqual(first['exit_code'], 0, first)
+                repeated = service.handle(request)
+                before = self.policy.stat()
+                self.policy.write_text('issue')
+                os.utime(self.policy, ns=(before.st_atime_ns, before.st_mtime_ns))
+                changed = service.handle(request)
+                self.assertEqual(changed['exit_code'], 1, changed)
+                self.assertEqual(changed['stdout'], 'issue\n')
+                self.assertFalse(repeated['cached'], repeated)
+                self.assertFalse(changed['cached'], changed)
+                self.assertEqual(service.cache_size, 0)
+
+    def test_installing_dotnet_invalidates_absent_tool_reports_in_every_format(self):
+        for format_ in ('text', 'json', 'jsonl', 'sarif'):
+            with self.subTest(format=format_):
+                bin_dir = self.work / ('sdk-' + format_)
+                bin_dir.mkdir()
+                (bin_dir / 'python3').symlink_to(sys.executable)
+                with patch.object(self, 'bin', bin_dir), patch.dict(os.environ, {'PATH': str(bin_dir)}):
+                    service = self.service()
+                    request = self.request(['a.cs'], format=format_)
+                    first = service.handle(request)
+                    self.assertEqual(first['exit_code'], 0, first)
+                    self.assertFalse(first['cached'], first)
+                    self.assertTrue(service.handle(request)['cached'])
+                    self.tool('dotnet', fixed='issue')
+                    changed = service.handle(request)
+                    self.assertEqual(changed['exit_code'], 1, changed)
+                    self.assertEqual(changed['stdout'], 'issue\n')
+                    self.assertFalse(changed['cached'], changed)
+
+    def test_project_manifests_and_mixed_selections_do_not_reuse_live_reports(self):
+        self.tool('dotnet')
+        names = ('snippet.csx', 'view.cshtml', 'page.razor', 'App.csproj', 'Library.fsproj',
+                 'App.sln', 'App.slnx', 'Directory.Build.props', 'Directory.Build.targets',
+                 'Directory.Packages.props', 'global.json', 'NuGet.Config', 'packages.lock.json')
+        for name in (*names, 'helper.js'):
+            (self.root / name).write_text('unchanged\n')
+        for paths in [[name] for name in names] + [['a.cs', 'helper.js']]:
+            with self.subTest(paths=paths):
+                service = self.service()
+                request = self.request(paths)
+                self.assertFalse(service.handle(request)['cached'])
+                self.assertFalse(service.handle(request)['cached'])
+                self.assertEqual(service.cache_size, 0)
+
+
 @unittest.skipUnless(os.environ.get('UBS_DAEMON_E2E') == '1', 'set UBS_DAEMON_E2E=1 for actual scanner integration')
 class RealScannerTests(unittest.TestCase):
     setUp = ServiceTests.setUp

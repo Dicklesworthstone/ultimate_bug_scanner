@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "modules/helpers"))
-from ubs_core import bash_scan, external_tools, findings_merge
+from ubs_core import bash_scan, csharp_scan, external_tools, findings_merge
 
 
 def diagnostic(**changes: object) -> dict:
@@ -2371,6 +2371,766 @@ raise SystemExit(config.get("exit", 0))
         self.assertIn("cannot retain external Mix analyzer scratch", proc.stderr)
         self.assertFalse(self.calls.exists())
         self.assert_native_finding(doc)
+
+
+class DotnetPackageResults(unittest.TestCase):
+    """Native NuGet JSON fixtures; only external process execution is replaced."""
+
+    def setUp(self):
+        artifacts = ROOT / "test-suite/artifacts"
+        artifacts.mkdir(exist_ok=True)
+        self.root = Path(tempfile.mkdtemp(prefix="dotnet-results-", dir=artifacts))
+        self.source = self.root / "Program.cs"
+        self.source.write_text("class Program { static void Main() {} }\n", encoding="utf-8")
+        self.project = self.make_project("App.csproj")
+
+    def make_project(self, relative):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>'
+            '<TargetFramework>net8.0</TargetFramework>'
+            '</PropertyGroup></Project>\n', encoding="utf-8")
+        return path.resolve()
+
+    @staticmethod
+    def package(package="Fixture.Direct", severity="High", advisory="advisory-a"):
+        return {
+            "id": package, "requestedVersion": "1.0.0", "resolvedVersion": "1.0.0",
+            "vulnerabilities": [{
+                "severity": severity, "advisoryurl": "https://example.invalid/" + advisory,
+            }],
+        }
+
+    def project_report(self, path=None, *, framework="net8.0", direct=None, transitive=None):
+        frame = {"framework": framework}
+        if direct is not None:
+            frame["topLevelPackages"] = direct
+        if transitive is not None:
+            frame["transitivePackages"] = transitive
+        return {"path": str(path or self.project), "frameworks": [frame]}
+
+    @staticmethod
+    def report(projects, **extra):
+        return {
+            "version": 1, "parameters": "--vulnerable --include-transitive",
+            "sources": ["https://example.invalid/v3/index.json"], "projects": projects, **extra,
+        }
+
+    def parse(self, document, *, projects=None):
+        sink, errors = io.StringIO(), []
+        raw = document if isinstance(document, (str, bytes)) else json.dumps(document)
+        data = raw if isinstance(raw, bytes) else raw.encode("utf-8")
+        counts = external_tools.parse_dotnet_package_report(
+            io.BytesIO(data), [self.project] if projects is None else projects,
+            self.root, sink, errors)
+        return counts, [json.loads(line) for line in sink.getvalue().splitlines()], errors
+
+    def scan(self, document, *, sdk="9.0.300", code=0, probe_code=0, installed=True,
+             project_dir=None, target="", timeout=30.0):
+        calls, sink, errors = [], io.StringIO(), []
+        payload = document if isinstance(document, str) else json.dumps(document)
+
+        @contextmanager
+        def command(tool, argv, root, remaining, problems, **kwargs):
+            args = list(argv)
+            calls.append((tool, args, Path(root), remaining, kwargs))
+            is_version = args[1:] == ["--version"]
+            returncode = probe_code if is_version else code
+            output = sdk + "\n" if is_version else payload
+            yield external_tools.ToolStreamOutput(
+                returncode, io.BytesIO(output.encode("utf-8")),
+                "" if returncode == 0 else "fixture command failed")
+
+        with patch.object(external_tools.shutil, "which",
+                          return_value="/fixture/dotnet" if installed else None), \
+                patch.object(external_tools, "run_command_stream", command), \
+                patch.dict(os.environ, {"UBS_KEEP_TEMP": "0"}):
+            outcomes = external_tools.scan_dotnet_packages(
+                [self.source], sink, str(project_dir or self.root), target, timeout, errors)
+        records = [json.loads(line) for line in sink.getvalue().splitlines()]
+        return records, errors, outcomes, calls
+
+    def normalized_scan(self, name, document, *, projects=None, baseline=""):
+        """Exercise the canonical ledger and new-only filter at manifest line one."""
+        run = self.root / name
+        run.mkdir()
+        _counts, records, errors = self.parse(document, projects=projects)
+        self.assertFalse(errors, errors)
+        (run / "csharp.findings.json").write_text(
+            "".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+        severities = {
+            severity: sum(row["severity"] == severity for row in records)
+            for severity in ("critical", "warning", "info")
+        }
+        report = run / "combined.json"
+        report.write_text(json.dumps({
+            "status": "ok", "totals": severities,
+            "scanners": [{"language": "csharp", "status": "ok", **severities}],
+        }), encoding="utf-8")
+        with patch.dict(os.environ, {"UBS_KEEP_TEMP": "1"}):
+            findings_merge.merge(run, report, project_dir=self.root,
+                                 baseline_path=baseline, new_only=bool(baseline))
+        return report, json.loads(report.read_text(encoding="utf-8"))
+
+    def test_native_clean_shapes_are_complete(self):
+        for project in ({"path": str(self.project)}, self.project_report(),
+                        self.project_report(direct=[], transitive=[])):
+            with self.subTest(project=project):
+                counts, records, errors = self.parse(self.report([project]))
+                self.assertEqual((records, errors), ([], []))
+                self.assertEqual(counts["projects"], 1)
+                self.assertEqual(counts["vulnerabilities"], 0)
+
+    def test_package_advisory_framework_and_project_identities_survive_sarif(self):
+        second = self.make_project("Library/Library.csproj")
+        direct = self.package()
+        direct["vulnerabilities"].append({
+            "severity": "Critical", "advisoryurl": "https://example.invalid/advisory-b"})
+        transitive = self.package("Fixture.Transitive", "Moderate")
+        transitive.pop("requestedVersion")
+        first = self.project_report(direct=[direct], transitive=[transitive])
+        first["frameworks"].append({
+            "framework": "net9.0", "topLevelPackages": [self.package(severity="Low")]})
+        document = self.report([
+            first, self.project_report(second, direct=[self.package()])])
+        _counts, records, errors = self.parse(document, projects=[self.project, second])
+        self.assertFalse(errors, errors)
+        self.assertEqual(len(records), 5)
+        self.assertEqual(sorted(row["severity"] for row in records),
+                         ["critical", "critical", "critical", "warning", "warning"])
+        self.assertEqual({row["category_id"] for row in records}, {"csharp.dependencies"})
+        self.assertEqual({(row["line"], row["col"]) for row in records}, {(1, 1)})
+        identities = {(row["path"], row["rule"]) for row in records}
+        self.assertEqual(len(identities), 5)
+        self.assertTrue(all(row["rule"].startswith("csharp.nuget.vulnerable-package.")
+                            for row in records))
+        metadata = [row["extras"] for row in records]
+        self.assertEqual({item["tool"] for item in metadata}, {"dotnet list package"})
+        self.assertEqual({item["scope"] for item in metadata}, {"project"})
+        self.assertEqual({item["framework"] for item in metadata}, {"net8.0", "net9.0"})
+        self.assertEqual({item["dependency_type"] for item in metadata}, {"direct", "transitive"})
+        self.assertEqual({item["advisory_severity"] for item in metadata},
+                         {"low", "moderate", "high", "critical"})
+        self.assertEqual({item["version"] for item in metadata}, {"1.0.0"})
+        _counts, repeated, errors = self.parse(document, projects=[self.project, second])
+        self.assertFalse(errors, errors)
+        self.assertEqual(identities, {(row["path"], row["rule"]) for row in repeated})
+        sarif = findings_merge.to_sarif({
+            "tool": "ubs-csharp", "language": "csharp", "version": "test", "files": 2,
+            "status": "ok", "critical": 3, "warning": 2, "info": 0, "findings": records,
+        })
+        self.assertEqual(sum(len(run["results"]) for run in sarif["runs"]), 5)
+
+    def test_duplicate_advisory_does_not_duplicate_finding(self):
+        package = self.package()
+        package["vulnerabilities"].append(dict(package["vulnerabilities"][0]))
+        counts, records, errors = self.parse(self.report([
+            self.project_report(direct=[package])]))
+        self.assertFalse(errors, errors)
+        self.assertEqual((len(records), counts["vulnerabilities"]), (1, 1))
+
+    def test_resolved_version_changes_identity(self):
+        old, new = self.package(), self.package()
+        new["resolvedVersion"] = "1.0.1"
+        _counts, before, before_errors = self.parse(self.report([
+            self.project_report(direct=[old])]))
+        _counts, after, after_errors = self.parse(self.report([
+            self.project_report(direct=[new])]))
+        self.assertEqual((before_errors, after_errors), ([], []))
+        self.assertEqual((len(before), len(after)), (1, 1))
+        self.assertNotEqual(before[0]["rule"], after[0]["rule"])
+
+    def test_baseline_cannot_hide_new_package_advisory_framework_or_project(self):
+        baseline, previous = self.normalized_scan(
+            "baseline", self.report([self.project_report(direct=[self.package()])]))
+        second = self.make_project("Library/Library.csproj")
+        direct = self.package()
+        direct["vulnerabilities"].append({
+            "severity": "High", "advisoryurl": "https://example.invalid/advisory-b"})
+        project = self.project_report(direct=[direct, self.package("Fixture.Other")])
+        project["frameworks"].append({
+            "framework": "net9.0", "topLevelPackages": [self.package()]})
+        current = self.report([
+            project, self.project_report(second, direct=[self.package()])])
+        _path, all_findings = self.normalized_scan(
+            "all", current, projects=[self.project, second])
+        self.assertEqual(len(all_findings["findings"]), 5)
+        self.assertEqual(len({row["fingerprint"] for row in all_findings["findings"]}), 5)
+        _path, filtered = self.normalized_scan(
+            "new-only", current, projects=[self.project, second], baseline=baseline)
+        self.assertEqual(filtered["totals"]["critical"], 4)
+        self.assertEqual(len(filtered["findings"]), 4)
+        self.assertNotIn(previous["findings"][0]["fingerprint"],
+                         {row["fingerprint"] for row in filtered["findings"]})
+
+    def test_relative_project_path_uses_analysis_root(self):
+        _counts, records, errors = self.parse(self.report([
+            self.project_report("App.csproj", direct=[self.package()])]))
+        self.assertFalse(errors, errors)
+        self.assertEqual(len(records), 1)
+        path = Path(records[0]["path"])
+        actual = path if path.is_absolute() else self.root / path
+        self.assertEqual(actual.resolve(), self.project)
+
+    def test_foreign_and_missing_projects_cannot_satisfy_expected_coverage(self):
+        foreign = self.make_project("Other/Other.csproj")
+        _counts, records, errors = self.parse(self.report([
+            self.project_report(foreign, direct=[self.package()])]))
+        self.assertFalse(records)
+        self.assertTrue(errors)
+        _counts, records, errors = self.parse(
+            self.report([self.project_report(direct=[self.package()])]),
+            projects=[self.project, foreign])
+        self.assertEqual(len(records), 1)
+        self.assertTrue(errors)
+
+    def test_empty_project_array_is_not_clean_coverage(self):
+        _counts, records, errors = self.parse(self.report([]))
+        self.assertFalse(records)
+        self.assertTrue(errors)
+
+    def test_native_errors_and_audit_warnings_keep_valid_findings(self):
+        for problem in (
+            {"level": "error", "project": str(self.project), "text": "Assets unavailable"},
+            {"level": "warning", "text": "NU1900: Error getting package vulnerability data"},
+            {"level": "warning", "text": "NU1905: Audit source provides no vulnerability data"},
+        ):
+            with self.subTest(problem=problem):
+                _counts, records, errors = self.parse(self.report(
+                    [self.project_report(direct=[self.package()])], problems=[problem]))
+                self.assertEqual(len(records), 1)
+                self.assertTrue(errors)
+
+    def test_native_auto_reference_legend_is_not_a_failed_audit(self):
+        _counts, records, errors = self.parse(self.report(
+            [{"path": str(self.project)}],
+            problems=[{"level": "warning", "text": "(A) : Auto-referenced package."}]))
+        self.assertEqual((records, errors), ([], []))
+
+    def test_malformed_package_keeps_valid_neighbors(self):
+        bad = self.package("Fixture.Invalid")
+        bad["vulnerabilities"] = "invalid"
+        _counts, records, errors = self.parse(self.report([self.project_report(direct=[
+            self.package("Fixture.First"), bad, self.package("Fixture.Last"),
+        ])]))
+        self.assertEqual(len(records), 2)
+        self.assertEqual({row["extras"]["package"] for row in records},
+                         {"Fixture.First", "Fixture.Last"})
+        self.assertTrue(errors)
+
+    def test_truncated_document_preserves_a_completed_project(self):
+        first = json.dumps(self.project_report(direct=[self.package()]))
+        raw = ('{"version":1,"parameters":"--vulnerable --include-transitive",'
+               '"projects":[' + first + ',{"path":')
+        _counts, records, errors = self.parse(raw)
+        self.assertEqual(len(records), 1)
+        self.assertTrue(errors)
+
+    def test_truncated_package_array_keeps_completed_advisory(self):
+        raw = ('{"version":1,"parameters":"--vulnerable --include-transitive",'
+               '"projects":[{"path":' + json.dumps(str(self.project)) +
+               ',"frameworks":[{"framework":"net8.0","topLevelPackages":[' +
+               json.dumps(self.package()) + ',{"id":"Incomplete"')
+        _counts, records, errors = self.parse(raw)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["extras"]["package"], "Fixture.Direct")
+        self.assertTrue(errors)
+
+    def test_arrays_before_identity_fields_retain_the_correct_context(self):
+        # JSON object ordering is not part of the SDK schema. Delay every
+        # enclosing identity until after the array that needs it.
+        package = {
+            "vulnerabilities": self.package()["vulnerabilities"],
+            "resolvedVersion": "1.0.0", "id": "Fixture.Reordered",
+        }
+        frame = {"topLevelPackages": [package], "framework": "net9.0"}
+        project = {"frameworks": [frame], "path": str(self.project)}
+        document = {
+            "projects": [project], "parameters": "--include-transitive --vulnerable",
+            "version": 1,
+        }
+        _counts, records, errors = self.parse(document)
+        self.assertFalse(errors, errors)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["path"], str(self.project))
+        self.assertEqual(records[0]["extras"]["package"], "Fixture.Reordered")
+        self.assertEqual(records[0]["extras"]["framework"], "net9.0")
+
+    def test_invalid_document_and_problem_types_cannot_report_clean(self):
+        clean = [{"path": str(self.project)}]
+        for document in (
+            "", "null", self.report(clean, version=True), self.report(clean, version=2),
+            self.report({}), self.report(clean, problems={}),
+            self.report(clean, problems=[{"level": "error"}]),
+        ):
+            with self.subTest(document=document):
+                _counts, records, errors = self.parse(document)
+                self.assertFalse(records)
+                self.assertTrue(errors)
+
+    def test_invalid_advisory_severity_keeps_valid_sibling(self):
+        package = self.package()
+        package["vulnerabilities"].insert(
+            0, {"severity": "unknown", "advisoryurl": "https://example.invalid/invalid"})
+        _counts, records, errors = self.parse(self.report([
+            self.project_report(direct=[package])]))
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["extras"]["advisory_severity"], "high")
+        self.assertTrue(errors)
+
+    def test_sdk_matrix_pins_json_schema_and_disables_implicit_restore(self):
+        document = self.report([{"path": str(self.project)}])
+        for sdk in ("7.0.200", "8.0.100", "9.0.300", "10.0.100"):
+            with self.subTest(sdk=sdk):
+                records, errors, outcomes, calls = self.scan(document, sdk=sdk)
+                self.assertEqual((records, errors), ([], []))
+                self.assertEqual(len(outcomes), 1)
+                self.assertEqual((outcomes[0]["status"], outcomes[0]["scope"]), ("ok", "project"))
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[0][1][1:], ["--version"])
+                args = calls[1][1]
+                self.assertEqual(args[args.index("--format") + 1], "json")
+                self.assertEqual(args[args.index("--output-version") + 1], "1")
+                self.assertIn("--vulnerable", args)
+                self.assertIn("--include-transitive", args)
+                self.assertNotIn("--interactive", args)
+                self.assertNotIn("restore", args)
+                self.assertNotIn("build", args)
+                self.assertEqual(calls[0][2], calls[1][2])
+                self.assertEqual(calls[0][2].resolve(), self.root.resolve())
+                self.assertLessEqual(calls[1][3], calls[0][3])
+                if sdk.startswith("10."):
+                    self.assertEqual(args[1:3], ["package", "list"])
+                    self.assertIn("--no-restore", args)
+                    self.assertEqual(args[args.index("--project") + 1], str(self.project))
+                else:
+                    self.assertEqual(args[1], "list")
+                    self.assertIn("package", args)
+                    self.assertIn(str(self.project), args)
+                    self.assertNotIn("--no-restore", args)
+
+    def test_unsupported_sdk_never_attempts_a_json_package_scan(self):
+        records, errors, outcomes, calls = self.scan(
+            self.report([{"path": str(self.project)}]), sdk="7.0.100")
+        self.assertFalse(records)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1][1:], ["--version"])
+        self.assertNotEqual(outcomes[0]["status"], "ok")
+        self.assertTrue(outcomes[0].get("reason") or errors)
+
+    def test_missing_sdk_is_optional_before_discovery_or_target_validation(self):
+        self.make_project("Another.csproj")
+        for target in ("", str(self.root / "missing.csproj")):
+            with self.subTest(target=target):
+                records, errors, outcomes, calls = self.scan(
+                    self.report([]), installed=False, target=target)
+                self.assertEqual((records, errors, calls), ([], [], []))
+                self.assertEqual(outcomes[0]["status"], "skipped")
+
+    def test_single_source_file_does_not_implicitly_audit_its_parent(self):
+        records, errors, outcomes, calls = self.scan(
+            self.report([{"path": str(self.project)}]), project_dir=self.source)
+        self.assertEqual((records, errors, calls), ([], [], []))
+        self.assertEqual(outcomes[0]["status"], "skipped")
+
+    def test_explicit_project_target_with_spaces_is_one_selected_argument(self):
+        selected = self.make_project("Nested Folder/Chosen Project.csproj")
+        records, errors, outcomes, calls = self.scan(
+            self.report([{"path": str(selected)}]), target=str(selected), sdk="10.0.100")
+        self.assertEqual((records, errors), ([], []))
+        self.assertEqual(outcomes[0]["status"], "ok")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][1].count(str(selected)), 1)
+        self.assertNotIn(str(self.project), calls[1][1])
+
+    def test_ambiguous_project_root_never_selects_an_arbitrary_project(self):
+        self.make_project("Other.csproj")
+        records, errors, outcomes, calls = self.scan(
+            self.report([{"path": str(self.project)}]))
+        self.assertFalse(records)
+        self.assertTrue(errors)
+        self.assertEqual(outcomes[0]["status"], "partial")
+        self.assertFalse([call for call in calls if call[1][1:] != ["--version"]])
+
+    def make_solution(self, *relative_projects):
+        solution = self.root / "Workspace.sln"
+        lines = ["Microsoft Visual Studio Solution File, Format Version 12.00"]
+        for index, relative in enumerate(relative_projects, start=1):
+            lines += [
+                'Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = '
+                f'"Project{index}", "{relative}", "{{00000000-0000-0000-0000-{index:012X}}}"',
+                "EndProject",
+            ]
+        solution.write_text("\n".join([*lines, "Global", "EndGlobal", ""]), encoding="utf-8")
+        return solution
+
+    def test_root_solution_selects_its_exact_project_membership(self):
+        second = self.make_project("Library/Library.csproj")
+        solution = self.make_solution("App.csproj", "Library\\Library.csproj")
+        records, errors, outcomes, calls = self.scan(self.report([
+            {"path": str(self.project)}, {"path": str(second)}]))
+        self.assertEqual((records, errors), ([], []))
+        self.assertEqual(outcomes[0]["status"], "ok")
+        self.assertEqual(len(calls), 2)
+        self.assertIn(str(solution), calls[1][1])
+        self.assertNotIn(str(self.project), calls[1][1])
+
+    def test_missing_solution_member_and_unsupported_target_are_incomplete(self):
+        solution = self.make_solution("App.csproj", "Missing/Missing.csproj")
+        unsupported = self.root / "Workspace.slnx"
+        unsupported.write_text('<Solution><Project Path="App.csproj" /></Solution>\n')
+        for target in (solution, unsupported):
+            with self.subTest(target=target):
+                records, errors, outcomes, calls = self.scan(
+                    self.report([{"path": str(self.project)}]), target=str(target))
+                self.assertFalse(records)
+                self.assertTrue(errors)
+                self.assertEqual(outcomes[0]["status"], "partial")
+                self.assertFalse([call for call in calls if call[1][1:] != ["--version"]])
+
+    def test_nonzero_package_exit_keeps_findings_but_is_partial(self):
+        records, errors, outcomes, calls = self.scan(
+            self.report([self.project_report(direct=[self.package()])]), code=1)
+        self.assertEqual(len(records), 1)
+        self.assertTrue(errors)
+        self.assertEqual(outcomes[0]["status"], "partial")
+        self.assertEqual(len(calls), 2)
+
+    def test_success_exit_with_native_error_document_is_partial(self):
+        records, errors, outcomes, _calls = self.scan(self.report(
+            [self.project_report(direct=[self.package()])],
+            problems=[{"level": "error", "text": "Assets unavailable"}]))
+        self.assertEqual(len(records), 1)
+        self.assertTrue(errors)
+        self.assertEqual(outcomes[0]["status"], "partial")
+
+    def test_failed_or_malformed_sdk_probe_never_launches_package_scan(self):
+        for sdk, code in (("9.0.300", 1), ("not an SDK version", 0)):
+            with self.subTest(sdk=sdk, code=code):
+                records, errors, outcomes, calls = self.scan(
+                    self.report([{"path": str(self.project)}]), sdk=sdk, probe_code=code)
+                self.assertFalse(records)
+                self.assertTrue(errors)
+                self.assertEqual(outcomes[0]["status"], "partial")
+                self.assertEqual(len(calls), 1)
+
+
+@unittest.skipUnless(os.name == "posix", "C# module requires a POSIX shell")
+class CsharpNugetIntegration(unittest.TestCase):
+    """Real C# entry points and native cache with a deterministic dotnet executable."""
+
+    def setUp(self):
+        artifacts = ROOT / "test-suite/artifacts"
+        artifacts.mkdir(exist_ok=True)
+        self.work = Path(tempfile.mkdtemp(prefix="csharp-nuget-", dir=artifacts))
+        self.project = self.work / "project"
+        self.project.mkdir()
+        self.source = self.project / "Program.cs"
+        self.source.write_text(
+            'class Program {\n  static void Main() { System.Console.WriteLine("fixture"); }\n}\n')
+        self.manifest = self.project / "App.csproj"
+        self.manifest.write_text(
+            '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0'
+            '</TargetFramework></PropertyGroup></Project>\n')
+        self.files = self.work / "selected-files"
+        self.files.write_bytes(os.fsencode(self.source) + b"\0")
+        self.bin = self.work / "bin"
+        self.bin.mkdir()
+        (self.bin / "python3").symlink_to(sys.executable)
+        self.config, self.calls = self.work / "dotnet.json", self.work / "calls.jsonl"
+        dotnet = self.bin / "dotnet"
+        dotnet.write_text(f"#!{sys.executable}\n" + r'''
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+with open(os.environ["UBS_DOTNET_TEST_CALLS"], "a") as log:
+    log.write(json.dumps({"argv": args, "cwd": str(Path.cwd())}) + "\n")
+spec = json.loads(Path(os.environ["UBS_DOTNET_TEST_CONFIG"]).read_text())
+if args == ["--version"]:
+    print(spec.get("sdk", "10.0.100"))
+    raise SystemExit(spec.get("probe_exit", 0))
+if args[:2] != ["package", "list"]:
+    print("unexpected fixture command", file=sys.stderr)
+    raise SystemExit(64)
+sys.stdout.write(spec["stdout"])
+sys.stderr.write(spec.get("stderr", ""))
+raise SystemExit(spec.get("exit", 0))
+''')
+        dotnet.chmod(0o755)
+        temporary = self.work / "tmp"
+        temporary.mkdir()
+        self.env = {
+            key: value for key, value in os.environ.items()
+            if not key.startswith(("UBS_", "DOTNET_", "XDG_")) and key != "SOURCE_PROJECT_DIR"
+        }
+        self.env.update(
+            PATH=f"{self.bin}:/usr/bin:/bin", NO_COLOR="1", CI="1",
+            PYTHONDONTWRITEBYTECODE="1", TMPDIR=str(temporary),
+            UBS_DOTNET_TEST_CONFIG=str(self.config), UBS_DOTNET_TEST_CALLS=str(self.calls),
+            UBS_CACHE_DIR=str(self.work / "cache"), UBS_NO_CACHE="0",
+            UBS_NO_AUTO_UPDATE="1", UBS_TEST_FORCE_NO_AST_GREP="1", UBS_KEEP_TEMP="0")
+        self.runs = 0
+
+    def report(self, packages=(), *, manifest=None, problems=()):
+        return DotnetPackageResults.report([{
+            "path": str(manifest or self.manifest),
+            "frameworks": [{"framework": "net8.0", "topLevelPackages": list(packages)}],
+        }], problems=list(problems))
+
+    def module(self, report, *, code=0, fmt="json", extra=(), env=None, meta=False):
+        self.config.write_text(json.dumps({
+            "stdout": report if isinstance(report, str) else json.dumps(report), "exit": code,
+        }))
+        self.runs += 1
+        artifact = self.work / f"run-{self.runs}-{fmt}"
+        summary = artifact.with_suffix(".summary.json")
+        records = artifact.with_suffix(".findings.jsonl")
+        cache = artifact.with_suffix(".cache.json")
+        if meta:
+            command = [
+                "bash", str(ROOT / "ubs"), str(self.project), "--only=csharp", "--ci",
+                f"--format={fmt}", f"--report-json={summary}",
+                f"--module-dir={ROOT / 'modules'}", *extra,
+            ]
+        else:
+            command = [
+                "bash", str(ROOT / "modules/ubs-csharp.sh"), f"--format={fmt}", "--ci",
+                f"--summary-json={summary}", f"--report-json={records}",
+                f"--files-from={self.files}", "--only=11,14,18", *extra, str(self.project),
+            ]
+        proc = subprocess.run(
+            command, cwd=self.work,
+            env={**self.env, "UBS_CACHE_FILE": str(cache), **(env or {})},
+            capture_output=True, text=True, timeout=60, check=False)
+        artifact.with_suffix(".stdout").write_text(proc.stdout)
+        artifact.with_suffix(".stderr").write_text(proc.stderr)
+        self.assertTrue(summary.is_file(), proc.stdout + proc.stderr)
+        doc = json.loads(summary.read_text())
+        if not meta:
+            self.assertTrue(records.is_file(), proc.stdout + proc.stderr)
+            self.assertEqual(doc["findings"],
+                             [json.loads(line) for line in records.read_text().splitlines()])
+        counts = doc["totals"] if meta else doc
+        for severity in ("critical", "warning", "info"):
+            self.assertEqual(counts[severity],
+                             sum(row["severity"] == severity for row in doc["findings"]), doc)
+        return proc, doc, json.loads(cache.read_text()) if cache.is_file() else {}
+
+    @staticmethod
+    def dependency_rows(doc):
+        return [row for row in doc["findings"]
+                if row.get("rule", row.get("rule_id", "")).startswith(
+                    "csharp.nuget.vulnerable-package.")]
+
+    def assert_native_finding(self, doc):
+        rows = [row for row in doc["findings"]
+                if row.get("rule", row.get("rule_id")) == "cs.pattern.console-write"]
+        self.assertEqual(len(rows), 1, doc)
+        self.assertEqual(rows[0]["line"], 2)
+
+    def test_clean_findings_and_partial_reports_agree_across_public_formats(self):
+        packages = [
+            DotnetPackageResults.package(),
+            DotnetPackageResults.package("Fixture.Other", "Moderate", "advisory-b"),
+        ]
+        for findings, code, status, expected_exit in (
+            ([], 0, "ok", 0), (packages, 0, "ok", 1), (packages, 70, "partial", 2),
+        ):
+            for fmt in ("text", "json", "sarif"):
+                with self.subTest(count=len(findings), code=code, fmt=fmt):
+                    proc, doc, _cache = self.module(self.report(findings), code=code, fmt=fmt)
+                    self.assertEqual(proc.returncode, expected_exit, proc.stdout + proc.stderr)
+                    self.assertEqual(doc["status"], status, doc)
+                    self.assertEqual(len(self.dependency_rows(doc)), len(findings))
+                    self.assert_native_finding(doc)
+                    outcome, = doc["extras"]["external_tools"]
+                    self.assertEqual((outcome["tool"], outcome["status"], outcome["scope"]),
+                                     ("dotnet list package", status, "project"))
+                    if fmt == "json":
+                        self.assertEqual(json.loads(proc.stdout)["findings"], doc["findings"])
+                    elif fmt == "sarif":
+                        run = json.loads(proc.stdout)["runs"][0]
+                        invocations = run.get("invocations", [])
+                        if status == "partial":
+                            self.assertTrue(invocations)
+                            self.assertFalse(invocations[0]["executionSuccessful"])
+                        else:
+                            self.assertFalse(any(inv.get("executionSuccessful") is False
+                                                 for inv in invocations))
+                        rows = [row for row in run["results"]
+                                if row["ruleId"].startswith("csharp.nuget.vulnerable-package.")]
+                        self.assertEqual(len(rows), len(findings))
+                    else:
+                        self.assertIn("[14] Dependency Hygiene (NuGet)", proc.stdout)
+                        self.assertNotIn("dotnet list package skipped", proc.stdout)
+                        if findings:
+                            self.assertIn("Fixture.Direct", proc.stdout)
+                            self.assertIn("Fixture.Other", proc.stdout)
+                    if status == "partial":
+                        self.assertEqual(doc["module_error"], "ANALYZER_ERROR")
+
+    def test_external_results_refresh_across_native_cache_hits_and_recovery(self):
+        original = self.source.read_bytes()
+        vulnerable = [DotnetPackageResults.package()]
+        for index, (packages, code, status, exit_code) in enumerate((
+            ([], 0, "ok", 0), (vulnerable, 0, "ok", 1),
+            (vulnerable, 70, "partial", 2), ([], 0, "ok", 0),
+        )):
+            with self.subTest(index=index):
+                proc, doc, cache = self.module(self.report(packages), code=code)
+                self.assertEqual(proc.returncode, exit_code, proc.stdout + proc.stderr)
+                self.assertEqual(doc["status"], status)
+                self.assertEqual(len(self.dependency_rows(doc)), len(packages))
+                self.assertEqual(doc["extras"]["external_tools"][0]["status"], status)
+                self.assert_native_finding(doc)
+                self.assertEqual(self.source.read_bytes(), original)
+                if index:
+                    self.assertGreater(cache["hits"], 0, cache)
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        self.assertEqual(len(calls), 8)
+        self.assertEqual(sum(call["argv"] == ["--version"] for call in calls), 4)
+        self.assertTrue(all(call["cwd"] == str(self.project) for call in calls))
+
+    def test_disabled_dependency_flags_never_launch_dotnet(self):
+        for extra in (("--no-dotnet",), ("--no-deps",), ("--skip=14",), ("--only=11,18",)):
+            with self.subTest(extra=extra):
+                proc, doc, _cache = self.module(self.report(), extra=extra)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(doc["status"], "ok")
+                self.assertEqual(doc.get("extras", {}).get("external_tools", []), [])
+                self.assert_native_finding(doc)
+                self.assertFalse(self.calls.exists())
+
+    def test_both_explicit_target_forms_preserve_a_path_with_spaces(self):
+        chosen = self.project / "Nested Folder/Chosen Project.csproj"
+        chosen.parent.mkdir()
+        chosen.write_text(self.manifest.read_text())
+        for extra in ((f"--dotnet-target={chosen}",), ("--dotnet-target", str(chosen))):
+            with self.subTest(extra=extra):
+                proc, doc, _cache = self.module(self.report(manifest=chosen), extra=extra)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(doc["extras"]["external_tools"][0]["status"], "ok")
+                call = json.loads(self.calls.read_text().splitlines()[-1])
+                self.assertEqual(call["argv"].count(str(chosen)), 1)
+                self.assertNotIn(str(self.manifest), call["argv"])
+
+    def test_display_project_label_does_not_change_the_audit_root(self):
+        display = self.work / "original-checkout"
+        display.mkdir()
+        (display / "Other.csproj").write_text(self.manifest.read_text())
+        self.config.write_text(json.dumps({
+            "stdout": json.dumps(self.report([DotnetPackageResults.package()])),
+        }))
+        sink = self.work / "helper.findings.jsonl"
+        status = self.work / "helper.status.json"
+        text = self.work / "helper.txt"
+        skip = ",".join(str(n) for n in range(1, 25) if n not in (11, 14, 18))
+        proc = subprocess.run([
+            sys.executable, "-m", "ubs_core.csharp_scan",
+            "--files-from", str(self.files), "--sink", str(sink),
+            "--status-out", str(status), "--text-out", str(text),
+            "--project-dir", str(self.project), "--project", str(display),
+            "--skip", skip, "--ci",
+        ], cwd=self.work, env={**self.env, "PYTHONPATH": str(ROOT / "modules/helpers")},
+            capture_output=True, text=True, timeout=60, check=False)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn(str(display), text.read_text().splitlines()[0])
+        producer = json.loads(status.read_text())
+        self.assertEqual(producer["status"], "ok")
+        self.assertEqual(producer["external_tools"][0]["status"], "ok")
+        doc = {"findings": [json.loads(line) for line in sink.read_text().splitlines()]}
+        self.assertEqual(self.dependency_rows(doc)[0]["path"], str(self.manifest))
+        self.assert_native_finding(doc)
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        self.assertTrue(all(call["cwd"] == str(self.project) for call in calls))
+
+    @unittest.skipUnless(shutil.which("jq"), "meta-runner aggregation requires jq")
+    def test_meta_runner_preserves_dependency_identity_and_target_in_all_formats(self):
+        chosen = self.project / "Nested Folder/Chosen Project.csproj"
+        chosen.parent.mkdir()
+        chosen.write_text(self.manifest.read_text())
+        packages = [
+            DotnetPackageResults.package(),
+            DotnetPackageResults.package("Fixture.Other", "High", "advisory-b"),
+        ]
+        for fmt in ("text", "json", "sarif"):
+            with self.subTest(fmt=fmt):
+                extra = (("--dotnet-target", str(chosen)) if fmt == "json"
+                         else (f"--dotnet-target={chosen}",))
+                proc, doc, _cache = self.module(
+                    self.report(packages, manifest=chosen), fmt=fmt, meta=True, extra=extra)
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertEqual(doc["status"], "ok", doc)
+                rows = self.dependency_rows(doc)
+                self.assertEqual(len(rows), 2)
+                self.assertEqual(len({row["fingerprint"] for row in rows}), 2)
+                scanner = next(row for row in doc["scanners"] if row["language"] == "csharp")
+                self.assertEqual(scanner["extras"]["external_tools"][0]["status"], "ok")
+                self.assert_native_finding(doc)
+                if fmt == "sarif":
+                    results = [row for run in json.loads(proc.stdout)["runs"]
+                               for row in run["results"]
+                               if row["ruleId"].startswith("csharp.nuget.vulnerable-package.")]
+                    self.assertEqual(len(results), 2)
+                elif fmt == "json":
+                    self.assertEqual(len(self.dependency_rows(json.loads(proc.stdout))), 2)
+                else:
+                    self.assertIn("Fixture.Direct", proc.stdout)
+                    self.assertIn("Fixture.Other", proc.stdout)
+
+
+class CsharpNugetExecutionStatus(unittest.TestCase):
+    def setUp(self):
+        artifacts = ROOT / "test-suite/artifacts"
+        artifacts.mkdir(exist_ok=True)
+        self.root = Path(tempfile.mkdtemp(prefix="csharp-status-", dir=artifacts))
+        self.status = self.root / "execution.json"
+        self.outcomes = [{
+            "tool": "dotnet list package", "scope": "project", "status": "ok",
+        }]
+
+    def read(self, document, code):
+        self.status.write_text(json.dumps(document), encoding="utf-8")
+        return csharp_scan.read_execution_status(str(self.status), code)
+
+    def test_complete_status_transports_fresh_outcomes_but_no_empty_metadata(self):
+        for code in (0, 1):
+            with self.subTest(code=code):
+                result = self.read({
+                    "status": "ok", "exit_code": code,
+                    "external_tools": self.outcomes,
+                }, code)
+                self.assertEqual(result["extras"]["external_tools"], self.outcomes)
+                self.assertEqual(self.read({"status": "ok", "exit_code": code}, code), {})
+                self.assertEqual(self.read({
+                    "status": "ok", "exit_code": code, "external_tools": [],
+                }, code), {})
+
+    def test_stale_and_invalid_success_status_cannot_transport_outcomes(self):
+        for changes in (
+            {"exit_code": 1}, {"exit_code": True}, {"status": "partial"},
+            {"external_tools": [{"tool": "dotnet list package", "status": "invalid"}]},
+        ):
+            with self.subTest(changes=changes):
+                document = {
+                    "status": "ok", "exit_code": 0,
+                    "external_tools": self.outcomes, **changes,
+                }
+                self.assertEqual(self.read(document, 0), {})
+
+    def test_optional_tool_failure_preserves_infrastructure_vs_semantic_status(self):
+        for errors, semantic, module_error in (
+            (["bounded semantic scan"], ["bounded semantic scan"], "ANALYSIS_INCOMPLETE"),
+            (["bounded semantic scan", "dotnet list package failed"],
+             ["bounded semantic scan"], "ANALYZER_ERROR"),
+        ):
+            with self.subTest(module_error=module_error):
+                document = csharp_scan.execution_status(2, errors, semantic)
+                document["external_tools"] = self.outcomes
+                result = self.read(document, 2)
+                self.assertEqual(result["module_error"], module_error)
+                self.assertEqual(result["extras"]["external_tools"], self.outcomes)
 
 
 if __name__ == "__main__":

@@ -14,7 +14,9 @@ ONE `python3 -m ubs_core.csharp_scan` process (js/py/go/java/ruby semantics):
 5. the consolidated ast-grep pack (csharp_rules.generate → csharp_ast.scan_all,
    one `scan -c` per 400-path batch) — legacy cat 17; the cat-20 lock/await
    heuristic stays suppressed exactly when the pack ran (legacy
-   AST_GREP_STATUS used/clean).
+   AST_GREP_STATUS used/clean);
+6. optional NuGet vulnerability reports — category 14, collected fresh outside
+   the native source cache and normalized into the same findings sink.
 
 All layers append to ONE NDJSON findings sink (K2 schema), the totals are
 recounted from the sink, and a legacy-flavored text report is rendered.
@@ -33,6 +35,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 from ubs_core.io import iter_ndjson_lines, read_ndjson
 from ubs_core.suppression import SourceSuppressions
+from ubs_core.external_tools import scan_dotnet_packages
 
 MARKER = "ubs:ignore"
 
@@ -86,6 +89,7 @@ _RULE_CHECKS = {
     "csharp.taint.request_traversal": (8, 371, "Request-derived path reaches file read/write/serve sink ({n}) - validate with Path.GetFullPath containment or Path.GetFileName before file access", "report"),
     "csharp.taint.open_redirect": (8, 372, "Unvalidated redirect from request data ({n}) - validate with Url.IsLocalUrl/LocalRedirect or explicit redirect host allow-list checks", "report"),
     "cs.security.sql-injection": (8, 351, "Request-derived SQL reaches Dapper execution ({n}) - keep SQL text static and pass request values through parameters", "report"),
+    "csharp.nuget.vulnerable-package": (14, 550, "NuGet package vulnerabilities ({n})", "tsv"),
     "csharp.lifecycle": (19, 710, "Potential resource lifecycle leaks (helper): {n}", "tsv"),
     # detector ports (cat-8 heredocs)
     "csharp.security.archive-extraction": (8, 370, "Archive extraction path traversal risk ({n}) - validate archive entry paths stay under destination", "report"),
@@ -589,37 +593,54 @@ def read_execution_status(path: str, scan_exit: int) -> dict:
 
     The shell bridge supplies an invocation-private path. Missing, truncated,
     inconsistent or stale status cannot relabel a crash as a semantic limit.
+    Optional-tool outcomes are invocation-local, including on complete scans.
     """
-    if scan_exit in (0, 1):
-        return {}
+    failed = scan_exit not in (0, 1)
     fallback = {
         "status": "partial", "error": "environment", "reason": "module-failed",
         "module_error": "ANALYZER_ERROR",
         "message": "C# analysis layer failed; see this module's stderr",
-    }
+    } if failed else {}
     try:
         with open(path, encoding="utf-8") as stream:
             result = json.load(stream)
     except (OSError, ValueError):
         return fallback
-    if not isinstance(result, dict) or scan_exit != 2:
+    if (not isinstance(result, dict)
+            or type(result.get("exit_code")) is not int
+            or result["exit_code"] != scan_exit):
         return fallback
-    identity = {
-        "ANALYSIS_INCOMPLETE": ("analysis", "analysis-incomplete"),
-        "ANALYZER_ERROR": ("environment", "module-failed"),
-    }
-    code = result.get("module_error")
-    expected = identity.get(code) if isinstance(code, str) else None
-    errors = result.get("errors")
-    if (expected is None or result.get("status") != "partial"
-            or type(result.get("exit_code")) is not int or result["exit_code"] != scan_exit
-            or (result.get("error"), result.get("reason")) != expected
-            or not isinstance(result.get("message"), str)
-            or not isinstance(errors, list) or not errors
-            or not all(isinstance(error, str) for error in errors)):
-        return fallback
-    return {key: result[key] for key in
-            ("status", "error", "reason", "module_error", "message", "errors")}
+    if not failed:
+        if result.get("status") != "ok":
+            return fallback
+        selected = {}
+    else:
+        if scan_exit != 2:
+            return fallback
+        identity = {
+            "ANALYSIS_INCOMPLETE": ("analysis", "analysis-incomplete"),
+            "ANALYZER_ERROR": ("environment", "module-failed"),
+        }
+        code = result.get("module_error")
+        expected = identity.get(code) if isinstance(code, str) else None
+        errors = result.get("errors")
+        if (expected is None or result.get("status") != "partial"
+                or (result.get("error"), result.get("reason")) != expected
+                or not isinstance(result.get("message"), str)
+                or not isinstance(errors, list) or not errors
+                or not all(isinstance(error, str) for error in errors)):
+            return fallback
+        selected = {key: result[key] for key in
+                    ("status", "error", "reason", "module_error", "message", "errors")}
+    outcomes = result.get("external_tools")
+    if (isinstance(outcomes, list) and outcomes
+            and all(isinstance(row, dict)
+                    and isinstance(row.get("tool"), str) and row["tool"].strip()
+                    and row.get("status") in ("ok", "partial", "skipped")
+                    and (failed or row["status"] != "partial")
+                    for row in outcomes)):
+        selected["extras"] = {"external_tools": outcomes}
+    return selected
 
 
 def main(argv: list | None = None) -> int:
@@ -628,6 +649,11 @@ def main(argv: list | None = None) -> int:
     parser.add_argument("--sink", required=True, help="NDJSON findings sink path")
     parser.add_argument("--status-out", default="", help="write structured execution/coverage status")
     parser.add_argument("--project-dir", default="", help="project path (file or dir); base for relative sink paths")
+    parser.add_argument("--no-dotnet", action="store_true", help="disable optional .NET tools")
+    parser.add_argument("--no-deps", action="store_true", help="disable NuGet vulnerability inspection")
+    parser.add_argument("--dotnet-target", default="", help="explicit project or solution for dependency inspection")
+    parser.add_argument("--external-timeout", type=float, default=120.0,
+                        help="total seconds allowed for the optional dependency analyzer")
     parser.add_argument("--skip", default="", help="comma-separated category numbers to skip")
     parser.add_argument("--ast-rule-dir", default="", help="consolidated ast-grep rule dir (sgconfig-csharp.yml + manifest.json)")
     parser.add_argument("--text-out", default="", help="write the record-backed text report here")
@@ -786,6 +812,7 @@ def main(argv: list | None = None) -> int:
     # its warning when an await in a different selected file changes.
     disabled_gates = {p.rule_id for p in patterns if p.gate_regex is not None
                       and not any(p.gate_regex.search(text) for text in texts.values())}
+    tool_outcomes: list[dict] = []
     with open(args.sink, "w", encoding="utf-8") as sink_file:
         for f in files:
             recs = cached_findings.get(f)
@@ -801,6 +828,26 @@ def main(argv: list | None = None) -> int:
                     sink_file.write(json.dumps(r, ensure_ascii=False) + "\n")
         for r in inventory_records:
             sink_file.write(json.dumps(r, ensure_ascii=False) + "\n")
+        # Dependency state, advisory feeds and SDK availability can change
+        # without a source edit. Never put these reports in the native cache.
+        if 14 not in skip and not args.no_dotnet and not args.no_deps:
+            tool_outcomes = scan_dotnet_packages(
+                files, sink_file, args.project_dir, args.dotnet_target,
+                args.external_timeout, scan_errors,
+            )
+
+    metrics_dir = os.environ.get("UBS_METRICS_DIR")
+    if metrics_dir:
+        # The runner reconstructs text summaries from rendered counters.
+        # Its invocation-private metrics channel preserves fresh tool outcomes
+        # without parsing human-readable diagnostic messages.
+        try:
+            Path(metrics_dir, "external-tools.json").write_text(
+                json.dumps({"external_tools": tool_outcomes}, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            scan_errors.append(f"Could not deliver .NET analyzer outcomes: {exc}")
 
     cache_file = os.environ.get("UBS_CACHE_FILE") or (os.path.splitext(args.sink)[0] + ".cache")
     cache.write_stats(cache_file)
@@ -832,6 +879,7 @@ def main(argv: list | None = None) -> int:
 
     stderr_summary = {"counters": counters, "patterns": len(patterns), "ast": ast_ran,
                       "prefilter": prefilter_res.to_dict(),
+                      "external_tools": tool_outcomes,
                       **execution_status(exit_code, scan_errors, semantic_errors)}
     if scan_errors:
         # The detail belongs where the meta-runner already surfaces module

@@ -9,7 +9,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT%2BOpenAI%2FAnthropic%20Rider-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
-[![Version](https://img.shields.io/badge/version-5.5.290-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
+[![Version](https://img.shields.io/badge/version-5.5.291-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
 
 <div align="center">
 
@@ -1938,6 +1938,47 @@ cache, so dependency or configuration changes remain visible on warm scans.
 The existing `--no-mix`, `--ex-tools`, and `--ex-timeout` controls still apply.
 With `UBS_KEEP_TEMP=1`, requested external Mix analyzers report incomplete
 coverage because their own scratch cannot be retained.
+
+### C# NuGet vulnerability reports
+
+C# dependency category 14 includes direct and transitive package advisories
+from the installed .NET SDK. Findings enter the same stream as source checks,
+so text, JSON, JSONL and SARIF retain the package, resolved version, target
+framework, advisory URL and project location. Critical and high advisories
+are critical findings; moderate and low advisories are warnings. Independent
+packages, frameworks and advisories have distinct, stable finding identities.
+
+UBS selects a single solution (`.sln`) or project (`.csproj`) in the scan root.
+Use `--dotnet-target` when the root is ambiguous or the intended target lives
+elsewhere:
+
+```bash
+ubs . --only=csharp --dotnet-target=src/Application.sln --format=json
+```
+
+The selected SDK must support JSON package reports (.NET SDK 7.0.200 or newer).
+UBS runs both SDK discovery and the package query beside the selected target
+so they use the same `global.json`. The adapter never requests a restore or
+build; on .NET 10 and newer it explicitly passes `--no-restore`. Restore the
+project separately before scanning. A single-source scan does not search
+ancestor directories for a project. XML `.slnx` solutions are currently
+unsupported; select a `.csproj` or conventional `.sln` explicitly.
+
+The C# summary's `extras.external_tools` records the selected target, SDK,
+project count and tool status. Missing SDKs and roots without a target are
+reported as skipped. Ambiguous targets, missing project coverage, failed
+commands, advisory-service errors, malformed reports and timeouts make the
+scan incomplete (exit 2), preserving valid advisories already received.
+Dependency findings have project scope and are not suppressed by comments
+in selected C# source files.
+
+The query runs on every enabled invocation, outside the native source cache.
+Use `--no-deps`, `--no-dotnet` or a category selection that excludes dependencies
+to disable it. `UBS_DOTNET_TIMEOUT` sets the total deadline in seconds
+(default 120, including SDK discovery). With `UBS_KEEP_TEMP=1`, an otherwise
+available query reports incomplete coverage because the SDK's own scratch
+cannot be retained. Formatting, builds and tests are separate from this
+dependency integration.
 
 ### Python dependency vulnerability audits
 

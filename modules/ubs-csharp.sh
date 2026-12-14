@@ -27,7 +27,7 @@ set -Eeuo pipefail
 
 # Shared primitives (bead A1): locale export, json_escape, format contract,
 # NUL-safe file listing. Shipped and checksum-verified next to the modules.
-UBS_LIB_CHECKSUM="f9c8a6e5499965b9fce04626da9677d29b8a8fb184e0ce64450d8ef76687f4a1"
+UBS_LIB_CHECKSUM="bd67b43886868b4938310884b9786c21af936ed524099c3c61f67ca4db7c98ec"
 UBS_MODULE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -n "${UBS_VERIFIED_ASSET_DIR:-}" ]]; then
   if [[ -f "${UBS_VERIFIED_ASSET_DIR}/lib/ubs-common.sh" ]]; then
@@ -369,7 +369,7 @@ Options:
   --no-test                    Skip dotnet test
   --no-format                  Skip dotnet format
   --no-deps                    Skip dotnet list package
-  --dotnet-target=PATH         Build/test/list packages against this .sln/.csproj
+  --dotnet-target=PATH         Inspect NuGet dependencies for this project/solution
 
   --fail-on-warning            Non-zero if any warnings are found
   --fail-critical=N            Non-zero if critical findings >= N
@@ -412,6 +412,9 @@ parse_args() {
       --no-format) NO_DOTNET_FORMAT=1; shift;;
       --no-deps) NO_DOTNET_DEPS=1; shift;;
       --dotnet-target=*) DOTNET_TARGET="${1#*=}"; shift;;
+      --dotnet-target)
+        [[ $# -ge 2 && -n "$2" ]] || die "--dotnet-target requires a project or solution path"
+        DOTNET_TARGET="$2"; shift 2;;
 
       --fail-on-warning) FAIL_ON_WARNING=1; shift;;
       --fail-critical=*) FAIL_CRITICAL_N="${1#*=}"; shift;;
@@ -560,8 +563,7 @@ doc = {
     "exit_code": exit_code,
     "findings": records,
 }
-if scan_exit not in (0, 1):
-    doc.update(read_execution_status(status_file, scan_exit))
+doc.update(read_execution_status(status_file, scan_exit))
 if summary_json:
     try:
         with open(summary_json, "w", encoding="utf-8") as fh:
@@ -623,10 +625,26 @@ if as_text:
                 emit("dotnet format skipped (--no-dotnet/--no-format).")
             elif has_dotnet != "1":
                 emit("dotnet not found.")
+            else:
+                emit("dotnet format is not integrated with contract-v2 scanning.")
         elif num == 13:
-            emit("dotnet build/test skipped (--no-dotnet or dotnet missing).")
+            if no_dotnet == "1" or has_dotnet != "1":
+                emit("dotnet build/test skipped (--no-dotnet or dotnet missing).")
+            else:
+                emit("dotnet build/test are not integrated with contract-v2 scanning.")
         elif num == 14:
-            emit("dotnet list package skipped (--no-dotnet/--no-deps or dotnet missing).")
+            outcomes = [row for row in doc.get("extras", {}).get("external_tools", [])
+                        if row.get("tool") == "dotnet list package"]
+            if not outcomes:
+                emit("dotnet list package was not requested or did not reach a completed tool outcome.")
+            for outcome in outcomes:
+                state = outcome["status"]
+                if state == "skipped":
+                    emit("dotnet list package skipped: " + str(outcome.get("reason", "unavailable")))
+                elif state == "partial":
+                    emit("dotnet list package is incomplete; see the analysis diagnostics.")
+                else:
+                    emit("dotnet list package completed; dependency findings are included above.")
         elif num == 17 and not ast_ran:
             emit("ast-grep not available (install ast-grep, or ensure 'sg' is ast-grep).")
         elif num == 20 and ast_ran:
@@ -722,6 +740,10 @@ generate(Path(os.environ["UBS_CONTRACT_V2_CSHARP_AST_DIR"]), Path(user) if user 
   fi
   local -a scan_args=(--files-from "$list_file" --sink "$sink" --status-out "$status_file" --project-dir "$PROJECT_DIR" \
     --project "${SOURCE_PROJECT_DIR:-$PROJECT_DIR}" --version "$VERSION" --detail-limit "$DETAIL_LIMIT")
+  scan_args+=(--external-timeout "${UBS_DOTNET_TIMEOUT:-120}")
+  [[ "$NO_DOTNET" -eq 1 ]] && scan_args+=(--no-dotnet)
+  [[ "$NO_DOTNET_DEPS" -eq 1 ]] && scan_args+=(--no-deps)
+  [[ -n "$DOTNET_TARGET" ]] && scan_args+=(--dotnet-target "$DOTNET_TARGET")
   [[ -n "$v2_skip" ]] && scan_args+=(--skip "$v2_skip")
   [[ -n "$ast_rule_dir" ]] && scan_args+=(--ast-rule-dir "$ast_rule_dir")
   [[ "$CI_MODE" -eq 1 ]] && scan_args+=(--ci)

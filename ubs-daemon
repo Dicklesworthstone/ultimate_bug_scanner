@@ -282,6 +282,14 @@ def external_report_tools(paths: list[Path], format_: str) -> tuple[str, ...]:
     ruby_names = {'Gemfile', 'Gemfile.lock', 'Rakefile', 'Guardfile', 'Vagrantfile', 'Capfile'}
     if any(path.suffix.lower() in ruby_extensions or path.name in ruby_names for path in paths):
         tools = RUBY_OPTIONAL_TOOLS
+    csharp_extensions = {'.cs', '.csx', '.cshtml', '.razor', '.csproj', '.fsproj', '.sln', '.slnx'}
+    csharp_names = {'directory.build.props', 'directory.build.targets', 'directory.packages.props',
+                    'global.json', 'nuget.config', 'packages.lock.json'}
+    if any(path.suffix.lower() in csharp_extensions or path.name.lower() in csharp_names
+           for path in paths):
+        # NuGet advisory feeds and SDK state are not source content. Observe
+        # an absent SDK, but never replay its live reports when it is present.
+        tools += ('dotnet',)
     swift_extensions = {'.swift', '.mm', '.m', '.metal', '.plist', '.xib', '.storyboard', '.xcconfig'}
     if format_ == 'text' and any(
             path.suffix.lower() in swift_extensions or path.name in {'Podfile', '.swiftlint.yml'}

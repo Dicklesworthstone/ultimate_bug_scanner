@@ -2522,3 +2522,429 @@ def scan_elixir_tools(files: Sequence[Path], sink: TextIO, project_dir: str,
                     errors.append(f"{tool}: finding exit without diagnostics")
         outcomes.append({"tool": tool, "status": "partial" if len(errors) != before else "ok"})
     return outcomes
+
+
+# NuGet audits remain outside the native source cache. The SDK resolves
+# dependency identities; this adapter never restores or builds a project.
+_DOTNET_PACKAGE_TOOL = "dotnet list package"
+_DOTNET_MANAGED_PROJECTS = {".csproj", ".fsproj", ".vbproj"}
+
+
+def _dotnet_project_members(target: Path) -> set[Path]:
+    """Read the explicit project scope without evaluating build targets."""
+    if target.suffix.lower() == ".csproj":
+        return {target.resolve()}
+    if target.suffix.lower() != ".sln":
+        raise ValueError("expected a .csproj or .sln target; .slnx is not yet supported")
+    with target.open(encoding="utf-8-sig") as stream:
+        source = stream.read(OUTPUT_RECORD_LIMIT + 1)
+    if len(source) > OUTPUT_RECORD_LIMIT:
+        raise ValueError("solution exceeds the project-discovery input limit")
+    if not source.lstrip().startswith(
+        "Microsoft Visual Studio Solution File, Format Version "
+    ):
+        raise ValueError("unrecognized solution header")
+    projects: set[Path] = set()
+    pattern = re.compile(
+        r'^\s*Project\("([^"]+)"\)\s*=\s*"[^"]*",\s*"([^"]+)",\s*"[^"]*"\s*$'
+    )
+    folders = {
+        "{2150e333-8fdc-42a3-9474-1a3956d46de8}",
+        "{66a26720-8fb5-11d2-aa7e-00c04f688dde}",
+    }
+    for line in source.splitlines():
+        if not re.match(r"\s*Project\s*\(", line):
+            continue
+        match = pattern.fullmatch(line)
+        if match is None:
+            raise ValueError("unsupported solution project declaration")
+        if match[1].casefold() in folders:
+            continue
+        project = Path(match[2].replace("\\", os.sep))
+        if project.suffix.lower() not in _DOTNET_MANAGED_PROJECTS:
+            raise ValueError("solution contains an unsupported project type")
+        project = (
+            project if project.is_absolute() else target.parent / project
+        ).resolve()
+        if not project.is_file():
+            raise ValueError(f"solution project is unavailable: {project}")
+        projects.add(project)
+    if not projects:
+        raise ValueError("solution contains no supported managed projects")
+    return projects
+
+
+class _DotnetPackageReport:
+    def __init__(
+        self, projects: Sequence[Path], root: Path, sink: TextIO, errors: list[str],
+    ) -> None:
+        self.expected = {path.resolve() for path in projects}
+        self.root, self.sink = root, sink
+        self.problems = _ReportErrors(errors, _DOTNET_PACKAGE_TOOL)
+        self.seen_projects: set[Path] = set()
+        self.seen_frameworks: set[tuple[Path, str]] = set()
+        self.seen_findings: dict[tuple, tuple[str, str]] = {}
+        self.counts = {"projects": 0, "packages": 0, "vulnerabilities": 0}
+
+    def problem_rows(self, reader: _JSONReportReader) -> None:
+        if reader.token() != b"[":
+            reader.skip_value()
+            self.problems.append("dotnet list package: malformed problems array")
+            return
+        for _ in reader.elements():
+            row = reader.value()
+            try:
+                level = _text(row["level"]).lower()
+                message = _text(row["text"])
+                if level not in {
+                    "error", "warning", "information", "minimal", "verbose", "debug"
+                }:
+                    raise ValueError("unknown log level")
+                # Older SDKs emit this cosmetic warning for implicit packages.
+                cosmetic = (
+                    level == "warning"
+                    and message.strip() == "(A) : Auto-referenced package."
+                )
+                if (
+                    level in {"error", "warning"} and not cosmetic
+                ) or re.search(r"\bNU190[05]\b", message):
+                    self.problems.append(
+                        f"dotnet list package: {level}: {message}"
+                    )
+            except (KeyError, TypeError, ValueError):
+                self.problems.append("dotnet list package: malformed problem record")
+
+    def named_arrays(self, reader, name_key, array_keys, identify, consume) -> None:
+        """Stream child arrays, replaying them if their identity comes later."""
+        if reader.token() != b"{":
+            reader.skip_value()
+            self.problems.append(f"dotnet list package: expected object with {name_key}")
+            return
+        identity = None
+        seen: set[str] = set()
+        deferred = {}
+
+        def children(key):
+            if reader.token() != b"[":
+                reader.skip_value()
+                self.problems.append(f"dotnet list package: malformed {key} array")
+                return
+            for _ in reader.elements():
+                if identity is None:
+                    reader.skip_value()
+                else:
+                    consume(identity, key, reader)
+
+        for key in reader.members():
+            if key not in {name_key, *array_keys, "problems"}:
+                reader.skip_value()
+                continue
+            if key in seen:
+                raise reader.error(f"duplicate dotnet report field {key!r}")
+            seen.add(key)
+            if key == "problems":
+                self.problem_rows(reader)
+            elif key == name_key:
+                value = reader.value()
+                try:
+                    identity = identify(_text(value))
+                except (ValueError, TypeError, OSError, RuntimeError) as exc:
+                    self.problems.append(f"dotnet list package: invalid {name_key}: {exc}")
+                for field, checkpoint in deferred.items():
+                    resume = reader.checkpoint()
+                    try:
+                        reader.restore(checkpoint)
+                        children(field)
+                    finally:
+                        reader.restore(resume)
+                deferred.clear()
+            elif identity is not None or name_key in seen:
+                children(key)
+            else:
+                # A checkpoint retains a bounded chunk, not the whole array.
+                deferred[key] = reader.checkpoint()
+                reader.skip_value()
+        if name_key not in seen:
+            self.problems.append(f"dotnet list package: missing {name_key}")
+        # Schema 1 omits frameworks/package arrays when no matches exist.
+
+    def package(self, project: Path, framework: str, kind: str, row) -> None:
+        try:
+            name = _text(row["id"])
+            version = _text(row["resolvedVersion"])
+            if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) is None:
+                raise ValueError("invalid NuGet package ID")
+            vulnerabilities = _array(row, "vulnerabilities")
+        except (KeyError, TypeError, ValueError):
+            self.problems.append("dotnet list package: malformed vulnerable package")
+            return
+        self.counts["packages"] += 1
+        for advisory in vulnerabilities:
+            try:
+                level = _text(advisory["severity"]).lower()
+                severity = {
+                    "critical": "critical", "high": "critical",
+                    "moderate": "warning", "low": "warning",
+                }[level]
+                url = _text(advisory["advisoryurl"])
+                from urllib.parse import urlsplit
+                parsed = urlsplit(url)
+                if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                    raise ValueError("invalid advisory URL")
+            except (KeyError, TypeError, ValueError):
+                self.problems.append(f"dotnet list package: malformed advisory for {name}")
+                continue
+            key = (project, framework, name.casefold(), version, url)
+            detail = (level, kind)
+            if key in self.seen_findings:
+                if self.seen_findings[key] != detail:
+                    self.problems.append("dotnet list package: contradictory duplicate advisory")
+                continue
+            self.seen_findings[key] = detail
+            # Distinct package/version/framework/advisory identities need
+            # distinct rules because all records share the manifest's line 1.
+            import hashlib
+            identity = json.dumps(
+                [name.casefold(), version, framework, url],
+                ensure_ascii=False, separators=(",", ":"),
+            ).encode("utf-8")
+            rule = "csharp.nuget.vulnerable-package." + hashlib.sha256(identity).hexdigest()
+            self.sink.write(json.dumps({
+                "rule": rule, "category_id": "csharp.dependencies",
+                "path": str(project), "line": 1, "col": 1,
+                "severity": severity, "suppressed": False,
+                "message": (
+                    f"NuGet {name} {version} ({framework}): "
+                    f"{level} vulnerability; {url}"
+                ),
+                "extras": {
+                    "tool": _DOTNET_PACKAGE_TOOL, "scope": "project",
+                    "package": name, "version": version, "framework": framework,
+                    "dependency_type": "direct" if kind == "topLevelPackages" else "transitive",
+                    "advisory_severity": level, "advisoryurl": url,
+                },
+            }, ensure_ascii=False) + "\n")
+            self.counts["vulnerabilities"] += 1
+
+    def framework(self, project: Path, reader) -> None:
+        def identify(name):
+            identity = (project, name)
+            if identity in self.seen_frameworks:
+                self.problems.append("dotnet list package: duplicate project framework")
+            self.seen_frameworks.add(identity)
+            return name
+
+        def consume(name, kind, source):
+            self.package(project, name, kind, source.value())
+
+        self.named_arrays(
+            reader, "framework", {"topLevelPackages", "transitivePackages"},
+            identify, consume,
+        )
+
+    def project(self, reader) -> None:
+        def identify(name):
+            path = Path(name)
+            path = (path if path.is_absolute() else self.root / path).resolve()
+            if path not in self.expected:
+                raise ValueError(f"project is outside the selected target: {path}")
+            if path in self.seen_projects:
+                self.problems.append("dotnet list package: duplicate project")
+            else:
+                self.seen_projects.add(path)
+                self.counts["projects"] += 1
+            return path
+
+        def consume(path, _kind, source):
+            self.framework(path, source)
+
+        self.named_arrays(reader, "path", {"frameworks"}, identify, consume)
+
+    def parse(self, output: str | BinaryIO) -> dict[str, int]:
+        reader = _JSONReportReader(output)
+        seen: set[str] = set()
+        try:
+            for key in reader.members():
+                if key not in {"version", "parameters", "sources", "projects", "problems"}:
+                    reader.skip_value()
+                    continue
+                if key in seen:
+                    raise reader.error(f"duplicate dotnet report field {key!r}")
+                seen.add(key)
+                if key == "version":
+                    version = reader.value()
+                    if type(version) is not int or version != 1:
+                        self.problems.append("dotnet list package: unsupported report version")
+                elif key == "parameters":
+                    parameters = reader.value()
+                    if not isinstance(parameters, str) or not {
+                        "--vulnerable", "--include-transitive"
+                    }.issubset(parameters.split()):
+                        self.problems.append("dotnet list package: incomplete audit parameters")
+                elif key == "sources":
+                    for _ in reader.elements():
+                        try:
+                            _text(reader.value())
+                        except (ValueError, TypeError):
+                            self.problems.append("dotnet list package: malformed source")
+                elif key == "problems":
+                    self.problem_rows(reader)
+                else:
+                    for _ in reader.elements():
+                        self.project(reader)
+            for field in sorted({"version", "parameters", "projects"} - seen):
+                self.problems.append(f"dotnet list package: missing {field}")
+            if reader.token():
+                raise reader.error("unexpected data after dotnet package report")
+        except (OSError, UnicodeError, ValueError, RecursionError) as exc:
+            self.problems.append(f"dotnet list package: invalid or incomplete report: {exc}")
+        for path in sorted(self.expected - self.seen_projects):
+            self.problems.append(f"dotnet list package: selected project was not reported: {path}")
+        return self.counts
+
+
+def parse_dotnet_package_report(
+    output: str | BinaryIO, projects: Sequence[Path], root: Path,
+    sink: TextIO, errors: list[str],
+) -> dict[str, int]:
+    """Normalize schema-1 NuGet advisories, preserving valid package prefixes."""
+    return _DotnetPackageReport(projects, root, sink, errors).parse(output)
+
+
+def scan_dotnet_packages(
+    files: Sequence[Path], sink: TextIO, project_dir: str,
+    target: str, timeout: float, errors: list[str],
+) -> list[dict]:
+    """Collect fresh dependency evidence without implicit restore or build."""
+    outcome = {
+        "tool": _DOTNET_PACKAGE_TOOL, "scope": "project", "status": "skipped",
+        "selected_files": len(files), "projects": 0, "packages": 0,
+        "vulnerabilities": 0,
+    }
+    before = len(errors)
+    installed = shutil.which("dotnet")
+    if not installed:
+        outcome["reason"] = "dotnet SDK is not installed"
+        return [outcome]
+    # Preserve executable resolution when a relative PATH entry was used.
+    installed = os.path.abspath(installed)
+    try:
+        project = Path(project_dir or ".").resolve()
+        root = project.parent if project.is_file() else project
+        if target:
+            candidate = Path(target)
+            candidate = (
+                candidate if candidate.is_absolute() else root / candidate
+            ).resolve()
+        elif project.is_file():
+            if project.suffix.lower() not in {".csproj", ".sln", ".slnx"}:
+                outcome["reason"] = "single-source scan has no explicit dependency target"
+                return [outcome]
+            candidate = project
+        else:
+            # Do not search ancestors or recursively guess a project.
+            entries = [
+                path for path in root.iterdir()
+                if path.suffix.lower() in {".csproj", ".sln", ".slnx"}
+            ]
+            solutions = [
+                path for path in entries
+                if path.suffix.lower() in {".sln", ".slnx"}
+            ]
+            candidates = solutions if solutions else entries
+            if not candidates:
+                outcome["reason"] = "no root project or solution; pass --dotnet-target"
+                return [outcome]
+            if len(candidates) != 1:
+                raise ValueError("ambiguous dependency target; pass --dotnet-target")
+            candidate = candidates[0].resolve()
+        if not candidate.is_file():
+            raise ValueError(f"dependency target is not a file: {candidate}")
+        if candidate.suffix.lower() not in {".csproj", ".sln"}:
+            raise ValueError("unsupported dependency target; use .csproj or .sln")
+        outcome["target"] = str(candidate)
+        expected = _dotnet_project_members(candidate)
+        if os.environ.get("UBS_KEEP_TEMP") == "1":
+            raise ValueError("UBS_KEEP_TEMP=1 cannot retain external .NET analyzer scratch")
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout must be a positive finite number")
+    except (OSError, ValueError, RuntimeError) as exc:
+        errors.append(f"dotnet list package: {exc}")
+        outcome.update(status="partial", reason=str(exc))
+        return [outcome]
+
+    deadline = time.monotonic() + timeout
+    environment = dict(
+        os.environ, NO_COLOR="1", DOTNET_NOLOGO="1",
+        DOTNET_CLI_TELEMETRY_OPTOUT="1",
+        DOTNET_SKIP_FIRST_TIME_EXPERIENCE="1",
+        DOTNET_CLI_UI_LANGUAGE="en-US",
+    )
+    # Both calls use the target directory so global.json selects the same SDK.
+    root = candidate.parent
+    version = run_command(
+        "dotnet SDK", [installed, "--version"], root,
+        max(0, deadline - time.monotonic()), errors,
+        env=environment, strict_utf8=True,
+    )
+    sdk = None
+    if version is not None:
+        match = re.fullmatch(
+            r"(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.+-]+)?",
+            version.stdout.strip(),
+        )
+        if version.returncode != 0 or match is None:
+            errors.append(
+                "dotnet list package: SDK version probe failed "
+                f"(exit {version.returncode})"
+            )
+        else:
+            sdk = tuple(int(part) for part in match.groups())
+            outcome["sdk_version"] = version.stdout.strip()
+            if sdk < (7, 0, 200):
+                errors.append(
+                    "dotnet list package: SDK 7.0.200 or newer "
+                    "is required for JSON reports"
+                )
+    if sdk is None or len(errors) != before:
+        outcome["status"] = "partial"
+        return [outcome]
+    arguments = [
+        "--vulnerable", "--include-transitive",
+        "--format", "json", "--output-version", "1",
+    ]
+    if sdk[0] >= 10:
+        command = [
+            installed, "package", "list", "--project", str(candidate),
+            *arguments, "--no-restore",
+        ]
+    else:
+        command = [installed, "list", str(candidate), "package", *arguments]
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        errors.append(
+            "dotnet list package: shared deadline exhausted "
+            "before the dependency audit"
+        )
+    else:
+        with run_command_stream(
+            _DOTNET_PACKAGE_TOOL, command, root, remaining,
+            errors, env=environment,
+        ) as output:
+            if output is not None:
+                outcome.update(parse_dotnet_package_report(
+                    output.stdout, tuple(expected), root, sink, errors
+                ))
+                outcome["exit_code"] = output.returncode
+                if output.returncode != 0:
+                    errors.append(f"dotnet list package: exited {output.returncode}")
+                if output.stderr.strip():
+                    outcome["stderr_preview"] = output.stderr[:4096]
+                    # JSON-mode diagnostics belong in the problems array.
+                    # Preserve unclassified stderr as incomplete evidence.
+                    errors.append(
+                        "dotnet list package: unexpected stderr: "
+                        + output.stderr.strip()[:400]
+                    )
+    outcome["status"] = "partial" if len(errors) != before else "ok"
+    return [outcome]

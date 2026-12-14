@@ -532,6 +532,193 @@ COROUTINE_CASES = (
         /* suspend fun f() { catch (e: CancellationException) { println(e) } } */
         '''),
 )
+BUILDER_CASES = (
+    Case("job_aliased_global_scope", '''
+        import kotlinx.coroutines.*
+        fun start() {
+            val background = GlobalScope
+            background.launch { println(42) } // expect-finding
+        }''', JOB),
+    Case("job_typed_snapshot_chain", '''
+        import kotlinx.coroutines.CoroutineScope as Scope
+        import kotlinx.coroutines.GlobalScope as Detached
+        import kotlinx.coroutines.async as submit
+        fun start() {
+            val original: Scope = Detached
+            val background = (original)
+            val result = background.submit { 42 } // expect-finding
+            println(result)
+        }''', JOB),
+    Case("job_alias_same_name_snapshot", '''
+        import kotlinx.coroutines.*
+        fun start() {
+            val GlobalScope = GlobalScope
+            GlobalScope.launch { println(42) } // expect-finding
+        }''', JOB),
+    Case("job_alias_conditional_join", '''
+        import kotlinx.coroutines.*
+        suspend fun start(wait: Boolean) {
+            val background = kotlinx.coroutines.GlobalScope
+            val job = background.launch { println(42) } // expect-finding
+            if (wait) job.join()
+        }''', JOB),
+    Case("job_alias_awaited", '''
+        import kotlinx.coroutines.*
+        suspend fun start() {
+            val background = GlobalScope
+            val result = background.async { 42 }
+            println(result.await())
+        }'''),
+    Case("job_alias_returned", '''
+        import kotlinx.coroutines.*
+        fun start(): Job {
+            val background = GlobalScope
+            return background.launch { println(42) }
+        }'''),
+    Case("job_alias_shadowed_by_scope_parameter", '''
+        import kotlinx.coroutines.*
+        fun start() {
+            val background = GlobalScope
+            fun submit(background: CoroutineScope) {
+                background.launch { println(42) }
+            }
+        }'''),
+    Case("job_alias_shadowed_by_local", '''
+        import kotlinx.coroutines.*
+        fun start(parent: CoroutineScope, active: Boolean) {
+            val background = GlobalScope
+            if (active) {
+                val background = parent
+                background.launch { println(42) }
+            }
+        }'''),
+    Case("job_alias_replaced_mutable_scope", '''
+        import kotlinx.coroutines.*
+        fun start(parent: CoroutineScope) {
+            var background: CoroutineScope = GlobalScope
+            background = parent
+            background.launch { println(42) }
+        }'''),
+    Case("job_alias_nested_property", '''
+        import kotlinx.coroutines.*
+        class Owner(val background: CoroutineScope)
+        fun start(owner: Owner?) {
+            val background = GlobalScope
+            owner?.background?.launch { println(42) }
+        }'''),
+    Case("job_lookalike_alias", '''
+        import kotlinx.coroutines.*
+        object GlobalScope { fun launch(block: () -> Unit) = block() }
+        fun start() {
+            val background = GlobalScope
+            background.launch { println(42) }
+        }'''),
+    Case("job_start_is_not_parent", '''
+        import kotlinx.coroutines.*
+        fun start() {
+            GlobalScope.launch(start = CoroutineStart.DEFAULT) { println(42) } // expect-finding
+        }''', JOB),
+    Case("job_named_start_before_dispatcher", '''
+        import kotlinx.coroutines.*
+        fun start() {
+            GlobalScope.async(start = CoroutineStart.DEFAULT, context = Dispatchers.IO) { 42 } // expect-finding
+        }''', JOB),
+    Case("job_named_start_before_parent", '''
+        import kotlinx.coroutines.*
+        fun start(parent: Job) {
+            val scope = GlobalScope
+            scope.launch(start = CoroutineStart.DEFAULT, context = parent) { println(42) }
+        }'''),
+    Case("job_composed_parent_context", '''
+        import kotlinx.coroutines.*
+        fun start(parent: Job) {
+            val scope = GlobalScope
+            scope.launch(Dispatchers.IO + parent) { println(42) }
+        }'''),
+    Case("job_dispatcher_snapshot_has_no_parent", '''
+        import kotlinx.coroutines.*
+        fun start() {
+            val pool = Dispatchers.Default
+            GlobalScope.launch(context = pool) { println(42) } // expect-finding
+        }''', JOB),
+    Case("job_explicit_empty_context", '''
+        import kotlin.coroutines.EmptyCoroutineContext
+        import kotlinx.coroutines.*
+        fun start() {
+            GlobalScope.launch(EmptyCoroutineContext) { println(42) } // expect-finding
+        }''', JOB),
+    Case("job_named_start_io_dispatcher", '''
+        import kotlinx.coroutines.*
+        suspend fun start() {
+            GlobalScope.launch(start = CoroutineStart.DEFAULT, context = Dispatchers.IO) {
+                Thread.sleep(5)
+            }.join()
+        }'''),
+    Case("job_start_only_inherits_structured_dispatcher", '''
+        import kotlinx.coroutines.*
+        suspend fun start() {
+            withContext(Dispatchers.IO) {
+                launch(start = CoroutineStart.DEFAULT) { Thread.sleep(5) }
+            }
+        }'''),
+    Case("job_detached_alias_resets_io", '''
+        import kotlinx.coroutines.*
+        suspend fun start() {
+            val background = GlobalScope
+            withContext(Dispatchers.IO) {
+                background.launch {
+                    Thread.sleep(5) // expect-finding
+                }.join()
+            }
+        }''', BLOCKING),
+    Case("job_io_alias_honored", '''
+        import kotlinx.coroutines.*
+        suspend fun start() {
+            val pool = Dispatchers.IO
+            withContext(pool) { Thread.sleep(5) }
+        }'''),
+    Case("job_named_block_discarded", '''
+        import kotlinx.coroutines.*
+        fun start() {
+            GlobalScope.launch(block = { println(42) }) // expect-finding
+        }''', JOB),
+    Case("job_named_block_with_parent", '''
+        import kotlinx.coroutines.*
+        fun start(parent: Job) {
+            GlobalScope.launch(block = { println(42) }, context = parent)
+        }'''),
+    Case("job_named_block_thread_context", '''
+        import kotlinx.coroutines.*
+        suspend fun start(scope: CoroutineScope) {
+            scope.launch(block = {
+                Thread.sleep(5) // expect-finding
+            }, context = Dispatchers.Default).join()
+        }''', BLOCKING),
+    Case("job_named_block_io_context", '''
+        import kotlinx.coroutines.*
+        suspend fun start(scope: CoroutineScope) {
+            scope.launch(block = { Thread.sleep(5) }, context = Dispatchers.IO).join()
+        }'''),
+    Case("job_named_block_not_implicit_handoff", '''
+        import kotlinx.coroutines.*
+        fun start(scope: CoroutineScope) {
+            scope.launch(block = {
+                GlobalScope.launch { println(42) } // expect-finding
+            })
+        }''', JOB),
+    Case("job_named_block_wait_cancellation", '''
+        import kotlinx.coroutines.*
+        suspend fun start(scope: CoroutineScope) {
+            try { scope.async(block = { 42 }).await() }
+            catch (problem: Exception) { println(problem.message) } // expect-finding
+        }''', CANCELLATION),
+    Case("job_named_block_local_lookalike", '''
+        import kotlinx.coroutines.*
+        class Worker { fun launch(block: () -> Unit) = block() }
+        fun start(scope: Worker) {
+            scope.launch(block = { Thread.sleep(5) })
+        }'''),
+)
 BROAD_CANCELLATION_CASES = (
     Case("broad_exception_swallows_delay", '''
         import kotlinx.coroutines.delay
@@ -1155,7 +1342,7 @@ WAIT_CANCELLATION_CASES = (
             catch (problem: Exception) { println(problem.message) }
         }'''),
 )
-CASES = NULL_CASES + COROUTINE_CASES + BROAD_CANCELLATION_CASES + WAIT_CANCELLATION_CASES
+CASES = NULL_CASES + COROUTINE_CASES + BUILDER_CASES + BROAD_CANCELLATION_CASES + WAIT_CANCELLATION_CASES
 BY_NAME = {case.name: case for case in CASES}
 
 
@@ -1235,6 +1422,20 @@ class KotlinNativeAnalyzerTests(LoggedKotlinCase):
 
     def test_coroutine_api_identity_context_and_ownership(self):
         self.check_cases(COROUTINE_CASES)
+
+    def test_builder_receivers_context_arguments_and_ownership(self):
+        self.check_cases(BUILDER_CASES)
+
+    def test_builder_alias_budget_is_explicit(self):
+        from ubs_core.analyzers.coroutines_kotlin import scan_text
+        from ubs_core.taint_flow import AnalysisLimit
+
+        aliases = "".join(f"    val scope{i + 1} = scope{i}\n" for i in range(40))
+        case = Case("builder_alias_depth", "import kotlinx.coroutines.*\nfun start() {\n"
+                    "    val scope0 = GlobalScope\n" + aliases + "    scope40.launch { println(42) }\n}")
+        self.fixture(case)
+        with self.assertRaisesRegex(AnalysisLimit, "builder alias depth exceeded; analysis is incomplete"):
+            scan_text(case.source)
 
     def test_java_kotlin_analyzer_parity_and_error_isolation(self):
         from unittest import mock
@@ -1394,6 +1595,13 @@ class KotlinNativeCliTests(LoggedKotlinCase):
                  "broad_true_and_evaluates_condition_source",
                  "wait_job_join_swallowed", "wait_imported_deferred_value_alias",
                  "wait_guarded_rethrow", "wait_unrelated_shadow_class")
+        self.check_public_cases(names)
+
+    def test_builder_receivers_through_public_formats(self):
+        self.check_public_cases(("job_typed_snapshot_chain", "job_named_start_io_dispatcher",
+                                 "job_named_start_before_parent", "job_detached_alias_resets_io"))
+
+    def check_public_cases(self, names):
         for name in names:
             case = BY_NAME[name]
             for meta in (False, True):

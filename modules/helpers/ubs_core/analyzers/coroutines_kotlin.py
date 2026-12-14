@@ -5,6 +5,8 @@ their qualified names, and JVM Thread.sleep. Local declarations and parameters
 take precedence over imports. Coroutine builders establish suspend contexts;
 ordinary nested functions and deferred lambdas do not inherit them. An explicit
 IO dispatcher is inherited by structured children, but not GlobalScope children.
+Both checks follow immutable local scope and dispatcher aliases, and bind the
+context argument independently of a named start mode.
 
 Selected CancellationException handlers and broad handlers protecting a known
 delay/yield/awaitCancellation call, Job/Deferred wait or explicit cancellation
@@ -50,6 +52,10 @@ CANCELLABLE_CALLS = frozenset({"delay", "yield", "awaitCancellation"})
 DEFERRED_TYPES = frozenset({COROUTINES + "Deferred", COROUTINES + "CompletableDeferred"})
 JOB_TYPES = DEFERRED_TYPES | {COROUTINES + "Job", COROUTINES + "CompletableJob"}
 BUILDERS = frozenset({"launch", "async", "withContext", "coroutineScope", "supervisorScope", "runBlocking"})
+JOB_BUILDERS = frozenset({COROUTINES + "launch", COROUTINES + "async"})
+EMPTY_CONTEXT = "kotlin.coroutines.EmptyCoroutineContext"
+PARENTLESS_CONTEXTS = frozenset(COROUTINES + "Dispatchers." + name
+                                for name in ("IO", "Default", "Main", "Unconfined")) | {EMPTY_CONTEXT}
 JOB_IDENTITY_CALLS = frozenset({"kotlin.checkNotNull", "kotlin.requireNotNull"})
 JOB_DISCARD_CALLS = frozenset({"kotlin.io.print", "kotlin.io.println"})
 RULE_MESSAGES = {
@@ -190,6 +196,8 @@ class KotlinCoroutines:
         self._collect_bindings()
         self.calls: list[Call] = []
         self.lambda_calls: dict[int, Call] = {}
+        self.lambda_results: dict[int, Call] = {}
+        builder_names = {"launch", "async"} | {name for name, target in self.imports.items() if target in JOB_BUILDERS}
         self.cancellation_effect_limit = False
         for index, token in enumerate(self.tokens):
             if not self.identifier(index) or index in self.function_names:
@@ -204,10 +212,21 @@ class KotlinCoroutines:
             after = self.pairs[arguments] + 1 if arguments is not None else index + 1
             block = after if self.value(after) == "{" and after not in self.function_bodies and after not in self.classes else None
             end = self.pairs[block] + 1 if block is not None else after
+            if (block is None and arguments is not None and token.value in builder_names
+                    and self.canonical(token.value, index) in JOB_BUILDERS):
+                # Named block = { ... } ends inside the argument list. Keep
+                # the full call end for chained waits and assignment analysis.
+                for low, high in self.parts(arguments + 1, self.pairs[arguments]):
+                    self.spend()
+                    if (self.value(low) == "block" and self.value(low + 1) == "="
+                            and self.value(low + 2) == "{" and self.pairs.get(low + 2) == high - 1):
+                        block = low + 2
+                        break
             call = Call(start, index, arguments, block, end)
             self.calls.append(call)
             if block is not None:
                 self.lambda_calls[block] = call
+                self.lambda_results[end - 1] = call
 
     def spend(self) -> None:
         self.work -= 1
@@ -387,6 +406,7 @@ class KotlinCoroutines:
                 "Job", "CompletableJob", "Deferred", "CompletableDeferred", "cancelAndJoin",
             },
             "kotlin": CANCELLATION_BASE_NAMES | {"checkNotNull", "requireNotNull"},
+            "kotlin.coroutines": {"EmptyCoroutineContext", "CoroutineContext"},
             "kotlin.io": {"print", "println"},
             "java.util.concurrent": {"CancellationException"},
             "kotlin.coroutines.cancellation": {"CancellationException"},
@@ -568,39 +588,85 @@ class KotlinCoroutines:
             index += 1
         return None, aliases
 
+    def builder_value(self, name: str, position: int) -> str:
+        """Resolve a builder receiver or context through complete local val initializers.
+
+        A property getter, a mutable variable and a composite context can all
+        change the parent or dispatcher. Only follow a single value path,
+        using the bindings visible before each declaration.
+        """
+        for _ in range(32):
+            self.spend()
+            canonical = self.canonical(name, position)
+            if canonical or not name or "." in name:
+                return canonical
+            binding = self.binding(name, position)
+            if binding is None or binding.low != binding.declaration or self.value(binding.declaration - 1) != "val":
+                return ""
+            declaration = binding.declaration
+            high = self.simple_end(declaration, binding.high)
+            equals = declaration + 1
+            if self.value(equals) == ":":
+                while equals < high and self.value(equals) != "=":
+                    equals += 1
+            if equals >= high or self.value(equals) != "=":
+                return ""
+            low = equals + 1
+            while self.value(low) == "(" and self.pairs.get(low) == high - 1:
+                self.spend()
+                low, high = low + 1, high - 1
+            if low >= high or not self.identifier(high - 1) or self.path_start(high - 1) != low:
+                return ""
+            name, position = self.path(low, high), declaration - 1
+        raise AnalysisLimit("Kotlin builder alias depth exceeded; analysis is incomplete")
+
     def scope_receiver(self, name: str, position: int, implicit: bool) -> bool:
         if name == "this":
             return implicit
-        if self.canonical(name, position) == COROUTINES + "GlobalScope":
+        if self.builder_value(name, position) == COROUTINES + "GlobalScope":
             return True
         binding = self.binding(name, position)
         return binding is not None and self.canonical(binding.type_name.rstrip("?"), binding.declaration) == COROUTINES + "CoroutineScope"
 
     def builder(self, call: Call, implicit: bool) -> str:
+        if self.value(call.start - 1) in {".", "?."}:
+            # A suffix of a receiver chain is not a reference to a local.
+            return ""
         name = self.path(call.start, call.name + 1)
         canonical = self.canonical(name, call.start)
         if canonical in {COROUTINES + value for value in BUILDERS - {"launch", "async"}}:
             return canonical.rsplit(".", 1)[-1]
         method = self.canonical(self.value(call.name), call.name)
-        if method not in {COROUTINES + "launch", COROUTINES + "async"}:
+        if method not in JOB_BUILDERS:
             return ""
         receiver = self.path(call.start, call.name - 1) if call.start < call.name else ""
         if (not receiver and implicit) or (receiver and self.scope_receiver(receiver, call.start, implicit)):
             return method.rsplit(".", 1)[-1]
         return ""
 
+    def builder_context(self, call: Call) -> str | None:
+        """None means omitted, while an unresolved explicit context may own a Job."""
+        if call.arguments is None:
+            return None
+        for low, high in self.parts(call.arguments + 1, self.pairs[call.arguments]):
+            self.spend()
+            if self.value(low + 1) == "=":
+                if self.value(low) in {"start", "block"}:
+                    continue
+                if self.value(low) != "context":
+                    return ""
+                low += 2
+            while self.value(low) == "(" and self.pairs.get(low) == high - 1:
+                self.spend()
+                low, high = low + 1, high - 1
+            return self.builder_value(self.path(low, high), low)
+        return None
+
     def dispatch_io(self, call: Call, inherited: bool) -> bool:
-        if call.arguments is None or self.pairs[call.arguments] == call.arguments + 1:
+        context = self.builder_context(call)
+        if context in {None, EMPTY_CONTEXT, COROUTINES + "NonCancellable"}:
             return inherited
-        low, high = next(self.parts(call.arguments + 1, self.pairs[call.arguments]))
-        if self.value(low) == "context" and self.value(low + 1) == "=":
-            low += 2
-        canonical = self.canonical(self.path(low, high), low)
-        if canonical == COROUTINES + "Dispatchers.IO":
-            return True
-        if canonical == COROUTINES + "NonCancellable":
-            return inherited
-        return False
+        return context == COROUTINES + "Dispatchers.IO"
 
     def context(self, position: int) -> Context:
         scopes, scope = [], self.scope_at[position]
@@ -628,7 +694,7 @@ class KotlinCoroutines:
                 builder = self.builder(call, context.receiver)
                 if builder:
                     receiver = self.path(call.start, call.name - 1) if call.start < call.name else ""
-                    detached = self.canonical(receiver, call.start) == COROUTINES + "GlobalScope"
+                    detached = self.builder_value(receiver, call.start) == COROUTINES + "GlobalScope"
                     inherited = context.io if builder != "runBlocking" and not detached else False
                     context = Context(True, self.dispatch_io(call, inherited), True)
                 else:
@@ -707,6 +773,7 @@ class KotlinCoroutines:
         for call in self.calls:
             self.spend()
             if (call.arguments is not None and call.arguments < position < self.pairs[call.arguments]
+                    and not (call.block is not None and call.block < position < self.pairs[call.block])
                     and self.value(call.name) not in {"return", "throw", "break", "continue"}):
                 calls.append(call)
         calls.sort(key=lambda call: call.arguments, reverse=True)
@@ -823,7 +890,7 @@ class KotlinCoroutines:
         return None, ()
 
     def built_job_type(self, closing: int, start: int | None = None) -> str:
-        call = self.lambda_calls.get(self.reverse.get(closing, -1))
+        call = self.lambda_results.get(closing)
         if call is None or (start is not None and call.start != start) or self.value(call.start - 1) in {".", "?."}:
             return ""
         kind = self.builder(call, self.context(call.start).receiver)
@@ -840,7 +907,7 @@ class KotlinCoroutines:
         initializer to be an alias or a verified coroutine builder. A nested
         call, chained conversion or similarly named property is not proof.
         """
-        if self.value(position) == "}":
+        if self.value(position) in {"}", ")"}:
             return self.built_job_type(position)
         if not self.identifier(position) or self.value(position - 1) in {".", "?."}:
             return ""
@@ -1081,17 +1148,11 @@ class KotlinCoroutines:
             if call.block is None or self.builder(call, self.context(call.start).receiver) not in {"launch", "async"}:
                 continue
             receiver = self.path(call.start, call.name - 1) if call.start < call.name else ""
-            if self.canonical(receiver, call.start) != COROUTINES + "GlobalScope":
+            if self.builder_value(receiver, call.start) != COROUTINES + "GlobalScope":
                 continue
-            # A supplied context may contain a parent Job. Diagnose only an
-            # absent context or a known dispatcher, whose missing parent is
-            # established without guessing arbitrary context expressions.
-            if call.arguments is not None and self.pairs[call.arguments] > call.arguments + 1:
-                low, high = next(self.parts(call.arguments + 1, self.pairs[call.arguments]))
-                if self.value(low) == "context" and self.value(low + 1) == "=":
-                    low += 2
-                if self.canonical(self.path(low, high), low) not in {COROUTINES + "Dispatchers." + name for name in ("IO", "Default", "Main", "Unconfined")}:
-                    continue
+            supplied = self.builder_context(call)
+            if supplied is not None and supplied not in PARENTLESS_CONTEXTS:
+                continue
             scope = self.scope_at[call.start]
             if any(fn.expression and fn.start <= call.start < fn.end and self.scope_at[fn.start] == scope for fn in self.functions):
                 continue

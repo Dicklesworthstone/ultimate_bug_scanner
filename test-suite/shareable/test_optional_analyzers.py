@@ -37,6 +37,16 @@ def audit_dependency(**changes: object) -> dict:
     return result
 
 
+def bandit_diagnostic(**changes: object) -> dict:
+    """Bandit's JSON finding schema; source fixtures are never executed."""
+    result = {"filename": "sample.py", "test_id": "B602", "test_name": "subprocess_popen_with_shell",
+              "issue_severity": "HIGH", "issue_confidence": "HIGH", "line_number": 2,
+              "col_offset": 2, "issue_text": "Bandit diagnostic sentinel",
+              "issue_cwe": {"id": 78, "link": "https://cwe.mitre.org/data/definitions/78.html"}}
+    result.update(changes)
+    return result
+
+
 def uv_lock(*pins: tuple[str, str], revision: int = 3) -> str:
     return f"version = 1\nrevision = {revision}\n" + "".join(
         f'\n[[package]]\nname = {json.dumps(name)}\nversion = {json.dumps(version)}\n'
@@ -53,6 +63,188 @@ def pipenv_lock(default, **categories):
     return {"_meta": {"pipfile-spec": 6, "sources": [
         {"name": "pypi", "url": "https://pypi.org/simple", "verify_ssl": True}]},
         "default": default, "develop": {}, **categories}
+
+
+class BanditResults(unittest.TestCase):
+    def setUp(self):
+        artifacts = ROOT / "test-suite/artifacts"
+        artifacts.mkdir(exist_ok=True)
+        self.root = Path(tempfile.mkdtemp(prefix="bandit-results-", dir=artifacts))
+        self.source = self.root / "sample.py"
+        self.source.write_text("first = 1\nsecond = 2\nthird = 3\n")
+
+    def parse(self, doc=None, *, raw=None):
+        sink, errors = io.StringIO(), []
+        counts = external_tools.parse_bandit_report(
+            json.dumps(doc) if raw is None else raw, [self.source], self.root, sink, errors)
+        return counts, [json.loads(line) for line in sink.getvalue().splitlines()], errors
+
+    def test_native_fields_severity_and_columns_survive(self):
+        rows = [bandit_diagnostic(issue_severity=severity, line_number=line)
+                for line, severity in enumerate(("HIGH", "MEDIUM", "LOW"), 1)]
+        counts, records, errors = self.parse({"results": rows, "errors": []})
+        self.assertFalse(errors, errors)
+        self.assertEqual(counts, {"reported": 3, "findings": 3})
+        self.assertEqual([(row["rule"], row["severity"], row["line"], row["col"]) for row in records],
+                         [("py.bandit.B602", severity, line, 3)
+                          for line, severity in enumerate(("critical", "warning", "info"), 1)])
+        self.assertTrue(all(row["path"] == str(self.source) for row in records))
+        self.assertEqual(records[0]["extras"]["cwe"]["id"], 78)
+
+    def test_selection_and_suppression_keep_reported_count_separate(self):
+        self.source.write_text("first = 1\nsecond = 2  # ubs:ignore[py.bandit.B602]\n")
+        counts, records, errors = self.parse({
+            "results": [bandit_diagnostic(), bandit_diagnostic(filename="unselected.py")], "errors": []})
+        self.assertFalse(errors, errors)
+        self.assertEqual(counts, {"reported": 2, "findings": 0})
+        self.assertEqual(records, [])
+
+    def test_bad_document_or_record_never_becomes_empty_success(self):
+        documents = [
+            {}, [], {"results": [], "errors": {}}, {"results": []},
+            {"results": [bandit_diagnostic(line_number=True)], "errors": []},
+            {"results": [bandit_diagnostic(col_offset=-2)], "errors": []},
+            {"results": [bandit_diagnostic(issue_severity="UNKNOWN")], "errors": []},
+        ]
+        for doc in documents:
+            with self.subTest(doc=doc):
+                _counts, records, errors = self.parse(doc)
+                self.assertTrue(errors, doc)
+                self.assertFalse(records, records)
+        for raw in ("", " \t\r\n", "not a Bandit report"):
+            with self.subTest(raw=raw):
+                _counts, records, errors = self.parse(raw=raw)
+                self.assertTrue(errors)
+                self.assertFalse(records)
+
+    def test_skipped_inputs_and_corrupt_tails_keep_valid_findings(self):
+        row = json.dumps(bandit_diagnostic())
+        reports = [
+            '{"results":[' + row + '],"errors":[{"filename":"other.py","reason":"syntax error"}]}',
+            '{"results":[' + row + ',{"filename":',
+            '{"results":[' + row + '],"errors":[],"results":[]}',
+            '{"results":[' + row + '],"errors":[]} trailing data',
+        ]
+        for raw in reports:
+            with self.subTest(raw=raw):
+                counts, records, errors = self.parse(raw=raw)
+                self.assertTrue(errors)
+                self.assertEqual(counts, {"reported": 1, "findings": 1})
+                self.assertEqual([record["rule"] for record in records], ["py.bandit.B602"])
+        raw = io.BytesIO(('{"results":[' + row + ',').encode() + b"\xff")
+        counts, records, errors = self.parse(raw=raw)
+        self.assertTrue(errors)
+        self.assertEqual((counts["findings"], len(records)), (1, 1))
+
+    def scan(self, outputs, *, files=None, timeout=10, project=None):
+        calls, errors, sink, diagnostics = [], [], io.StringIO(), io.StringIO()
+
+        @contextmanager
+        def execute(tool, argv, root, deadline, problems, **kwargs):
+            calls.append((tool, argv, root, deadline, kwargs))
+            code, stdout, stderr = outputs[len(calls) - 1]
+            yield external_tools.ToolStreamOutput(code, io.BytesIO(stdout.encode()), stderr,
+                                                 io.BytesIO(stderr.encode()))
+
+        with patch.object(external_tools, "run_command_stream", execute), \
+                patch.dict(os.environ, {"UBS_KEEP_TEMP": "0", "FORCE_COLOR": "1"}):
+            outcome = external_tools.scan_python_bandit(
+                files or [self.source], str(project or self.root), sink, timeout, errors,
+                command=["bandit"], excludes="artifacts/**,vendor", diagnostics=diagnostics)
+        return outcome, [json.loads(line) for line in sink.getvalue().splitlines()], errors, calls, diagnostics.getvalue()
+
+    def test_exit_one_requires_results_and_valid_stderr_is_not_failure(self):
+        valid = json.dumps({"results": [bandit_diagnostic()], "errors": []})
+        clean = json.dumps({"results": [], "errors": []})
+        for code, report, partial, count in (
+                (0, clean, False, 0), (1, valid, False, 1), (0, valid, False, 1),
+                (1, clean, True, 0), (2, valid, True, 1), (1, " \t\n", True, 0),
+                (0, "", True, 0)):
+            with self.subTest(code=code, report=report):
+                outcome, records, errors, _calls, diagnostics = self.scan(
+                    [(code, report, "meaningful analyzer stderr\n")])
+                self.assertEqual(outcome["status"], "partial" if partial else "ok", errors)
+                self.assertEqual(len(records), count)
+                self.assertEqual(bool(errors), partial, errors)
+                self.assertIn("meaningful analyzer stderr", diagnostics)
+                self.assertIn("meaningful analyzer stderr", outcome["stderr_preview"])
+
+    def test_selected_batches_share_deadline_and_project_configuration(self):
+        files = [self.root / f"selected-{index}.py" for index in range(51)]
+        for path in files:
+            path.write_text("answer = 42\n")
+        (self.root / ".bandit").write_text("[bandit]\nskips = B101\n")
+        clean = json.dumps({"results": [], "errors": []})
+        with patch.object(external_tools.time, "monotonic", side_effect=[100, 100, 101, 104]):
+            outcome, _records, errors, calls, _diagnostics = self.scan(
+                [(0, clean, ""), (0, clean, "")], files=files, timeout=5)
+        self.assertFalse(errors, errors)
+        self.assertEqual((outcome["status"], outcome["selected_files"]), ("ok", 51))
+        self.assertEqual([call[3] for call in calls], [4, 1])
+        selected = []
+        for _tool, argv, root, _deadline, options in calls:
+            self.assertEqual(root, self.root)
+            self.assertEqual(argv[argv.index("-f") + 1], "json")
+            self.assertEqual(argv[argv.index("-x") + 1], "artifacts/**,vendor")
+            self.assertEqual(argv[argv.index("--ini") + 1], str(self.root / ".bandit"))
+            self.assertNotIn("-r", argv)
+            self.assertNotIn("FORCE_COLOR", options["env"])
+            selected.extend(argv[argv.index("--") + 1:])
+        self.assertEqual(selected, [str(path) for path in files])
+
+    def test_nested_configuration_is_used_only_for_directory_targets(self):
+        nested = self.root / "src"
+        nested.mkdir()
+        config = nested / ".bandit"
+        config.write_text("[bandit]\nskips = B101\n")
+        clean = json.dumps({"results": [], "errors": []})
+        outcome, _records, errors, calls, _diagnostics = self.scan([(0, clean, "")])
+        self.assertFalse(errors, errors)
+        self.assertEqual(outcome["status"], "ok")
+        argv = calls[0][1]
+        self.assertEqual(argv[argv.index("--ini") + 1], str(config))
+        (self.root / ".bandit").write_text("[bandit]\nskips = B102\n")
+        outcome, _records, errors, calls, _diagnostics = self.scan(
+            [(0, clean, "")], project=self.source)
+        self.assertFalse(errors, errors)
+        self.assertEqual(outcome["status"], "ok")
+        self.assertNotIn("--ini", calls[0][1])
+
+    def test_ambiguous_configuration_never_silently_uses_defaults(self):
+        (self.root / ".bandit").write_text("[bandit]\nskips = B101\n")
+        nested = self.root / "vendor"
+        nested.mkdir()
+        (nested / ".bandit").write_text("[bandit]\nskips = B102\n")
+        outcome, _records, errors, calls, _diagnostics = self.scan([])
+        self.assertEqual(outcome["status"], "partial")
+        self.assertTrue(any("multiple .bandit" in error for error in errors), errors)
+        self.assertEqual(calls, [])
+
+    def test_configuration_errors_and_deadline_prevent_tool_launch(self):
+        with patch.object(external_tools.os, "walk", side_effect=PermissionError("cannot read policy")):
+            outcome, _records, errors, calls, _diagnostics = self.scan([])
+        self.assertEqual(outcome["status"], "partial")
+        self.assertTrue(any("cannot read policy" in error for error in errors), errors)
+        self.assertEqual(calls, [])
+        with patch.object(external_tools.time, "monotonic", side_effect=[100, 102]):
+            outcome, _records, errors, calls, _diagnostics = self.scan([], timeout=1)
+        self.assertEqual(outcome["status"], "partial")
+        self.assertTrue(any("deadline exhausted" in error for error in errors), errors)
+        self.assertEqual(calls, [])
+
+    def test_missing_tools_inputs_and_retention_do_not_launch_analyzers(self):
+        for files, command, retention, status in (
+                ([], ["bandit"], "0", "skipped"), ([self.source], [], "0", "skipped"),
+                ([self.source], ["bandit"], "1", "partial")):
+            with self.subTest(files=files, command=command, retention=retention), \
+                    patch.object(external_tools, "run_command_stream") as execute, \
+                    patch.dict(os.environ, {"UBS_KEEP_TEMP": retention}):
+                errors = []
+                outcome = external_tools.scan_python_bandit(
+                    files, str(self.root), io.StringIO(), 10, errors, command=command)
+                self.assertEqual(outcome["status"], status)
+                self.assertEqual(bool(errors), status == "partial")
+                execute.assert_not_called()
 
 
 class PipAuditResults(unittest.TestCase):
@@ -986,6 +1178,130 @@ sys.exit(int(os.environ.get("AUDIT_EXIT", "2")))
                     self.assert_partial(proc, summary, tool)
         self.assertEqual(len(self.calls.read_text().splitlines()), 6)
         self.assertGreater(summary["extras"]["profile"]["cache_hits"], 0)
+
+    def bandit_public_scan(self, *, meta=False, format="text", args=(), **env):
+        number = getattr(self, "bandit_runs", 0) + 1
+        self.bandit_runs = number
+        artifact = self.root / f"bandit-{number}-{meta}-{format}"
+        summary = artifact.with_suffix(".summary.json")
+        if meta:
+            command = [str(ROOT / "ubs"), str(self.project), "--only=python",
+                       f"--format={format}", "--ci", f"--report-json={summary}"]
+        else:
+            command = [str(ROOT / "modules/ubs-python.sh"), str(self.project),
+                       f"--format={format}", "--uv-tools=bandit", f"--summary-json={summary}"]
+        command.extend(args)
+        proc = subprocess.run(command, cwd=self.root,
+                              env={**self.env, "UV_TOOLS": "bandit", **env},
+                              capture_output=True, text=True, timeout=60, check=False)
+        artifact.with_suffix(".stdout").write_text(proc.stdout)
+        artifact.with_suffix(".stderr").write_text(proc.stderr)
+        self.assertTrue(summary.is_file(), proc.stdout + proc.stderr)
+        return proc, json.loads(summary.read_text())
+
+    def bandit_tool(self, results=(), *, errors=(), code=0, stderr="", raw=None, uv=False, delay=0):
+        """Pinned Bandit transport fixture; it does not analyze or execute sources."""
+        config = {"stdout": json.dumps({"results": list(results), "errors": list(errors)})
+                  if raw is None else raw, "stderr": stderr, "exit": code, "delay": delay}
+        (self.root / "bandit-config.json").write_text(json.dumps(config))
+        script = f"#!{sys.executable}\n" + r'''
+import json, os, sys, time
+from pathlib import Path
+calls = Path(os.environ["AUDIT_CALLS"])
+with calls.open("a") as stream:
+    stream.write(json.dumps(sys.argv[1:]) + "\n")
+config = json.loads(calls.with_name("bandit-config.json").read_text())
+sys.stdout.write(config["stdout"])
+sys.stdout.flush()
+sys.stderr.write(config["stderr"])
+sys.stderr.flush()
+if config["delay"]:
+    Path(os.environ["AUDIT_PIDS"]).write_text(json.dumps([os.getpid()]))
+    time.sleep(config["delay"])
+sys.exit(config["exit"])
+'''
+        target = self.bin / ("uv" if uv else "bandit")
+        target.write_text(script)
+        target.chmod(0o755)
+
+    def test_bandit_clean_and_findings_agree_in_every_public_format(self):
+        self.source.write_text("first = 1\nsecond = 2\n")
+        for code, diagnostics in ((0, []), (1, [bandit_diagnostic()])):
+            self.bandit_tool(diagnostics, code=code, stderr="non-fatal Bandit note\n")
+            for meta in (False, True):
+                for format in ("text", "json", "sarif"):
+                    with self.subTest(code=code, meta=meta, format=format):
+                        proc, summary = self.bandit_public_scan(meta=meta, format=format)
+                        self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+                        self.assertEqual(summary["status"], "ok", summary)
+                        counts = summary["totals"] if meta else summary
+                        self.assertEqual(counts["critical"], len(diagnostics), summary)
+                        tool_summary = summary["scanners"][0] if meta else summary
+                        outcome, = tool_summary["extras"]["external_tools"]
+                        self.assertEqual((outcome["tool"], outcome["status"], outcome["findings"]),
+                                         ("bandit", "ok", len(diagnostics)))
+                        # Successful module stderr is not echoed by the
+                        # meta-runner; its public outcome retains the context.
+                        self.assertIn("non-fatal Bandit note", outcome["stderr_preview"])
+                        if not meta or format == "text":
+                            self.assertIn("non-fatal Bandit note", proc.stdout + proc.stderr)
+                        key = "rule_id" if meta else "rule"
+                        rows = [row for row in summary.get("findings", []) if row[key] == "py.bandit.B602"]
+                        self.assertEqual(len(rows), len(diagnostics))
+                        if rows and meta:
+                            self.assertEqual((rows[0]["line"], rows[0]["col"]), (2, 3))
+                        elif rows:
+                            self.assertEqual((rows[0]["count"], rows[0]["samples"][0]["line"]), (1, 2))
+                        if format == "json":
+                            self.assertEqual(json.loads(proc.stdout)["status"], "ok")
+                        elif format == "sarif":
+                            runs = json.loads(proc.stdout)["runs"]
+                            rows = [row for run in runs for row in run.get("results", [])
+                                    if row["ruleId"] == "py.bandit.B602"]
+                            self.assertEqual(len(rows), len(diagnostics))
+                            self.assertFalse(any(inv.get("executionSuccessful") is False
+                                                 for run in runs for inv in run.get("invocations", [])))
+                            if rows:
+                                region = rows[0]["locations"][0]["physicalLocation"]["region"]
+                                self.assertEqual((region["startLine"], region["startColumn"]), (2, 3))
+                        elif diagnostics:
+                            self.assertIn("Bandit diagnostic sentinel", proc.stdout)
+                        else:
+                            self.assertIn("Bandit scan completed", proc.stdout)
+        self.assertEqual(len(self.calls.read_text().splitlines()), 12)
+        for raw in self.calls.read_text().splitlines():
+            argv = json.loads(raw)
+            self.assertEqual(argv[argv.index("-f") + 1], "json")
+            self.assertIn("-q", argv)
+
+    def test_bandit_resolution_failure_reaches_every_public_format(self):
+        self.failure_tool("bandit", uv=True)
+        for meta in (False, True):
+            for format in ("text", "json", "sarif"):
+                with self.subTest(meta=meta, format=format):
+                    proc, summary = self.bandit_public_scan(
+                        meta=meta, format=format, AUDIT_MODE="resolution-error", AUDIT_EXIT="1")
+                    self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                    self.assertEqual(summary["status"], "partial", summary)
+                    self.assertIn("No matching distribution found", proc.stdout + proc.stderr)
+                    self.assertNotIn("Bandit scan completed", proc.stdout + proc.stderr)
+                    key = "rule_id" if meta else "rule"
+                    self.assertIn("python.lifecycle.file_handle",
+                                  {row[key] for row in summary["findings"]})
+                    if not meta:
+                        self.assertEqual(summary["module_error"], "ANALYZER_ERROR")
+                    if format == "json":
+                        self.assertEqual(json.loads(proc.stdout)["status"], "partial")
+                    elif format == "sarif":
+                        runs = json.loads(proc.stdout)["runs"]
+                        self.assertTrue(any(inv.get("executionSuccessful") is False
+                                            for run in runs for inv in run.get("invocations", [])))
+                        self.assertIn("python.lifecycle.file_handle",
+                                      {row["ruleId"] for run in runs for row in run.get("results", [])})
+                    else:
+                        self.assertIn("Partial", proc.stdout)
+                        self.assertIn("sample.py", proc.stdout)
+        self.assertEqual(len(self.calls.read_text().splitlines()), 6)
 
     def audit_tool(self, dependencies, *, code=0, uv=False):
         """A transport fixture, not a substitute for dependency-resolution proof."""

@@ -1756,11 +1756,12 @@ class _Flow:
                 continue
             if key in {'at', 'fill'} and (ref in state.array_lengths or ref == ('builtin', 'Array.prototype')):
                 prototype = state.heap.get(('builtin', 'Array.prototype'), {})
-                if key == 'fill' and any(name in slots or name in prototype for name in (
-                        None, _ARRAY_WRITE_CONTRACT, _METHOD_LOOKUP_CONTRACT, '__proto__')):
+                if key == 'fill' and ('__proto__' in slots or any(
+                        name in prototype for name in (None, _METHOD_LOOKUP_CONTRACT, '__proto__'))):
                     # Losing the native identity is uncertainty, not evidence
                     # of a clean callable. Borrowed and reflective calls need
-                    # this limit even when no native dispatch remains.
+                    # this limit even when no native dispatch remains. A
+                    # write-only restriction still permits a proven empty fill.
                     self.incomplete.add('Array.fill property access requires ordinary member lookup')
                 if not any(name in slots or name in prototype for name in (
                         key, None, _ARRAY_WRITE_CONTRACT, _METHOD_LOOKUP_CONTRACT, '__proto__')):
@@ -4169,6 +4170,7 @@ class _Flow:
         proven = (method in {'call', 'apply'} and _refs(receiver) == {_ARRAY_FILL}
                   and not frozenset(receiver) and not getattr(receiver, 'absent', False)
                   and not getattr(receiver, 'scalar_alternative', False)
+                  and _METHOD_LOOKUP_CONTRACT not in state.heap.get(('builtin', 'Array.prototype'), {})
                   and not any(key in state.heap.get(owner, {}) for owner in owners
                               for key in (method, None, '__proto__', *_HEAP_METADATA)))
         return ('array-fill-' + method if proven else 'array-fill-unknown'), receiver, method
@@ -5341,9 +5343,11 @@ class _Flow:
                         state.heap.setdefault(ref, {})[_OBJECT_READ_CONTRACT] = frozenset()
                 if not plain:
                     # Descriptor/key protocols can affect captured and future
-                    # arrays. Preserve that uncertainty until a fill writes.
+                    # arrays and replace inherited methods before a call. Keep
+                    # lookup uncertainty separate from indexed-write safety.
                     self.mark_array_write_contracts(
                         _Fact(refs=(('builtin', 'Array.prototype'),)), state)
+                    state.heap[('builtin', 'Array.prototype')][_METHOD_LOOKUP_CONTRACT] = frozenset()
             refs = _refs(target)
             if method in {'defineProperty', 'defineProperties', 'setPrototypeOf'}:
                 for ref in refs:

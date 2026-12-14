@@ -8006,6 +8006,8 @@ class HeapTaintTests(unittest.TestCase):
              [('javascript.taint.xss', 3, 1)], False, ''),
             ('clean', 'const items=[req.query.html];\n'
              'Array.prototype.fill.apply(items,["clean"]);\nres.send(items[0]);\n', [], False, ''),
+            ('empty-frozen', 'const items=[]; Object.freeze(items);\n'
+             'items.fill(req.query.html);\nres.send(items[0]);\n', [], False, ''),
             ('reflect-range', 'const items=["safe","safe"];\n'
              'Reflect.apply(Array.prototype.fill,items,[req.query.html,1,2]);\nres.send(items[1]);\n',
              [('javascript.taint.xss', 3, 1)], False, ''),
@@ -8072,6 +8074,38 @@ class HeapTaintTests(unittest.TestCase):
                   'Object.defineProperty(Function.prototype,"call",'
                   '{value:function(){items[0]=req.query.html;},configurable:true}); '
                   'Array.prototype.fill.call(items,"clean"); res.send(items[0]);')
+        self.assert_runtime_sends(source, ['review-input'])
+        self.assert_fill_partial(source)
+
+    def test_fill_empty_writes_remain_precise_under_write_only_restrictions(self):
+        for setup in ('Object.freeze(items);', 'Object.seal(items);',
+                      'Object.preventExtensions(items);', 'Object.freeze(Array.prototype);',
+                      'Object.defineProperty(items,"note",{value:"safe"});'):
+            with self.subTest(setup=setup):
+                source = ('const items=[]; ' + setup
+                          + ' items.fill(req.query.html); res.send(items.length);')
+                self.assert_runtime_sends(source, [0])
+                self.scan(source)
+        source = ('const items=[req.query.html]; Object.freeze(items); '
+                  'items.fill("clean",1,1); res.send(items[0]);')
+        self.assert_runtime_sends(source, ['review-input'])
+        self.scan(source, 'xss')
+
+    def test_fill_descriptor_lookup_effects_stay_incomplete_even_for_empty_arrays(self):
+        for target, call in (
+                ('Array.prototype.fill', 'items.fill("clean")'),
+                ('Function.prototype.call', 'early.call(items,"clean")'),
+                ('Function.prototype.apply', 'early.apply(items,null)')):
+            with self.subTest(target=target):
+                source = ('const box={}; const observed=[]; const early=Array.prototype.fill; '
+                          'Object.defineProperty(box,"note",{get value(){' + target
+                          + '=function(){observed.push(req.query.html);return this;};'
+                          'return 0;}}); const items=[]; ' + call + '; res.send(observed[0]);')
+                self.assert_runtime_sends(source, ['review-input'])
+                self.assert_fill_partial(source)
+        source = ('const items=[]; items.__proto__={fill(){'
+                  'items[0]=req.query.html;return items;}}; '
+                  'items.fill("clean"); res.send(items[0]);')
         self.assert_runtime_sends(source, ['review-input'])
         self.assert_fill_partial(source)
 

@@ -577,6 +577,203 @@ def _uv_audit_inventory(manifest: Path, errors: list[str]) -> tuple[set[tuple[st
     return pins, sorted(projects)
 
 
+def parse_bandit_report(output: str | BinaryIO, files: Sequence[Path], root: Path,
+                        sink: TextIO, errors: list[str]) -> dict[str, int]:
+    """Normalize selected Bandit diagnostics without treating stderr as results.
+
+    Bandit's JSON formatter emits results and errors arrays even with -q.
+    Keep complete finding records before malformed tails or skipped-file errors.
+    Count valid reported findings before source filtering and UBS suppression:
+    exit 1 still means a completed finding-bearing scan when policy hides them.
+    """
+    selected = {path.resolve(): str(path) for path in files}
+    suppressions = SourceSuppressions("python")
+    reader = _JSONReportReader(output)
+    problems = _ReportErrors(errors, "bandit")
+    counts = {"reported": 0, "findings": 0}
+    seen: set[str] = set()
+    try:
+        for field in reader.members():
+            if field not in {"results", "errors"}:
+                reader.skip_value()
+                continue
+            if field in seen:
+                raise reader.error(f"duplicate Bandit field {field!r}")
+            seen.add(field)
+            if reader.token() != b"[":
+                reader.skip_value()
+                problems.append(f"bandit: expected {field!r} array")
+                continue
+            for _ in reader.elements():
+                row = reader.value()
+                if field == "errors":
+                    try:
+                        path, reason = _text(row["filename"]), _text(row["reason"])
+                    except (KeyError, TypeError, ValueError):
+                        problems.append("bandit: malformed skipped-file error")
+                    else:
+                        problems.append(f"bandit: {path}: {reason}")
+                    continue
+                try:
+                    path = Path(_text(row["filename"]))
+                    path = (path if path.is_absolute() else root / path).resolve()
+                    test = _text(row["test_id"])
+                    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]*", test) is None:
+                        raise ValueError("invalid Bandit test ID")
+                    message = _text(row["issue_text"])
+                    severity = {"HIGH": "critical", "MEDIUM": "warning", "LOW": "info",
+                                "UNDEFINED": "info"}[row["issue_severity"]]
+                    confidence = _text(row["issue_confidence"])
+                    if confidence not in {"HIGH", "MEDIUM", "LOW", "UNDEFINED"}:
+                        raise ValueError("invalid Bandit confidence")
+                    line = _positive(row["line_number"])
+                    offset = row.get("col_offset", -1)
+                    if type(offset) is not int or offset < -1:
+                        raise ValueError("invalid Bandit column")
+                    column = max(offset, 0) + 1
+                except (KeyError, TypeError, ValueError, OSError, RuntimeError):
+                    problems.append("bandit: malformed finding")
+                    continue
+                counts["reported"] += 1
+                rule = "py.bandit." + test
+                if path not in selected or suppressions.is_suppressed(path, line, rule):
+                    continue
+                extras = {"tool": "bandit", "test_id": test, "confidence": confidence}
+                for field_name in ("test_name", "more_info"):
+                    if isinstance(row.get(field_name), str):
+                        extras[field_name] = row[field_name]
+                if isinstance(row.get("issue_cwe"), dict):
+                    extras["cwe"] = row["issue_cwe"]
+                sink.write(json.dumps({
+                    "rule": rule, "category_id": "python.uv-tools", "path": selected[path],
+                    "line": line, "col": column, "severity": severity,
+                    "message": f"Bandit {test}: {message}", "suppressed": False,
+                    "extras": extras,
+                }, ensure_ascii=False) + "\n")
+                counts["findings"] += 1
+        for missing in sorted({"results", "errors"} - seen):
+            problems.append(f"bandit: missing {missing!r} array")
+        if reader.token():
+            raise reader.error("unexpected data after Bandit report")
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
+        problems.append(f"bandit: invalid or incomplete report: {exc}")
+    return counts
+
+
+def scan_python_bandit(files: Sequence[Path], project_dir: str, sink: TextIO,
+                       timeout: float, errors: list[str], *, command: Sequence[str] = (),
+                       excludes: str = "", diagnostics: TextIO | None = None) -> dict:
+    """Collect fresh Bandit evidence for the exact selected Python sources.
+
+    Explicit file batches avoid recursive scope expansion and oversized argv.
+    All batches share the original tool deadline. Configuration and tool state
+    are invocation-local, so native source-cache hits never reuse this outcome.
+    """
+    sources = list(dict.fromkeys(path.resolve() for path in files
+                                if path.suffix in {".py", ".pyi", ".pyw"}))
+    project = Path(project_dir or ".").resolve()
+    root = project.parent if project.is_file() else project
+    outcome = {"tool": "bandit", "status": "skipped", "scope": "files",
+               "selected_files": len(sources), "reported": 0, "findings": 0}
+    if not sources:
+        outcome["reason"] = "no selected Python source files"
+        return outcome
+    if not command:
+        outcome["reason"] = "bandit not available; security coverage not collected"
+        return outcome
+    before = len(errors)
+    if os.environ.get("UBS_KEEP_TEMP") == "1":
+        errors.append("bandit refused: UBS_KEEP_TEMP=1 cannot retain external analyzer scratch")
+        outcome["status"] = "partial"
+        return outcome
+    if not math.isfinite(timeout) or timeout <= 0:
+        errors.append("bandit: timeout must be a positive finite number")
+        outcome["status"] = "partial"
+        return outcome
+    environment = dict(os.environ, NO_COLOR="1", PYTHON_COLORS="0")
+    environment.pop("FORCE_COLOR", None)
+    environment.pop("CLICOLOR_FORCE", None)
+    argv = [*command, "-q", "-f", "json", "-x", excludes]
+    deadline = time.monotonic() + timeout
+    # Native recursive Bandit discovers a unique .bandit anywhere under its
+    # directory target, including excluded subdirectories. Preserve that policy
+    # discovery while keeping the actual analyzer inputs strictly selected.
+    # An explicit file target does not borrow policy from its parent directory.
+    if project.is_dir():
+        configurations: list[Path] = []
+
+        def unreadable_configuration(error: OSError) -> None:
+            raise error
+
+        try:
+            for directory, _subdirectories, filenames in os.walk(
+                    project, onerror=unreadable_configuration):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("shared scan deadline exhausted during configuration discovery")
+                if ".bandit" in filenames:
+                    configurations.append(Path(directory) / ".bandit")
+                    if len(configurations) > 1:
+                        raise ValueError("multiple .bandit configuration files in the selected project")
+        except (OSError, ValueError) as exc:
+            errors.append(f"bandit: configuration discovery failed: {exc}")
+            outcome["status"] = "partial"
+            return outcome
+        if configurations:
+            argv.extend(("--ini", str(configurations[0])))
+    exit_codes: list[int] = []
+    for start in range(0, len(sources), 50):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            errors.append("bandit: shared scan deadline exhausted before all selected files were scanned")
+            break
+        batch = sources[start:start + 50]
+        batch_before = len(errors)
+        with run_command_stream("bandit", [*argv, "--", *(str(path) for path in batch)],
+                                root, remaining, errors, env=environment) as output:
+            if output is None:
+                continue
+            collected = parse_bandit_report(output.stdout, batch, root, sink, errors)
+            for key, value in collected.items():
+                outcome[key] += value
+            exit_codes.append(output.returncode)
+            if output.returncode not in (0, 1):
+                errors.append(f"bandit exited {output.returncode}")
+            elif output.returncode == 1 and not collected["reported"]:
+                errors.append("bandit: exit 1 without valid finding diagnostics")
+            # Exit zero with findings is legitimate under Bandit's exit-zero
+            # configuration. UBS still applies its own finding severity policy.
+            if output.stderr.strip():
+                # The meta-runner keeps successful module stderr off its own
+                # output. Preserve bounded diagnostic context in the public
+                # outcome as well as the complete direct diagnostic stream.
+                outcome["stderr_preview"] = (outcome.get("stderr_preview", "") + output.stderr)[:4096]
+            if len(errors) != batch_before and output.stderr.strip():
+                errors.append("bandit stderr: " + output.stderr.strip()[:400])
+            if diagnostics is not None:
+                if len(errors) != batch_before:
+                    output.stdout.seek(0)
+                    diagnostics.write("bandit stdout (incomplete report):\n")
+                    for chunk in iter(lambda: output.stdout.read(64 * 1024), b""):
+                        diagnostics.write(chunk.decode("utf-8", "replace"))
+                    diagnostics.write("\n")
+                if output.stderr_stream is not None:
+                    output.stderr_stream.seek(0)
+                    first = output.stderr_stream.read(64 * 1024)
+                    if first:
+                        diagnostics.write("bandit stderr:\n" + first.decode("utf-8", "replace"))
+                        for chunk in iter(lambda: output.stderr_stream.read(64 * 1024), b""):
+                            diagnostics.write(chunk.decode("utf-8", "replace"))
+                        diagnostics.write("\n")
+                elif output.stderr:
+                    diagnostics.write("bandit stderr:\n" + output.stderr + "\n")
+    if exit_codes:
+        outcome["exit_code"] = next((code for code in exit_codes if code not in (0, 1)), max(exit_codes))
+        if len(exit_codes) > 1:
+            outcome["exit_codes"] = exit_codes
+    outcome["status"] = "partial" if len(errors) != before else "ok"
+    return outcome
+
+
 def parse_pip_audit_report(output: str | BinaryIO, manifest: Path, sink: TextIO,
                            errors: list[str], *,
                            expected: set[tuple[str, str]] | None = None) -> dict[str, int]:

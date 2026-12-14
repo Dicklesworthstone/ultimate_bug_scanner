@@ -18,7 +18,7 @@ set -Eeuo pipefail
 
 # Shared primitives (bead A1): locale export, json_escape, format contract,
 # NUL-safe file listing. Shipped and checksum-verified next to the modules.
-UBS_LIB_CHECKSUM="e6f0529a037e284ee6043ef217cfa5dc4b761ae4c5aae165c0aca13f814949b2"
+UBS_LIB_CHECKSUM="2add13d3187bb893fb834d10ede176f5541a27920f91cd1e8b58aad9c8d7b63f"
 UBS_MODULE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -n "${UBS_VERIFIED_ASSET_DIR:-}" ]]; then
   if [[ -f "${UBS_VERIFIED_ASSET_DIR}/lib/ubs-common.sh" ]]; then
@@ -529,13 +529,13 @@ record_uv_tool_failure(){
   UV_TOOL_ERRORS+=("$1")
 }
 
-run_pip_audit_py() {
-  local sink="$1" summary="$2" helpers_dir=""
+run_python_tool_py() {
+  local tool="$1" sink="$2" summary="$3" list_file="${4:-}" excludes="${5:-}" helpers_dir=""
   local -a command_args=()
   if [[ "$HAS_UV" -eq 1 ]]; then
-    command_args=("${UVX_CMD[@]}" pip-audit)
-  elif command -v pip-audit >/dev/null 2>&1; then
-    command_args=(pip-audit)
+    command_args=("${UVX_CMD[@]}" "$tool")
+  elif command -v "$tool" >/dev/null 2>&1; then
+    command_args=("$tool")
   fi
   ubs_resolve_helpers_dir helpers_dir || helpers_dir="$SCRIPT_DIR/helpers"
   (
@@ -543,20 +543,27 @@ run_pip_audit_py() {
     BASH_COMPAT="${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"
   fi
   PYTHONPATH="$helpers_dir${PYTHONPATH:+:$PYTHONPATH}" python3 - \
-    "$sink" "$PROJECT_DIR" "$UV_TIMEOUT" "$summary" "$MAX_JSON_SAMPLES" "${command_args[@]}" <<'PYAUDIT'
+    "$tool" "$sink" "$PROJECT_DIR" "$UV_TIMEOUT" "$summary" "$MAX_JSON_SAMPLES" \
+    "$list_file" "$excludes" "${command_args[@]}" <<'PYOPTIONAL'
 import json
+import os
 from pathlib import Path
 import sys
-from ubs_core.external_tools import scan_python_audit
+from ubs_core.external_tools import scan_python_audit, scan_python_bandit
 from ubs_core.io import read_ndjson
 from ubs_core.py_scan import _legacy_report
 
-sink_path, project, timeout, summary_path, max_samples, *command = sys.argv[1:]
+tool, sink_path, project, timeout, summary_path, max_samples, list_path, excludes, *command = sys.argv[1:]
 errors = []
 try:
     with open(sink_path, "a", encoding="utf-8") as sink:
-        outcome = scan_python_audit(project, sink, float(timeout), errors,
-                                    command=command, diagnostics=sys.stdout)
+        if tool == "bandit":
+            files = [Path(os.fsdecode(raw)) for raw in Path(list_path).read_bytes().split(b"\0") if raw]
+            outcome = scan_python_bandit(files, project, sink, float(timeout), errors,
+                                        command=command, excludes=excludes, diagnostics=sys.stdout)
+        else:
+            outcome = scan_python_audit(project, sink, float(timeout), errors,
+                                        command=command, diagnostics=sys.stdout)
     records = read_ndjson(sink_path)
     if summary_path:
         path = Path(summary_path)
@@ -570,24 +577,35 @@ try:
         doc.setdefault("extras", {}).setdefault("external_tools", []).append(outcome)
         if errors:
             doc.setdefault("analysis_errors", []).extend(
-                {"stage": "pip-audit", "exception_type": "ExternalToolError", "message": error,
+                {"stage": tool, "exception_type": "ExternalToolError", "message": error,
                  "components": []}
                 for error in errors)
         path.write_text(json.dumps(doc, ensure_ascii=False) + "\n", encoding="utf-8")
+        metrics = os.environ.get("UBS_METRICS_DIR")
+        if metrics:
+            # Text-mode runner summaries are reconstructed from the rendered
+            # counters. This existing channel carries fresh optional-tool
+            # outcomes into that summary without scraping diagnostic text.
+            Path(metrics, "external-tools.json").write_text(
+                json.dumps({"external_tools": doc["extras"]["external_tools"]}, ensure_ascii=False) + "\n",
+                encoding="utf-8")
 except (OSError, ValueError, KeyError, TypeError) as exc:
-    errors.append(f"pip-audit: could not collect or deliver dependency evidence: {exc}")
+    errors.append(f"{tool}: could not collect or deliver analyzer evidence: {exc}")
     outcome = {"status": "partial"}
 if outcome["status"] == "skipped":
-    print("pip-audit: " + outcome["reason"])
+    print(tool + ": " + outcome["reason"])
 elif not errors:
-    print(f"pip-audit audited {outcome['dependencies']} dependencies from {outcome['input']} "
-          f"({outcome['vulnerabilities']} advisories)")
+    if tool == "bandit":
+        print(f"Bandit scan completed ({outcome['findings']} findings)")
+    else:
+        print(f"pip-audit audited {outcome['dependencies']} dependencies from {outcome['input']} "
+              f"({outcome['vulnerabilities']} advisories)")
 for error in errors:
     print(error)
 if errors:
-    print("Dependency coverage is incomplete for this scan")
+    print(("Security" if tool == "bandit" else "Dependency") + " coverage is incomplete for this scan")
 sys.exit(2 if errors else 0)
-PYAUDIT
+PYOPTIONAL
   )
 }
 
@@ -604,23 +622,23 @@ run_system_or_uv_tool() {
 
 # ── Legacy-parity bridge: uv tools (category 20) ────────────────────────────
 run_v2_uv_tools_py(){
-  local sink="$1" summary="${2:-}"
+  local sink="$1" summary="${2:-}" list_file="${3:-}"
   UV_EXTRA_INFO=0
   if [[ "$ENABLE_UV_TOOLS" -ne 1 ]]; then
     say "  ${GRAY}${INFO} uv extra analyzers disabled (--no-uv)${RESET}"
     return 0
   fi
-  local TOOL ruff_stdout ruff_stderr ruff_trimmed ruff_count ruff_parsed ruff_rc _EXC _ign_pats _pat _match _tool_out
+  local TOOL ruff_stdout ruff_stderr ruff_trimmed ruff_count ruff_parsed ruff_rc _EXC _ign_pats _pat _match
   IFS=',' read -r -a UVLIST < <(printf '%s\n' "$UV_TOOLS")
   # Optional analyzers/provisioners own caches and scratch outside UBS. Check
   # the selected available tools before launching any of them in this mode.
-  # pip-audit applies the same refusal after determining whether this scan
-  # actually has dependencies to audit; skipped inputs never launch a tool.
+  # Structured Bandit/pip-audit collectors apply the same refusal after
+  # determining whether this scan has applicable inputs; skips never launch.
   if [[ "${UBS_KEEP_TEMP:-0}" == "1" ]]; then
     for TOOL in "${UVLIST[@]}"; do
-      [[ "$FORMAT" != "text" && "$TOOL" != "pip-audit" ]] && continue
+      [[ "$FORMAT" != "text" && "$TOOL" != "bandit" && "$TOOL" != "pip-audit" ]] && continue
       case "$TOOL" in
-        ruff|bandit|mypy|detect-secrets|safety)
+        ruff|mypy|detect-secrets|safety)
           if [[ "$HAS_UV" -eq 1 ]] || command -v "$TOOL" >/dev/null 2>&1; then
             echo "ERROR: UBS_KEEP_TEMP=1 cannot retain optional $TOOL/uv scratch; select --no-uv for static analysis or disable category 20." >&2
             record_uv_tool_failure "$TOOL refused: UBS_KEEP_TEMP=1 cannot retain external analyzer scratch"
@@ -631,9 +649,9 @@ run_v2_uv_tools_py(){
     done
   fi
   for TOOL in "${UVLIST[@]}"; do
-    # pip-audit contributes native findings in every format. The remaining
-    # legacy tools still expose their text-only passthrough reports.
-    [[ "$FORMAT" != "text" && "$TOOL" != "pip-audit" ]] && continue
+    # Structured optional findings share the native sink in every format.
+    # The remaining legacy tools still expose text-only passthrough reports.
+    [[ "$FORMAT" != "text" && "$TOOL" != "bandit" && "$TOOL" != "pip-audit" ]] && continue
     case "$TOOL" in
       ruff)
         print_subheader "ruff (lint)"
@@ -737,26 +755,15 @@ PYRUFF
             esac
           done
         fi
-        # bandit exits 0 (no issues), 1 (issues reported) or 2 (error).
-        _tool_out="$(mktemp -t ubs-bandit.XXXXXX 2>/dev/null || mktemp)"
-        run_uv_tool_text bandit -q -r "$PROJECT_DIR" -x "${_EXC:-}" >"$_tool_out" 2>&1
-        cat "$_tool_out" 2>/dev/null || true
-        if [[ "$UV_TOOL_STATUS" -eq -1 ]]; then
-          say "  ${GRAY}${INFO} bandit not available; security coverage not collected${RESET}"
-        elif [[ "$UV_TOOL_STATUS" -ne 0 && ! -s "$_tool_out" ]]; then
-          print_finding "warn" 1 "Bandit produced no output (exit $UV_TOOL_STATUS)" "Security coverage is incomplete for this scan"
-          record_uv_tool_failure "bandit produced no output (exit $UV_TOOL_STATUS)"
-        elif [[ "$UV_TOOL_STATUS" -eq 0 || "$UV_TOOL_STATUS" -eq 1 ]]; then
-          print_finding "info" 0 "Bandit scan completed" "See output above"
-        else
-          print_finding "warn" 1 "Bandit did not complete (exit $UV_TOOL_STATUS)" "Security coverage is incomplete for this scan"
-          record_uv_tool_failure "bandit exited $UV_TOOL_STATUS"
+        # Validate the JSON result separately from launcher/analyzer stderr.
+        # Exit one proves findings only when real diagnostic records arrived.
+        if ! run_python_tool_py bandit "$sink" "$summary" "$list_file" "${_EXC:-}"; then
+          record_uv_tool_failure "bandit security coverage is incomplete"
         fi
-        ubs_remove_temp -f "$_tool_out" 2>/dev/null || true
         ;;
       pip-audit)
         print_subheader "pip-audit (dependencies)"
-        if ! run_pip_audit_py "$sink" "$summary"; then
+        if ! run_python_tool_py pip-audit "$sink" "$summary"; then
           record_uv_tool_failure "pip-audit dependency coverage is incomplete"
         fi
         ;;
@@ -997,13 +1004,13 @@ generate(Path(sys.argv[1]), Path(sys.argv[2]) if sys.argv[2] else None)
   esac
   PYTHONPATH="$helpers_dir${PYTHONPATH:+:$PYTHONPATH}" python3 -m ubs_core.py_scan \
     "${scan_args[@]}" --version "${UBS_PY_VERSION:-unknown}" || exit_code=$?
-  # Dependency advisories are records, including JSON/SARIF. Route tool
+  # Optional analyzer findings are records, including JSON/SARIF. Route tool
   # diagnostics to stderr there so stdout remains a single report document.
   if [[ ",$v2_skip," != *",20,"* ]]; then
     if [[ "$FORMAT" == "text" ]]; then
-      run_v2_uv_tools_py "$sink" "$v2_json_out"
+      run_v2_uv_tools_py "$sink" "$v2_json_out" "$list_file"
     else
-      run_v2_uv_tools_py "$sink" "$v2_json_out" >&2
+      run_v2_uv_tools_py "$sink" "$v2_json_out" "$list_file" >&2
     fi
   fi
   if [[ ${#UV_TOOL_ERRORS[@]} -gt 0 ]]; then

@@ -298,7 +298,7 @@ class ServiceTests(unittest.TestCase):
             (cached, {'UBS_TOOLS_DIR': '../tools'}),
         )
         self.scanner.write_text('#!/bin/sh\nexec "$TEST_ENGINE"\n')
-        real_stat, real_fstat = os.stat, os.fstat
+        real_stat, real_lstat, real_fstat = os.stat, os.lstat, os.fstat
         for engine, environment in cases:
             environment.update(PATH=str(directory) + os.pathsep + self.env['PATH'],
                                TEST_ENGINE=str(engine))
@@ -316,6 +316,7 @@ class ServiceTests(unittest.TestCase):
                 engine.write_text('#!/bin/sh\necho issue\nexit 1\n')
                 self.assertEqual(initial.st_size, engine.stat().st_size)
                 with patch.object(os, 'stat', lambda *a, **kw: observe(real_stat(*a, **kw))), \
+                        patch.object(os, 'lstat', lambda *a, **kw: observe(real_lstat(*a, **kw))), \
                         patch.object(os, 'fstat', lambda fd: observe(real_fstat(fd))):
                     actual = service.handle(request)
                     self.assertEqual((actual['cached'], actual['exit_code'], actual['stdout']),

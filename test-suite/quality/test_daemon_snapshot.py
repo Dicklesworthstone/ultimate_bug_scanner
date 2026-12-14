@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import errno
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -332,6 +334,104 @@ class SnapshotTests(unittest.TestCase):
         with patch.object(daemon.os, 'open', swap):
             self.assertIsNone(self.snapshot())
         self.assertTrue(changed[0])
+
+    def test_cached_parent_symlink_swap_never_reads_replacement_content(self):
+        nested = self.root / 'nested'
+        nested.mkdir()
+        first, second = nested / 'first.py', nested / 'second.py'
+        first.write_text('inside')
+        second.write_text('inside')
+        outside = self.work / 'outside'
+        outside.mkdir()
+        (outside / second.name).write_text('PRIVATE')
+        original_open, original_read = os.open, os.read
+        first_descriptor = [None]
+        changed, chunks = [], []
+        def open_(path, *args, **kwargs):
+            descriptor = original_open(path, *args, **kwargs)
+            if path == first.name:
+                first_descriptor[0] = descriptor
+            return descriptor
+        def read(descriptor, size):
+            data = original_read(descriptor, size)
+            chunks.append(data)
+            if descriptor == first_descriptor[0] and not data and not changed:
+                nested.rename(self.work / 'old-nested')
+                nested.symlink_to(outside, target_is_directory=True)
+                changed.append(True)
+            return data
+        with patch.dict(os.environ, {'PATH': ''}), \
+                patch.object(daemon.os, 'open', open_), patch.object(daemon.os, 'read', read):
+            self.assertIsNone(self.snapshot())
+        self.assertTrue(changed)
+        self.assertNotIn(b'PRIVATE', b''.join(chunks))
+
+    def test_cached_external_engine_ancestor_move_invalidates_matching_file(self):
+        directory = self.work / 'engines'
+        directory.mkdir()
+        engine = directory / 'ast-grep'
+        engine.write_text('#!/bin/sh\nexit 0\n')
+        engine.chmod(0o755)
+        before = engine.stat()
+        def move():
+            moved = self.work / 'moved-engines'
+            directory.rename(moved)
+            directory.symlink_to(moved, target_is_directory=True)
+        a, b, fired = self.during_runtime_read(move)
+        with patch.dict(os.environ, {'PATH': '', 'UBS_AST_GREP_BIN': str(engine)}), a, b:
+            self.assertIsNone(self.snapshot())
+        self.assertTrue(fired[0])
+        after = engine.stat()
+        self.assertTrue(os.path.samestat(after, before))
+        self.assertEqual((after.st_size, after.st_mtime_ns, after.st_ctime_ns),
+                         (before.st_size, before.st_mtime_ns, before.st_ctime_ns))
+
+    def test_directory_inventory_bounds_and_closes_handles_on_success_failure_and_cancel(self):
+        for index in range(32):
+            directory = self.root / str(index) / 'nested'
+            directory.mkdir(parents=True)
+            (directory / 'source.py').write_text('value = 42\n')
+        original_open, original_close, original_read = os.open, os.close, os.read
+        for mode in ('success', 'failure', 'cancel'):
+            with self.subTest(mode=mode):
+                opened = set()
+                counts = {'opens': 0, 'reads': 0, 'peak': 0}
+                cancel = threading.Event()
+                def open_(path, *args, **kwargs):
+                    if mode == 'failure' and counts['opens'] == 25:
+                        raise OSError(errno.EMFILE, 'test descriptor exhaustion')
+                    descriptor = original_open(path, *args, **kwargs)
+                    opened.add(descriptor)
+                    counts['opens'] += 1
+                    counts['peak'] = max(counts['peak'], len(opened))
+                    self.assertFalse(os.get_inheritable(descriptor))
+                    return descriptor
+                def close(descriptor):
+                    original_close(descriptor)
+                    opened.discard(descriptor)
+                def read(descriptor, size):
+                    data = original_read(descriptor, size)
+                    counts['reads'] += 1
+                    if mode == 'cancel' and counts['reads'] == 12:
+                        cancel.set()
+                    return data
+                with patch.dict(os.environ, {'PATH': ''}), \
+                        patch.object(daemon, 'MAX_SNAPSHOT_DIRECTORIES', 8), \
+                        patch.object(daemon.os, 'open', open_), \
+                        patch.object(daemon.os, 'close', close), \
+                        patch.object(daemon.os, 'read', read):
+                    if mode == 'cancel':
+                        with self.assertRaisesRegex(daemon.ServiceError, 'cancelled'):
+                            daemon.snapshot(self.root, self.scanner, cancel=cancel)
+                    else:
+                        result = self.snapshot()
+                        if mode == 'success':
+                            self.assertIsNotNone(result)
+                        else:
+                            self.assertIsNone(result)
+                self.assertGreaterEqual(counts['peak'], 8)
+                self.assertLessEqual(counts['peak'], 10)
+                self.assertFalse(opened, f'leaked descriptors: {opened}')
 
     def test_existing_external_configuration_and_symlinks_disable_reuse(self):
         for body in ('[include]\npath=/outside/config\n', '[core]\nexcludesFile=/outside/ignore\n'):

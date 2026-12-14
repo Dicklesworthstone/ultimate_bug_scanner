@@ -43,6 +43,7 @@ MAX_SNAPSHOT = 128 * 1024 * 1024
 MAX_ENGINE_BYTES = 128 * 1024 * 1024
 PARALLEL_ENGINE_BYTES = 1024 * 1024
 MAX_SNAPSHOT_ENTRIES = 20000
+MAX_SNAPSHOT_DIRECTORIES = 128
 MAX_CLIENTS = 32
 MAX_PENDING_SCANS = 8
 IO_TIMEOUT = 3.0
@@ -291,6 +292,86 @@ def external_report_tools(paths: list[Path], format_: str) -> tuple[str, ...]:
     return tools
 
 
+class _SnapshotDirectories:
+    """Pin bounded ancestors, then reopen every observed directory from the root."""
+
+    def __init__(self):
+        self.entries = OrderedDict()
+        self.observed = {}
+        self.lock = threading.Lock()
+
+    def parent(self, parts):
+        key = parts[:-1]
+        if key in self.entries:
+            self.entries.move_to_end(key)
+            return self.entries[key]
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        parent = None
+        for index, name in enumerate(parts[:-1]):
+            key = parts[:index + 1]
+            if key in self.entries:
+                descriptor = self.entries[key]
+                self.entries.move_to_end(key)
+            else:
+                descriptor = os.open(name, directory_flags, dir_fd=parent)
+                try:
+                    observed = os.fstat(descriptor)
+                    before = self.observed.get(key)
+                    if before is not None and not os.path.samestat(observed, before):
+                        raise OSError(errno.EAGAIN, 'Snapshot ancestor changed')
+                    if before is None:
+                        if len(self.observed) >= MAX_SNAPSHOT_ENTRIES:
+                            raise OSError(errno.E2BIG, 'Snapshot ancestor inventory exceeded')
+                        self.observed[key] = observed
+                except BaseException:
+                    os.close(descriptor)
+                    raise
+                self.entries[key] = descriptor
+                if len(self.entries) > MAX_SNAPSHOT_DIRECTORIES:
+                    _, expired = self.entries.popitem(last=False)
+                    os.close(expired)
+            parent = descriptor
+        return parent
+
+    def open(self, path):
+        parts = path.absolute().parts
+        file_flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+        # Workers only hold the lock while opening a path. Returned file
+        # descriptors are independent of the evictable directory inventory.
+        with self.lock:
+            parent = self.parent(parts)
+            # O_NONBLOCK prevents a stat-to-open FIFO swap from hanging.
+            # O_NOFOLLOW protects the final component as well as ancestors.
+            return os.open(parts[-1], file_flags, dir_fd=parent)
+
+    def revalidate(self, cancel):
+        # Pinned parents never redirect reads into a substituted directory.
+        # Reopen each complete path without the cache before returning a key,
+        # including evicted ancestors and ancestors outside the scanned roots.
+        # This also checks current traversal permissions after a rename/chmod.
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        for parts, before in self.observed.items():
+            check_cancelled(cancel)
+            parent = None
+            try:
+                for name in parts:
+                    descriptor = os.open(name, flags, dir_fd=parent)
+                    if parent is not None:
+                        os.close(parent)
+                    parent = descriptor
+                if not os.path.samestat(before, os.fstat(parent)):
+                    return False
+            finally:
+                if parent is not None:
+                    os.close(parent)
+        return True
+
+    def close(self):
+        for descriptor in self.entries.values():
+            os.close(descriptor)
+        self.entries.clear()
+
+
 def snapshot(root: Path, scanner: Path, *, cancel: threading.Event | None = None,
              external_tools: tuple[str, ...] = ()) -> str | None:
     """Conservative bounded content snapshot, not an mtime-only clean shortcut.
@@ -303,14 +384,25 @@ def snapshot(root: Path, scanner: Path, *, cancel: threading.Event | None = None
     # The executor starts threads only when a large engine is selected.
     # Keep each observation independent and join workers on every early exit.
     stop = threading.Event()
-    with ThreadPoolExecutor(max_workers=2, thread_name_prefix='ubs-engine') as workers:
-        try:
-            return _snapshot(root, scanner, cancel, external_tools, workers, stop)
-        finally:
-            stop.set()
+    directories = _SnapshotDirectories()
+    try:
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix='ubs-engine') as workers:
+            try:
+                result = _snapshot(root, scanner, cancel, external_tools, workers, stop, directories.open)
+            finally:
+                stop.set()
+        directories.close()
+        if result is not None and not directories.revalidate(cancel):
+            return None
+        return result
+    except OSError:
+        return None
+    finally:
+        # No worker may still be using an ancestor when handles are closed.
+        directories.close()
 
 
-def _snapshot(root, scanner, cancel, external_tools, workers, stop):
+def _snapshot(root, scanner, cancel, external_tools, workers, stop, open_nofollow):
     check_cancelled(cancel)
     if any(os.environ.get(name) for name in ('UBS_MODULE_DIR', 'UBS_VERIFIED_ASSET_DIR', 'UBS_HELPERS_DIR')):
         return None  # The override can select runtime assets outside this graph.
@@ -334,28 +426,6 @@ def _snapshot(root, scanner, cancel, external_tools, workers, stop):
     def stamp(info):
         return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
                 info.st_mtime_ns, info.st_ctime_ns)
-
-    def open_nofollow(path):
-        # Anchor every component, not just the final filename. A parent
-        # swapped for a symlink cannot redirect the byte read outside the
-        # graph. O_NONBLOCK prevents a stat-to-open FIFO swap from hanging.
-        path = path.absolute()
-        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        descriptor = os.open(path.anchor, directory_flags)
-        try:
-            for part in path.parts[1:-1]:
-                child = os.open(part, directory_flags, dir_fd=descriptor)
-                os.close(descriptor)
-                descriptor = child
-            if len(path.parts) > 1:
-                child = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=descriptor)
-                os.close(descriptor)
-                descriptor = child
-            result, descriptor = descriptor, None
-            return result
-        finally:
-            if descriptor is not None:
-                os.close(descriptor)
 
     def read_engine(path, before, remaining):
         """Hash a pinned engine without mutating the inventory or shared digest."""

@@ -98,6 +98,13 @@ aliases share one read within each snapshot. Up to two workers hash engines
 of 1 MiB or larger while the daemon reads project files. The daemon waits
 for these reads before rechecking the input tree. If a read fails or exceeds
 the budget, the ordinary scanner runs without reusing a report.
+Each snapshot retains at most 128 ancestor directory handles to avoid reopening
+shared path components for every file. These handles never survive the snapshot
+or pass to scanner processes. Reads stay attached to the original directories;
+after hashing and the usual input checks, every observed ancestor is reopened
+from the filesystem root with no-follow checks. Moved/replaced ancestors,
+changed traversal permissions, descriptor exhaustion and cancellation reject
+reuse and release all handles. Source and engine bytes are still hashed afresh.
 Runtime-directory environment overrides, redirected/linked Git metadata,
 inherited parent repositories and Git external include/exclude configuration
 also disable reuse. Active custom rule directories from `.ubs.json` or

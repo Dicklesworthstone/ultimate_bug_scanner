@@ -490,6 +490,71 @@ class AstGrepRulePackHelperTest(unittest.TestCase):
                         self.assertEqual(records[0]["severity"], "warning")
                         self.assertEqual(records[0]["line"], 2)
 
+    def test_go_iferr_return_nil_excludes_optional_non_error_results(self) -> None:
+        from ubs_core.go_ast import scan_config
+        from ubs_core.go_rules import generate
+
+        rule_id = "go.iferr-return-nil"
+        cases = {
+            # Single-value optional returns that syntactically cannot implement error
+            "ptr_uint64": ("func f(err error) *uint64 { if err != nil { return nil }; return nil }", 0),
+            "ptr_string": ("func f(err error) *string { if err != nil { return nil }; return nil }", 0),
+            "named_ptr_uint64": ("func f(err error) (out *uint64) { if err != nil { return nil }; return nil }", 0),
+            "paren_ptr_uint64": ("func f(err error) (*uint64) { if err != nil { return nil }; return nil }", 0),
+            "named_func_with_comma": ("func f(err error) (fn func(a, b int) (int, error)) { if err != nil { return nil }; return nil }", 0),
+            "slice": ("func f(err error) []string { if err != nil { return nil }; return nil }", 0),
+            "map": ("func f(err error) map[string]int { if err != nil { return nil }; return nil }", 0),
+            "chan": ("func f(err error) <-chan int { if err != nil { return nil }; return nil }", 0),
+            "func_type": ("func f(err error) func(a, b int) error { if err != nil { return nil }; return nil }", 0),
+            "any_ret": ("func f(err error) any { if err != nil { return nil }; return nil }", 0),
+            "empty_iface": ("func f(err error) interface{} { if err != nil { return nil }; return nil }", 0),
+            "empty_iface_comment": ("func f(err error) interface{ /* empty */ } { if err != nil { return nil }; return nil }", 0),
+            "ptr_any": ("func f(err error) *any { if err != nil { return nil }; return nil }", 0),
+            "ptr_empty_iface": ("func f(err error) *interface{} { if err != nil { return nil }; return nil }", 0),
+            "ptr_ptr": ("func f(err error) **int { if err != nil { return nil }; return nil }", 0),
+            "ptr_slice": ("func f(err error) *[]byte { if err != nil { return nil }; return nil }", 0),
+            "ptr_array": ("func f(err error) *[4]byte { if err != nil { return nil }; return nil }", 0),
+            "method_ptr": ("type R struct{}; func (r *R) m(err error) *int { if err != nil { return nil }; return nil }", 0),
+            "generic_ptr": ("func g[T any](err error) *int { if err != nil { return nil }; return nil }", 0),
+            "closure_opt_in_err": ("func outer(err error) error { fn := func() *uint64 { if err != nil { return nil }; return nil }; _ = fn; return err }", 0),
+            "nested_block_in_opt": ("func f(err error) *uint64 { if true { if err != nil { return nil } }; return nil }", 0),
+            "tuple_nil_err": ("func f(err error) (*uint64, error) { if err != nil { return nil, err }; return nil, nil }", 0),
+            "string_literal": ('func f(err error) error { _ = "if err != nil { return nil }"; return err }', 0),
+            # Error or unresolved / possibly-error returns must stay flagged
+            "error_ret": ("func f(err error) error { if err != nil { return nil }; return nil }", 1),
+            "named_error_ret": ("func f(err error) (out error) { if err != nil { return nil }; return nil }", 1),
+            "paren_error_ret": ("func f(err error) (error) { if err != nil { return nil }; return nil }", 1),
+            "method_error": ("type R struct{}; func (r *R) m(err error) error { if err != nil { return nil }; return nil }", 1),
+            "generic_error": ("func g[T any](err error) error { if err != nil { return nil }; return nil }", 1),
+            "type_alias": ("type myErr = error; func f(err error) myErr { if err != nil { return nil }; return nil }", 1),
+            "ptr_named": ("type customErr struct{}; func f(err error) *customErr { if err != nil { return nil }; return nil }", 1),
+            "ptr_qualified": ("func f(err error) *os.PathError { if err != nil { return nil }; return nil }", 1),
+            "ptr_struct_embed_err": ("func f(err error) *struct{ error } { if err != nil { return nil }; return nil }", 1),
+            "nonempty_iface_method": ("func f(err error) interface{ Error() string } { if err != nil { return nil }; return nil }", 1),
+            "nonempty_iface_embed": ("func f(err error) interface{ error } { if err != nil { return nil }; return nil }", 1),
+            "nonempty_iface_union": ("func f(err error) interface{ ~int | ~string } { if err != nil { return nil }; return nil }", 1),
+            "ptr_error": ("func f(err error) *error { if err != nil { return nil }; return nil }", 1),
+            "closure_err_in_opt": ("func outer(err error) *uint64 { fn := func() error { if err != nil { return nil }; return nil }; _ = fn; return nil }", 1),
+            "nested_block_in_err": ("func f(err error) error { if true { if err != nil { return nil } }; return nil }", 1),
+            "multi_ret_tuple": ("func f(err error) (*uint64, error) { if err != nil { return nil }; return nil, nil }", 1),
+            "multi_name_ret": ("func f(err error) (a, b *uint64) { if err != nil { return nil }; return nil, nil }", 1),
+        }
+        with tempfile.TemporaryDirectory(prefix="ubs-go-iferr-rule-") as temp_dir:
+            root = Path(temp_dir)
+            generate(root / "rules")
+            config = root / "rules/sgconfig-go.yml"
+            for name, (body, expected) in cases.items():
+                with self.subTest(name=name):
+                    source = root / f"{name}.go"
+                    source.write_text(f"package sample\n{body}\n", encoding="utf-8")
+                    sink = io.StringIO()
+                    counts, matches = scan_config(config, [source], {}, sink)
+                    self.assertEqual(counts.get(rule_id, 0), expected, matches)
+            coverage = REPO_ROOT / "test-suite/golang/buggy/ast_grep_rule_pack_coverage.go"
+            sink = io.StringIO()
+            counts, matches = scan_config(config, [coverage], {}, sink)
+            self.assertEqual(counts.get(rule_id, 0), 1, matches)
+
     def test_go_ast_reports_survive_cache_hits_without_changing_counters(self) -> None:
         expected = {
             "go.os-remove-no-error-check", "go.content-type-prefix-match",

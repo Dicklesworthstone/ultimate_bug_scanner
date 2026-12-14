@@ -219,11 +219,11 @@ func ignoredErrorsCoverage(w io.Writer, tmpl *template.Template, data any, path 
 	os.Remove(path)
 }
 
-func droppedErrorCoverage(err error) any {
+func droppedErrorCoverage(err error) error {
 	if err != nil {
 		return nil
 	}
-	return "ok"
+	return nil
 }
 
 func waitGroupMissingDoneCoverage(wg *sync.WaitGroup) {

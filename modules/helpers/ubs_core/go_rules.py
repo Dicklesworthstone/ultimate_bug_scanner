@@ -1031,6 +1031,68 @@ message: "Empty if err != nil block; likely unfinished or swallowed error."
         "go.iferr-return-nil",
         r'''id: go.iferr-return-nil
 language: go
+utils:
+  enclosing-callable:
+    any:
+      - kind: function_declaration
+      - kind: method_declaration
+      - kind: func_literal
+  empty-interface-type:
+    kind: interface_type
+    not:
+      has:
+        any:
+          - kind: method_elem
+          - kind: type_elem
+  predeclared-scalar-type:
+    kind: type_identifier
+    regex: "^(?:bool|byte|complex(?:64|128)|float(?:32|64)|int(?:8|16|32|64)?|rune|string|uint(?:8|16|32|64|ptr)?)$"
+  any-type:
+    kind: type_identifier
+    regex: "^any$"
+  unnamed-composite-nilable:
+    any:
+      - kind: slice_type
+      - kind: map_type
+      - kind: channel_type
+      - kind: function_type
+  non-error-pointer-type:
+    kind: pointer_type
+    has:
+      any:
+        - matches: predeclared-scalar-type
+        - matches: any-type
+        - matches: empty-interface-type
+        - matches: unnamed-composite-nilable
+        - kind: array_type
+        - kind: pointer_type
+  non-error-optional-type:
+    any:
+      - matches: unnamed-composite-nilable
+      - matches: any-type
+      - matches: empty-interface-type
+      - matches: non-error-pointer-type
+  non-error-optional-result:
+    any:
+      - matches: non-error-optional-type
+      - kind: parameter_list
+        not:
+          has:
+            kind: parameter_declaration
+            precedes:
+              stopBy: end
+              kind: parameter_declaration
+        has:
+          kind: parameter_declaration
+          not:
+            has:
+              kind: identifier
+              precedes:
+                stopBy: end
+                kind: identifier
+          has:
+            field: type
+            matches: non-error-optional-type
 rule:
   all:
     - pattern: |
@@ -1039,6 +1101,15 @@ rule:
         }
     - not:
         regex: ','
+    - not:
+        inside:
+          stopBy:
+            matches: enclosing-callable
+          all:
+            - matches: enclosing-callable
+            - has:
+                field: result
+                matches: non-error-optional-result
 severity: error
 message: "Error checked but dropped (return nil). Likely should return err or wrap it."
 ''',

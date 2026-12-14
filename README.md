@@ -9,7 +9,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT%2BOpenAI%2FAnthropic%20Rider-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
-[![Version](https://img.shields.io/badge/version-5.5.277-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
+[![Version](https://img.shields.io/badge/version-5.5.278-blue.svg)](https://github.com/Dicklesworthstone/ultimate_bug_scanner)
 
 <div align="center">
 
@@ -3512,6 +3512,8 @@ $ ./ubs --only=golang test-suite/golang/buggy/resource_lifecycle.go
 ```
 
 Because the helper hashes AST positions, the manifest can assert on deterministic substrings (context/ticker/timer/file) and we avoid flakiness from color codes or log headings.
+
+The Go AST rule `go.iferr-return-nil` checks the nearest enclosing function, method, or closure signature and skips single-value optional returns that syntactically cannot implement `error` (pointers to predeclared scalars/`any`/empty `interface{}`/unnamed composites, slices, maps, channels, function types, `any`, and empty `interface{}`). Unresolved named types, pointers to named or anonymous structs, and non-empty interfaces stay conservatively flagged because a syntax-only check cannot prove they do not implement `error`.
 
 Use `--skip-type-narrowing` (or `UBS_SKIP_TYPE_NARROWING=1`) when you want to bypass all of these guard analyzers—for example on air-gapped CI environments or when validating legacy projects one language at a time.
 

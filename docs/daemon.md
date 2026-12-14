@@ -105,6 +105,12 @@ incremental cache. Python text reports can include live dependency audits;
 they are not reused unless the caller explicitly selects native-only analysis
 with `ENABLE_UV_TOOLS=0`. The frontend never silently disables those tools.
 
+With `UBS_ALLOW_PARTIAL=1`, exit codes 0 and 1 can represent incomplete
+coverage. The daemon returns such reports to the caller and runs the scanner
+again on the next request. Only completed JSON, JSONL and SARIF reports can
+enter the cache under this setting. Text scans run every time because their
+output has no structured completion record.
+
 Swift text reports also bypass whole-report reuse whenever `swiftlint`,
 `swiftformat`, `periphery`, or `xcodebuild` is discoverable, because those tools
 can consume external configuration or build state. This conservative rule

@@ -532,6 +532,60 @@ class ServiceTests(unittest.TestCase):
         self.service.handle(self.request())
         self.assertEqual(self.service.cache_size, 0)
 
+    def test_accepted_partial_cannot_mask_recovery_without_a_source_edit(self):
+        # Model a transiently unavailable module. Like the real runner with
+        # UBS_ALLOW_PARTIAL=1 it can exit 0 or 1 while retaining partial output.
+        state = self.work / 'engine-output'
+        self.scanner.write_text('#!/bin/sh\ncat "$ENGINE_OUTPUT"\nexit "$SCAN_STATUS"\n')
+        partial = '{"status":"partial","failed_modules":[{"language":"swift"}]}'
+        complete = '{"status":"ok","failed_modules":[]}'
+        for fmt, failed, healthy in (
+            ('json', partial, complete),
+            ('jsonl', '{"type":"finding"}\n{"type":"totals","status":"partial","failed_modules":["swift"]}',
+             '{"type":"totals","status":"ok","failed_modules":[]}'),
+            ('sarif', '{"version":"2.1.0","runs":[{},{"invocations":[{"executionSuccessful":false}]}]}',
+             '{"version":"2.1.0","runs":[{"results":[]}]}'),
+            ('text', 'Partial run with some findings', 'All scanners completed'),
+        ):
+            for code in ('0', '1'):
+                with self.subTest(format=fmt, code=code), patch.dict(os.environ, {
+                        'ENGINE_OUTPUT': str(state), 'UBS_ALLOW_PARTIAL': '1', 'SCAN_STATUS': code}):
+                    service = daemon.ScanService(self.root, self.scanner, 10, 1024 * 1024)
+                    request = self.request(format=fmt)
+                    state.write_text(failed + '\n')
+                    first = service.handle(request)
+                    self.assertEqual((first['exit_code'], first['stdout']), (int(code), failed + '\n'))
+                    state.write_text(healthy + '\n')
+                    recovered = service.handle(request)
+                    self.assertEqual((recovered['cached'], recovered['stdout']), (False, healthy + '\n'))
+                    self.assertEqual(service.handle(request)['cached'], fmt != 'text')
+
+    def test_ambiguous_completion_is_not_reusable_when_partial_exits_are_allowed(self):
+        for fmt, output in (
+            ('json', '{"status":"ok","scanners":[{"status":"partial"}]}'),
+            ('json', '{"status":"ok","failed_modules":["kotlin"]}'),
+            ('json', '{"status":"ok","module_error":"coverage failed"}'),
+            ('jsonl', '{"type":"scanner","status":"ok"}'),
+            ('jsonl', '{"type":"scanner","status":"error"}\n{"type":"totals","status":"ok"}'),
+            ('jsonl', '{"type":"totals","status":"ok"}\n{"type":"finding"}'),
+            ('sarif', '{"version":"2.1.0","runs":[{"invocations":[{}]}]}'),
+            ('sarif', '{"version":"2.1.0","runs":[]}'),
+            ('json', '{"status":"ok"'),
+        ):
+            with self.subTest(format=fmt, output=output):
+                self.assertFalse(daemon.complete_report(output, fmt))
+
+    def test_no_second_snapshot_for_uncacheable_results(self):
+        for result in ({'exit_code': 2, 'stdout': '', 'stderr': 'timeout'},
+                       {'exit_code': 1, 'stdout': 'x' * 256, 'stderr': ''}):
+            with self.subTest(status=result['exit_code']), \
+                    patch.object(daemon, 'snapshot', return_value='same') as observe, \
+                    patch.object(daemon, 'run_scanner', return_value=result):
+                service = daemon.ScanService(self.root, self.scanner, 10, 128)
+                self.assertFalse(service.handle(self.request())['cached'])
+                self.assertEqual(observe.call_count, 1)
+                self.assertEqual(service.cache_size, 0)
+
     def test_large_or_special_input_disables_reuse_instead_of_skipping_scan(self):
         with patch.object(daemon, 'MAX_SNAPSHOT', 1):
             self.assertIsNone(daemon.snapshot(self.root, self.scanner))

@@ -663,6 +663,47 @@ class _Cancellation:
         return any(event.is_set() for event in self.events)
 
 
+def complete_report(output: str, format_: str) -> bool:
+    """Require a completion record when partial scans have findings-based exits."""
+    def complete(doc):
+        return (isinstance(doc, dict) and doc.get('status') == 'ok'
+                and doc.get('failed_modules', []) == [] and not doc.get('module_error'))
+
+    try:
+        if format_ == 'jsonl':
+            totals = False
+            for line in output.split('\n'):
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                if totals or not isinstance(row, dict):
+                    return False
+                if row.get('type') == 'totals':
+                    totals = complete(row)
+                    if not totals:
+                        return False
+                elif row.get('type') != 'finding' and not (
+                        row.get('type') == 'scanner' and complete(row)):
+                    return False
+            return totals
+        doc = json.loads(output)
+        if format_ == 'json':
+            return (complete(doc) and isinstance(doc.get('scanners', []), list)
+                    and all(complete(s) for s in doc.get('scanners', [])))
+        if format_ == 'sarif' and isinstance(doc, dict) and doc.get('version') == '2.1.0':
+            runs = doc.get('runs')
+            # UBS emits invocations for incomplete analysis. Inspect every
+            # run because a healthy language may precede a failed one.
+            return isinstance(runs, list) and bool(runs) and all(
+                isinstance(run, dict) and isinstance(run.get('invocations', []), list)
+                and all(isinstance(i, dict) and i.get('executionSuccessful') is True
+                        for i in run.get('invocations', []))
+                for run in runs)
+    except (ValueError, TypeError, RecursionError):
+        pass
+    return False
+
+
 class ScanService:
     def __init__(self, root: Path, scanner: Path, timeout: float, cache_bytes: int, jobs: int = 1):
         self.root, self.scanner = root, scanner
@@ -737,6 +778,10 @@ class ScanService:
         source_only = request.get('selection', 'files') == 'files'
         external_tools = external_report_tools(paths, request.get('format', 'json'))
         reuse = self.cache_bytes and not live_audit and source_only
+        allow_partial = os.environ.get('UBS_ALLOW_PARTIAL') == '1'
+        format_ = request.get('format', 'json')
+        if allow_partial and format_ == 'text':
+            reuse = False  # No structured completion evidence.
         if reuse:
             try:
                 # Ordinary scans create this directory even with checkout
@@ -760,25 +805,32 @@ class ScanService:
                                  cancel=cancellation)
             check_cancelled(cancellation)
             self.check_root()
-            # Never cache environment failures or scans spanning a source edit.
-            after = snapshot(self.root, self.scanner, cancel=cancellation, external_tools=external_tools) if before is not None else None
-            check_cancelled(cancellation)
             result['cached'] = False
-            if before is not None and before == after and result['exit_code'] in (0, 1) and not cancelled():
+            # Only pay for revalidation if the result can enter the LRU.
+            if (before is not None and result['exit_code'] in (0, 1)
+                    and (not allow_partial or complete_report(result['stdout'], format_))):
                 size = len(json.dumps(result).encode())
-                with self._cache_lock:
-                    previous = self.cache.pop(key, None)
-                    if previous is not None:
-                        self.cache_size -= previous[1]
-                    while self.cache and self.cache_size + size > self.cache_bytes:
-                        _, (_, removed) = self.cache.popitem(last=False)
-                        self.cache_size -= removed
-                    if size <= self.cache_bytes:
-                        self.cache[key] = (result.copy(), size)
-                        self.cache_size += size
+                after = snapshot(self.root, self.scanner, cancel=cancellation,
+                                 external_tools=external_tools) if size <= self.cache_bytes else None
+                check_cancelled(cancellation)
+                if before == after:
+                    self._remember(key, result, size)
         if cancelled():
             raise ServiceError('Scanner request cancelled')
         return dict(result, protocol=PROTOCOL, elapsed_ms=round((time.monotonic() - started) * 1000, 3))
+
+    def _remember(self, key, result: dict, size: int) -> None:
+        with self._cache_lock:
+            if size > self.cache_bytes:
+                return
+            previous = self.cache.pop(key, None)
+            if previous is not None:
+                self.cache_size -= previous[1]
+            while self.cache and self.cache_size + size > self.cache_bytes:
+                _, (_, removed) = self.cache.popitem(last=False)
+                self.cache_size -= removed
+            self.cache[key] = (result.copy(), size)
+            self.cache_size += size
 
 
 class ServiceConnection:

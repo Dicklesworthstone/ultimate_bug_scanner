@@ -10,6 +10,16 @@ Repository: <https://github.com/Dicklesworthstone/ultimate_bug_scanner>
 
 ## [Unreleased]
 
+- Complete Kotlin analysis for local resource helpers with omitted default
+  arguments and assigned `if`/`else` expressions (#247). Evaluate explicit
+  arguments in caller order and omitted defaults in declaration order within
+  the callee's parameter scope, including named arguments and trailing lambdas.
+  Preserve resource ownership, side effects, and exceptional exits through
+  defaults and forwarding helpers. Keep nested and multiline conditional
+  branches together without swallowing an enclosing `else`, and preserve
+  branch-local null facts and operator precedence. Invalid helper arguments
+  remain explicitly incomplete.
+
 - Follow proven native Python `argparse` command-line text through parser
   aliases, captured methods and selected configuration or factory helpers.
   Preserve separate Namespace fields, chosen defaults and constants, boolean

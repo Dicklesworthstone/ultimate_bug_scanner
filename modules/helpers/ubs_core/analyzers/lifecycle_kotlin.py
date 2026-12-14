@@ -130,21 +130,6 @@ EXCEPTION_PARENTS = {
 }
 
 
-class ResourceParser(NullParser):
-    def end_statement(self, start, end):
-        finish = super().end_statement(start, end)
-        index = start
-        while index < finish:
-            self.model.spend()
-            if index in self.pairs:
-                index = self.pairs[index]
-            elif self.code[index] in "\r\n" and self.code[start:index].rstrip().endswith(("++", "--")):
-                # A completed increment is not a trailing binary + or -.
-                return index
-            index += 1
-        return finish
-
-
 @dataclass(frozen=True)
 class ExceptionPath:
     kind: str
@@ -200,7 +185,7 @@ class State:
 class Ownership:
     def __init__(self, text: str):
         self.model = KotlinCoroutines(text)
-        self.parser = ResourceParser(self.model)
+        self.parser = NullParser(self.model)
         self.text, self.code = text, self.model.code
         self.positions = [token.start for token in self.model.tokens]
         for function in self.model.functions:
@@ -216,6 +201,7 @@ class Ownership:
         self.function_declarations = {fn.declaration: fn for fn in self.model.functions}
         self.calls = {call.name: call for call in self.model.calls}
         self.active_calls: list[int] = []
+        self.default_depth = 0
         self.initializers: list[int] = []
         self.unbound_defaults: frozenset[int] = frozenset()
         self.resources: dict[ResourceId, tuple[str, int]] = {}
@@ -756,8 +742,15 @@ class Ownership:
         low, high = self.token(start), self.token(end)
         while low < high and self.model.value(low) == "(" and self.model.pairs.get(low) == high - 1:
             low, high = low + 1, high - 1
-        conjunction = self.operator(low, high, {"||"})
-        if conjunction is None:
+        full_if = False
+        if low < high and self.model.value(low) == "if":
+            _, finish = self.parser.statement(self.offset(low), self.offset(high))
+            full_if = not self.code[finish:self.offset(high)].strip()
+        # Boolean operators in a complete if expression belong to its branches,
+        # not to the surrounding condition. Splitting them first can discard a
+        # branch that acquires a resource.
+        conjunction = None if full_if else self.operator(low, high, {"||"})
+        if conjunction is None and not full_if:
             conjunction = self.operator(low, high, {"&&"})
         if conjunction is not None:
             left, right, abrupt = self.condition(self.offset(low), self.offset(conjunction), state)
@@ -898,8 +891,17 @@ class Ownership:
                 opening = cursor
                 closing = self.model.pairs[opening]
                 arguments = list(self.model.parts(opening + 1, closing)) if symbol == "(" else []
-                positional = all(self.operator(a, b, {"="}) is None and self.model.value(a) != "*"
-                                 for a, b in arguments)
+                argument_names = []
+                for a, b in arguments:
+                    equal = self.operator(a, b, {"="})
+                    if self.model.value(a) == "*":
+                        argument_names.append("<unsupported>")
+                    elif equal is None:
+                        argument_names.append("")
+                    elif equal == a + 1 and self.model.identifier(a):
+                        argument_names.append(self.model.value(a))
+                    else:
+                        argument_names.append("<unsupported>")
                 following = closing + 1
                 block = opening if symbol == "{" else None
                 if symbol == "(" and self.model.value(following) == "{" and following < high:
@@ -926,7 +928,7 @@ class Ownership:
                         if block is not None:
                             values = (*values, self.closure(block, after))
                         output.extend(self.call(callable_value, target, values, name_position, after,
-                                                positional=positional, trailing=block is not None))
+                                                tuple(argument_names), trailing=block is not None))
                 states, cursor, receiver = self.unique(output), following, {}
                 continue
             if symbol == "!!":
@@ -958,7 +960,8 @@ class Ownership:
         return states
 
     def call(self, callable_value: Value, receiver: Value, arguments: tuple[Value, ...],
-             token: int, state: State, *, positional: bool = True, trailing: bool = False) -> list[State]:
+             token: int, state: State, argument_names: tuple[str, ...] = (),
+             *, trailing: bool = False) -> list[State]:
         name, position = callable_value.symbol, self.offset(token)
         if state.unresolved_catch and self.resource_context(state, callable_value, receiver, *arguments):
             self.require_catch_proof(state)
@@ -1010,9 +1013,22 @@ class Ownership:
         function = self.functions.get(self.key(name, token))
         if function is not None and (not receiver.kind or function.receiver):
             parameters = self.parameters(function)
-            if (not positional or len(arguments) > len(parameters)
-                    or any(default is None for _, default, _ in parameters[len(arguments):])
-                    or (trailing and len(arguments) != len(parameters))):
+            if len(arguments) > len(parameters):
+                raise ValueError("Unsupported Kotlin resource helper arguments; analysis is incomplete")
+            names = {self.model.value(key): key for key, _, _ in parameters}
+            bound = {}
+            for ordinal, value in enumerate(arguments):
+                label = argument_names[ordinal] if ordinal < len(argument_names) else ""
+                if trailing and ordinal == len(arguments) - 1:
+                    key = parameters[-1][0]
+                elif label:
+                    key = names.get(label)
+                else:
+                    key = parameters[ordinal][0]
+                if key is None or key in bound:
+                    raise ValueError("Unsupported Kotlin resource helper arguments; analysis is incomplete")
+                bound[key] = value
+            if any(default is None for key, default, _ in parameters if key not in bound):
                 raise ValueError("Unsupported Kotlin resource helper arguments; analysis is incomplete")
             binding = self.binding(name, token)
             if binding is not None and any(other.declaration != binding.declaration
@@ -1020,11 +1036,11 @@ class Ownership:
                     and (other.low, other.high) == (binding.low, binding.high)
                     for other in self.model.bindings.get(name, ())):
                 raise ValueError("Overloaded Kotlin resource helper needs resolution; analysis is incomplete")
-            if (len(arguments) == len(parameters)
+            if (not self.default_depth and len(bound) == len(parameters)
                     and not self.selected(function.start, function.end, state)
                     and not self.helper_requires_flow(function, state, receiver, arguments)):
                 return self.result(state, UNKNOWN, position)
-            return self.function(function, parameters, arguments, receiver, state)
+            return self.function(function, parameters, bound, receiver, state)
         if receiver.kind in COMPRESSION_WRAPPERS and (name in COMPRESSION_IO[receiver.kind] or name == "close"):
             raise ValueError("Unknown Kotlin compression extension overload; analysis is incomplete")
         if receiver.kind == "java.io.File" and name in FILE_EXTENSIONS and self.builtin(name, token, name):
@@ -1127,7 +1143,7 @@ class Ownership:
         return parameters
 
     def function(self, function, parameters: list[tuple[int, int | None, int]],
-                 arguments: tuple[Value, ...], receiver: Value, state: State) -> list[State]:
+                 bound: dict[int, Value], receiver: Value, state: State) -> list[State]:
         if function.name in self.active_calls or len(self.active_calls) >= 32:
             raise AnalysisLimit("Recursive/deep Kotlin resource helper call; analysis is incomplete")
         local = {binding.declaration for values in self.model.bindings.values() for binding in values
@@ -1135,8 +1151,7 @@ class Ownership:
         saved = {key: state.values.get(key) for key in local}
         for key in local:
             state.values.pop(key, None)
-        for (low, _, _), value in zip(parameters, arguments):
-            state.values[low] = value
+        state.values.update(bound)
         previous_receiver, previous_implicit = state.receiver, state.implicit
         previous_unbound = self.unbound_defaults
         state.receiver = receiver
@@ -1144,21 +1159,29 @@ class Ownership:
         self.active_calls.append(function.name)
         try:
             output = [state]
-            for ordinal in range(len(arguments), len(parameters)):
-                key, default, end = parameters[ordinal]
-                self.unbound_defaults = previous_unbound | frozenset(item[0] for item in parameters[ordinal:])
-                evaluated = []
-                for branch in output:
-                    if branch.exit:
-                        evaluated.append(branch)
+            # Explicit arguments have already run in caller order. Defaults run
+            # in declaration order; helper calls inside them must keep their
+            # captured side effects and throws even without a live resource.
+            self.default_depth += 1
+            try:
+                for ordinal, (key, default, end) in enumerate(parameters):
+                    if key in bound:
                         continue
-                    for after in self.evaluate(self.offset(default), self.offset(end), branch):
-                        if after.exit and after.exit != "throw":
-                            raise ValueError("Unsupported Kotlin default argument exit; analysis is incomplete")
-                        if not after.exit:
-                            after.values[key] = after.result
-                        evaluated.append(after)
-                output = self.unique(evaluated)
+                    self.unbound_defaults = previous_unbound | frozenset(item[0] for item in parameters[ordinal:])
+                    evaluated = []
+                    for branch in output:
+                        if branch.exit:
+                            evaluated.append(branch)
+                            continue
+                        for after in self.evaluate(self.offset(default), self.offset(end), branch):
+                            if after.exit and after.exit != "throw":
+                                raise ValueError("Unsupported Kotlin default argument exit; analysis is incomplete")
+                            if not after.exit:
+                                after.values[key] = after.result
+                            evaluated.append(after)
+                    output = self.unique(evaluated)
+            finally:
+                self.default_depth -= 1
             self.unbound_defaults = previous_unbound
             low = function.start + (0 if function.expression else 1)
             high = function.end - (0 if function.expression else 1)

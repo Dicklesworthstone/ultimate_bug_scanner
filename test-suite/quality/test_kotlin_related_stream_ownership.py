@@ -1,4 +1,4 @@
-"""Independent API-contract oracle for socket streams and gzip ownership.
+"""Independent API-contract oracle for Kotlin resource ownership.
 
 Socket input/output streams close their socket, including sibling stream aliases:
 https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/net/Socket.html
@@ -7,8 +7,9 @@ https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/zip/GZIPI
 https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/zip/GZIPOutputStream.html
 The gzip finish operation writes the trailer but does not close the backing stream.
 
-Only the existing resource finding contract is asserted. The fixtures do not run
-network or file operations. Set UBS_KOTLIN_RESOURCE_E2E=1 for real CLI scans.
+The existing resource and null-flow finding contracts are asserted. The fixtures
+do not run network or file operations. Set UBS_KOTLIN_RESOURCE_E2E=1 for real CLI
+scans, including default-argument and conditional-expression regressions (#247).
 """
 from __future__ import annotations
 
@@ -286,6 +287,100 @@ COMPRESSION_CASES = (
         '''),
 )
 
+# Issue #247 crosses the parser, null-state and resource-identity analyzers.
+# Run these through ordinary public scans so a clean result cannot hide a
+# partial analyzer result or a lost resource/null-safety finding.
+CONSTRUCT_CASES = (
+    Case("issue247_omitted_scalar_default", '''
+        import java.io.FileInputStream
+        fun openStream(path: String, flag: Boolean = false): FileInputStream {
+            return FileInputStream(path)
+        }
+        fun safe(path: String) {
+            openStream(path).use { it.read() }
+        }
+        '''),
+    Case("issue247_default_resource_transferred", '''
+        import java.io.FileInputStream
+        fun openStream(path: String, stream: FileInputStream = FileInputStream(path)): FileInputStream {
+            return stream
+        }
+        fun safe(path: String) {
+            openStream(path).use { it.read() }
+        }
+        '''),
+    Case("issue247_default_resource_discarded", '''
+        import java.io.FileInputStream
+        fun discard(stream: FileInputStream = FileInputStream("input.bin")) {} // expect:unclosed
+        fun unsafe() {
+            discard()
+        }
+        '''),
+    Case("issue247_explicit_argument_skips_default", '''
+        import java.io.FileInputStream
+        fun discard(stream: FileInputStream = FileInputStream("input.bin")) {}
+        fun safe(path: String) {
+            FileInputStream(path).use { discard(it) }
+        }
+        '''),
+    resources.native.Case("issue247_guarded_if_expression", '''
+        fun pick(flag: Boolean, a: String?, b: String?): Int {
+            val value = if (flag) a else b
+            if (value == null) return 0
+            return value!!.length
+        }
+        '''),
+    resources.native.Case("issue247_unsafe_if_expression", '''
+        fun pick(flag: Boolean): Int {
+            val value = if (flag) "ready" else null
+            return value!!.length // expect-finding
+        }
+        ''', resources.native.NULLABLE),
+    resources.native.Case("issue247_nested_multiline_if_expression", '''
+        fun pick(flag: Boolean, other: Boolean, a: String?, b: String?): Int {
+            val value = if (flag)
+                if (other) a else b
+            else
+                "fallback"
+            if (value == null) return 0
+            return value!!.length
+        }
+        '''),
+    Case("issue247_if_resource_owned", '''
+        import java.io.FileInputStream
+        fun safe(flag: Boolean) {
+            val stream = if (flag) FileInputStream("first.bin") else FileInputStream("second.bin")
+            stream.use { it.read() }
+        }
+        '''),
+    Case("issue247_if_resource_discarded", '''
+        import java.io.FileInputStream
+        fun unsafe(flag: Boolean) {
+            val stream = if (flag)
+                FileInputStream("first.bin") // expect:unclosed
+            else
+                FileInputStream("second.bin") // expect:unclosed
+        }
+        '''),
+)
+
+INVALID_ARGUMENT_CASES = (
+    Case("issue247_missing_required_argument", '''
+        import java.io.FileInputStream
+        fun openStream(path: String, flag: Boolean): FileInputStream = FileInputStream(path)
+        fun invalid(path: String) {
+            openStream(path).use { it.read() }
+        }
+        '''),
+    Case("issue247_excess_arguments", '''
+        import java.io.FileInputStream
+        fun openStream(path: String, flag: Boolean = false): FileInputStream = FileInputStream(path)
+        fun invalid(path: String) {
+            openStream(path, true, false).use { it.read() }
+        }
+        '''),
+)
+
 
 class KotlinRelatedStreamAnalyzerTests(resources.LoggedResourceCase):
     check_cases = resources.KotlinResourceAnalyzerTests.check_cases
@@ -351,6 +446,71 @@ class KotlinRelatedStreamCliTests(resources.LoggedResourceCase):
                                                 for invocation in invocations), payload)
                             self.assertIn("incomplete", str(invocations).lower())
                         else:
+                            scanners = payload["scanners"] if meta else [payload]
+                            self.assertTrue(any(scanner.get("status") == "partial"
+                                                and scanner.get("module_error") == "ANALYZER_ERROR"
+                                                for scanner in scanners), payload)
+
+
+@unittest.skipUnless(os.environ.get("UBS_KOTLIN_RESOURCE_E2E") == "1",
+                     "set UBS_KOTLIN_RESOURCE_E2E=1 for actual resource CLI scans")
+class KotlinConstructCoverageCliTests(resources.LoggedResourceCase):
+    scan = resources.KotlinResourceCliTests.scan
+    meta_records = staticmethod(resources.KotlinResourceCliTests.meta_records)
+
+    def test_default_arguments_and_if_expressions_complete_in_public_formats(self):
+        prefixes = ("kotlin.resource.", "kotlin.narrowing.")
+        for case in CONSTRUCT_CASES:
+            for meta in (False, True):
+                for fmt in ("json", "sarif"):
+                    with self.subTest(case=case.name, meta=meta, format=fmt):
+                        result, payload = self.scan(case, meta=meta, fmt=fmt)
+                        self.assertEqual(result.returncode, 1 if case.expected else 0,
+                                         (result.stdout, result.stderr))
+                        self.assertNotIn("analysis incomplete", result.stderr)
+                        if fmt == "sarif":
+                            self.assertTrue(payload["runs"], payload)
+                            actual = sorted(
+                                (record["ruleId"], record["locations"][0]["physicalLocation"]["region"]["startLine"])
+                                for run in payload["runs"] for record in run["results"]
+                                if record["ruleId"].startswith(prefixes)
+                            )
+                            invocations = [invocation for run in payload["runs"]
+                                           for invocation in run.get("invocations", [])]
+                            # Successful reports may omit optional invocation metadata.
+                            self.assertFalse(any(invocation.get("executionSuccessful") is False
+                                                 for invocation in invocations), payload)
+                        else:
+                            records = self.meta_records(payload) if meta else payload["findings"]
+                            actual = sorted((record["rule"], record["line"]) for record in records
+                                            if record["rule"].startswith(prefixes))
+                            self.assertEqual(payload["status"], "ok", payload)
+                            scanners = payload["scanners"] if meta else [payload]
+                            self.assertTrue(scanners, payload)
+                            self.assertTrue(all(scanner.get("status") == "ok"
+                                                and not scanner.get("module_error")
+                                                for scanner in scanners), payload)
+                            totals = payload["totals"] if meta else payload
+                            self.assertEqual((totals["critical"], totals["warning"]),
+                                             (0, len(case.expected)), payload)
+                        self.assertEqual(actual, case.expected, payload)
+
+    def test_missing_required_and_excess_arguments_remain_incomplete(self):
+        for case in INVALID_ARGUMENT_CASES:
+            for meta in (False, True):
+                for fmt in ("json", "sarif"):
+                    with self.subTest(case=case.name, meta=meta, format=fmt):
+                        result, payload = self.scan(case, meta=meta, fmt=fmt)
+                        self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
+                        self.assertIn("Unsupported Kotlin resource helper arguments",
+                                      result.stdout + result.stderr)
+                        if fmt == "sarif":
+                            invocations = [invocation for run in payload["runs"]
+                                           for invocation in run.get("invocations", [])]
+                            self.assertTrue(any(invocation.get("executionSuccessful") is False
+                                                for invocation in invocations), payload)
+                        else:
+                            self.assertEqual(payload["status"], "partial", payload)
                             scanners = payload["scanners"] if meta else [payload]
                             self.assertTrue(any(scanner.get("status") == "partial"
                                                 and scanner.get("module_error") == "ANALYZER_ERROR"

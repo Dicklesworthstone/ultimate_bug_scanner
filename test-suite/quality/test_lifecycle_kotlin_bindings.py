@@ -16,6 +16,7 @@ https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/zip/GZIPO
 https://docs.oracle.com/en/java/javase/26/docs/api/java.base/java/util/zip/DeflaterOutputStream.html
 https://kotlinlang.org/docs/packages.html#default-imports
 https://kotlinlang.org/api/core/kotlin-stdlib/kotlin/-auto-closeable/
+https://kotlinlang.org/spec/expressions.html#function-calls-and-property-access
 
 Kotlin use closes its receiver on normal and exceptional exits, and returns the
 block's result. Returning that receiver therefore exports a closed resource.
@@ -232,6 +233,19 @@ CASES = (
         fun f(close: Boolean) {
             val stream = FileInputStream("input.bin") // expect:unclosed
             if (close) stream.close()
+        }
+        '''),
+    Case("if_condition_keeps_boolean_operators_in_expression_branches", '''
+        import java.io.FileInputStream
+        fun f(flag: Boolean) {
+            val stream = if (if (flag) true else true && false) FileInputStream("input.bin") else null // expect:unclosed
+        }
+        '''),
+    Case("if_condition_branch_resource_can_be_closed", '''
+        import java.io.FileInputStream
+        fun f(flag: Boolean) {
+            val stream = if (if (flag) true else true && false) FileInputStream("input.bin") else null
+            stream?.close()
         }
         '''),
     Case("both_branches_close", '''
@@ -598,10 +612,10 @@ CASES = (
         }
         '''),
 )
-# Wrapping a stream preserves the backing resource's obligation. Closing the
-# wrapper closes that resource; returning a wrapper transfers it. Construction
-# can fail before use starts: invalid buffer sizes and unsupported charset names
-# must leave the original handle open unless an outer use/finally closes it.
+# Explicit arguments run in call-site order; omitted defaults then run in
+# declaration order and can use earlier parameters or the extension receiver.
+# A default acquisition is an ordinary obligation, including on exceptional
+# exits before the helper's body starts. Supplied/uncalled defaults do not run.
 DEFAULT_ARGUMENT_CASES = (
     Case("omitted_flag_preserves_returned_handle", '''
         import java.io.FileInputStream
@@ -747,6 +761,187 @@ DEFAULT_ARGUMENT_CASES = (
             release(raw)
         }
         '''),
+    Case("named_helper_arguments_need_binding", '''
+        import java.io.InputStream
+        fun release(raw: InputStream, done: Unit = raw.close()) {}
+        fun f(raw: InputStream) { release(raw = raw) }
+        '''),
+    Case("omission_before_trailing_lambda_needs_mapping", '''
+        import java.io.InputStream
+        fun release(raw: InputStream, ignored: Boolean = false, action: () -> Unit = {}) { action() }
+        fun f(raw: InputStream) { release(raw) { raw.close() } }
+        '''),
+    Case("omitted_scalar_default_with_caller_use", '''
+        import java.io.FileInputStream
+        fun openStream(path: String, flag: Boolean = false): FileInputStream {
+            return FileInputStream(path)
+        }
+        fun safe(path: String) { openStream(path).use { it.read() } }
+        '''),
+    Case("omitted_scalar_default_keeps_caller_obligation", '''
+        import java.io.FileInputStream
+        fun openStream(path: String, flag: Boolean = false): FileInputStream {
+            return FileInputStream(path) // expect:unclosed
+        }
+        fun unsafe(path: String) { openStream(path) }
+        '''),
+    Case("unused_default_acquisition_still_leaks", '''
+        import java.io.FileInputStream
+        fun ignore(stream: FileInputStream = FileInputStream("default.bin")) { } // expect:unclosed
+        fun f() { ignore() }
+        '''),
+    Case("uncalled_default_does_not_acquire", '''
+        import java.io.FileInputStream
+        fun ignore(stream: FileInputStream = FileInputStream("default.bin")) { }
+        fun f() { }
+        '''),
+    Case("explicit_argument_skips_default_acquisition", '''
+        import java.io.FileInputStream
+        fun ignore(stream: FileInputStream = FileInputStream("default.bin")) { }
+        fun f(other: FileInputStream) { ignore(other) }
+        '''),
+    Case("default_uses_prior_argument_in_callee_scope", '''
+        import java.io.FileInputStream
+        fun close(stream: FileInputStream, alias: FileInputStream = stream) { alias.close() }
+        fun f(stream: FileInputStream) {
+            val owned = FileInputStream("input.bin")
+            close(owned)
+        }
+        '''),
+    Case("default_uses_prior_default_resource", '''
+        import java.io.FileInputStream
+        fun close(stream: FileInputStream = FileInputStream("default.bin"),
+                  alias: FileInputStream = stream) { alias.close() }
+        fun f() { close() }
+        '''),
+    Case("default_uses_extension_receiver", '''
+        import java.io.FileInputStream
+        fun FileInputStream.closeDefault(alias: FileInputStream = this) { alias.close() }
+        fun f() {
+            val owned = FileInputStream("input.bin")
+            owned.closeDefault()
+        }
+        '''),
+    Case("local_default_captures_owned_resource", '''
+        import java.io.FileInputStream
+        fun f() {
+            val stream = FileInputStream("input.bin")
+            fun close(alias: FileInputStream = stream) { alias.close() }
+            close()
+        }
+        '''),
+    Case("later_default_failure_keeps_prior_acquisition_live", '''
+        import java.io.FileInputStream
+        fun close(first: FileInputStream = FileInputStream("first.bin"), // expect:unclosed
+                  second: FileInputStream = FileInputStream("second.bin")) {
+            first.use { second.use { } }
+        }
+        fun f() { close() }
+        '''),
+    Case("abrupt_default_prevents_caller_continuation", '''
+        import java.io.FileInputStream
+        fun ignore(flag: Int = throw IllegalArgumentException()) { }
+        fun f() {
+            ignore()
+            FileInputStream("unreachable.bin")
+        }
+        '''),
+    Case("defaults_preserve_ordered_close_then_read", '''
+        import java.io.FileInputStream
+        fun ignore(stream: FileInputStream, closed: Unit = stream.close(),
+                   value: Int = stream.read()) { } // expect:closed
+        fun f() {
+            val stream = FileInputStream("input.bin")
+            ignore(stream)
+        }
+        '''),
+    Case("default_side_effect_occurs_once_per_call", '''
+        import java.io.FileInputStream
+        fun f() {
+            var count = 0
+            fun tick(value: Int = count++) { }
+            tick()
+            tick()
+            if (count != 2) { FileInputStream("unreachable.bin") }
+        }
+        '''),
+    Case("supplied_default_skips_side_effect", '''
+        import java.io.FileInputStream
+        fun f() {
+            var count = 0
+            fun tick(value: Int = count++) { }
+            tick(0)
+            if (count != 0) { FileInputStream("unreachable.bin") }
+        }
+        '''),
+    Case("default_helper_call_keeps_capture_side_effects", '''
+        import java.io.FileInputStream
+        fun f() {
+            var count = 0
+            fun next(): Int { count++; return count }
+            fun tick(value: Int = next()) { }
+            tick()
+            if (count != 1) { FileInputStream("unreachable.bin") }
+        }
+        '''),
+    Case("default_helper_call_propagates_abrupt_exit", '''
+        import java.io.FileInputStream
+        fun fail(): Int = throw IllegalArgumentException()
+        fun ignore(flag: Int = fail()) { }
+        fun f() {
+            ignore()
+            FileInputStream("unreachable.bin")
+        }
+        '''),
+    Case("named_argument_skips_earlier_default", '''
+        import java.io.FileInputStream
+        fun close(flag: Boolean = false, stream: FileInputStream) { stream.close() }
+        fun f() {
+            val stream = FileInputStream("input.bin")
+            close(stream = stream)
+        }
+        '''),
+    Case("named_arguments_preserve_call_order_before_defaults", '''
+        import java.io.FileInputStream
+        fun f() {
+            var order = 0
+            fun take(first: Int, second: Int, third: Int = order++) {
+                order = order + first + first + second + third
+            }
+            take(second = order++, first = order++)
+            if (order != 7) { FileInputStream("unreachable.bin") }
+        }
+        '''),
+    Case("named_argument_overrides_default_acquisition", '''
+        import java.io.FileInputStream
+        fun ignore(stream: FileInputStream = FileInputStream("default.bin")) { }
+        fun f(other: FileInputStream) { ignore(stream = other) }
+        '''),
+    Case("trailing_lambda_binds_after_omitted_default", '''
+        import java.io.FileInputStream
+        fun invoke(flag: Boolean = false, block: () -> Unit) { block() }
+        fun f() { invoke { FileInputStream("input.bin") } } // expect:unclosed
+        '''),
+    Case("default_callback_captures_prior_parameter", '''
+        import java.io.FileInputStream
+        fun close(stream: FileInputStream, cleanup: () -> Unit = { stream.close() }) { cleanup() }
+        fun f() {
+            val stream = FileInputStream("input.bin")
+            close(stream)
+        }
+        '''),
+    Case("transitive_helper_default_transfer_still_leaks", '''
+        import java.io.FileInputStream
+        fun open(stream: FileInputStream = FileInputStream("default.bin")): FileInputStream = stream // expect:unclosed
+        fun forward(): FileInputStream = open()
+        fun f() { forward() }
+        '''),
+    Case("transitive_helper_default_transfer_closes_with_use", '''
+        import java.io.FileInputStream
+        fun open(stream: FileInputStream = FileInputStream("default.bin")): FileInputStream = stream
+        fun forward(): FileInputStream = open()
+        fun f() { forward().use { it.read() } }
+        '''),
 )
 
 DEFAULT_ARGUMENT_UNSUPPORTED_CASES = (
@@ -758,19 +953,9 @@ DEFAULT_ARGUMENT_UNSUPPORTED_CASES = (
         fun helper(optional: Int = 1) {}
         fun f() { helper(1, 2) }
         '''),
-    Case("named_helper_arguments_need_binding", '''
-        import java.io.InputStream
-        fun release(raw: InputStream, done: Unit = raw.close()) {}
-        fun f(raw: InputStream) { release(raw = raw) }
-        '''),
     Case("vararg_helper_needs_argument_mapping", '''
         fun helper(vararg values: Int) {}
         fun f() { helper(1) }
-        '''),
-    Case("omission_before_trailing_lambda_needs_mapping", '''
-        import java.io.InputStream
-        fun release(raw: InputStream, ignored: Boolean = false, action: () -> Unit = {}) { action() }
-        fun f(raw: InputStream) { release(raw) { raw.close() } }
         '''),
     Case("self_referencing_default_is_not_outer_binding", '''
         import java.io.InputStream
@@ -793,8 +978,32 @@ DEFAULT_ARGUMENT_UNSUPPORTED_CASES = (
         fun release(raw: FileInputStream, flag: Boolean = false) { raw.close() }
         fun f() { val raw = FileInputStream("input.bin"); release(raw) }
         '''),
+    Case("helper_missing_required_parameter_is_incomplete", '''
+        import java.io.FileInputStream
+        fun open(path: String, required: Boolean): FileInputStream = FileInputStream(path)
+        fun f() { open("input.bin").use { it.read() } }
+        '''),
+    Case("helper_extra_argument_is_incomplete", '''
+        import java.io.FileInputStream
+        fun open(path: String, flag: Boolean = false): FileInputStream = FileInputStream(path)
+        fun f() { open("input.bin", true, false).use { it.read() } }
+        '''),
+    Case("helper_unknown_named_argument_is_incomplete", '''
+        import java.io.FileInputStream
+        fun open(path: String, flag: Boolean = false): FileInputStream = FileInputStream(path)
+        fun f() { open(unknown = "input.bin").use { it.read() } }
+        '''),
+    Case("helper_duplicate_named_argument_is_incomplete", '''
+        import java.io.FileInputStream
+        fun open(path: String, flag: Boolean = false): FileInputStream = FileInputStream(path)
+        fun f() { open(path = "one.bin", path = "two.bin").use { it.read() } }
+        '''),
 )
 
+# Wrapping a stream preserves the backing resource's obligation. Closing the
+# wrapper closes that resource; returning a wrapper transfers it. Construction
+# can fail before use starts: invalid buffer sizes and unsupported charset names
+# must leave the original handle open unless an outer use/finally closes it.
 WRAPPER_CASES = (
     Case("buffered_input_use", '''
         import java.io.FileInputStream
@@ -1504,7 +1713,7 @@ GZIP_CASES = (
         }
         '''),
 )
-BY_NAME = {case.name: case for case in (*CASES, *WRAPPER_CASES, *NETWORK_CASES, *GZIP_CASES)}
+BY_NAME = {case.name: case for case in (*CASES, *DEFAULT_ARGUMENT_CASES, *WRAPPER_CASES, *NETWORK_CASES, *GZIP_CASES)}
 
 UNRELATED_CATCH_CASES = (
     Case("unrelated_custom_catch", '''

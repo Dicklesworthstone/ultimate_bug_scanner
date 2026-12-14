@@ -73,23 +73,24 @@ class NullParser(Parser):
         self.text, self.code, self.kotlin = model.text, model.code, True
         self.pairs = {model.tokens[low].start: model.tokens[high].start for low, high in model.pairs.items()}
         self.definitions = {model.tokens[fn.declaration].start: fn for fn in model.functions}
-        # The lexical frontend stops simple expressions at else. Both native
-        # interpreters need the whole expression-bodied function and its scope.
         positions = [token.start for token in model.tokens]
-        functions = []
-        for function in model.functions:
+        # The coroutine frontend's simple endpoint can stop before an else or
+        # catch in an expression body. Both null and resource flow need the
+        # entire function and its parameter scope. Normalize inner declarations
+        # first, since their corrected endpoints are needed while parsing outer
+        # expression blocks.
+        for function in reversed(model.functions):
             if function.expression and model.value(function.start) in {"if", "try"}:
                 _, finish = self.statement(positions[function.start], len(self.code))
-                end = bisect_left(positions, finish)
-                if end > function.end:
+                high = bisect_left(positions, finish)
+                if high > function.end:
                     for name, bindings in model.bindings.items():
-                        model.bindings[name] = [replace(binding, high=end)
+                        model.bindings[name] = [replace(binding, high=high)
                             if binding.low == function.start and binding.high == function.end else binding
                             for binding in bindings]
-                    function = replace(function, end=end)
-            functions.append(function)
-        model.functions = functions
-        self.definitions = {model.tokens[fn.declaration].start: fn for fn in functions}
+                    function = replace(function, end=high)
+                    self.definitions[positions[function.declaration]] = function
+        model.functions = [self.definitions[positions[function.declaration]] for function in model.functions]
 
     def end_statement(self, start, end):
         index = start
@@ -98,6 +99,14 @@ class NullParser(Parser):
             char = self.code[index]
             if char in ";}":
                 return index
+            if char == "`":
+                # Escaped identifiers may spell keywords; their contents do
+                # not introduce control flow or end the enclosing statement.
+                closing = self.code.find("`", index + 1, end)
+                if closing < 0:
+                    raise ValueError("Unterminated Kotlin escaped identifier; analysis is incomplete")
+                index = closing + 1
+                continue
             boundary = index == 0 or not (self.code[index - 1].isalnum() or self.code[index - 1] == "_")
             if boundary:
                 if index > start and re.match(r"if\s*\(", self.code[index:end]):
@@ -353,6 +362,24 @@ class NullFlow:
 
     def condition(self, start: int, end: int, state: State) -> tuple[list[State], list[State]]:
         start, end = self.unwrap(start, end)
+        if re.match(r"if\b", self.code[start:end]):
+            statement, finish = self.parser.statement(start, end)
+            if not self.code[finish:end].strip():
+                if not statement.otherwise:
+                    raise ValueError("Kotlin if expression needs an else branch; analysis is incomplete")
+                yes, no = self.condition(*statement.header, state)
+                true_paths, false_paths = [], []
+                # Preserve the selected branch's Boolean value and refinements;
+                # an &&/|| in its else expression does not govern the then path.
+                for body, incoming in ((statement.body, yes), (statement.otherwise, no)):
+                    for branch in self.flow(body[:-1], incoming):
+                        if branch.exit:
+                            continue
+                        last = body[-1]
+                        a, b = self.condition(last.start, last.end, branch)
+                        true_paths.extend(a)
+                        false_paths.extend(b)
+                return self.unique(true_paths), self.unique(false_paths)
         for operator in ("||", "&&"):
             split = self.operator(start, end, (operator,))
             if split:
@@ -419,6 +446,16 @@ class NullFlow:
                     if branch.exit == "throw":
                         self.exceptional(branch)
             return states
+        if re.match(r"if\b", expression):
+            statement, finish = self.parser.statement(start, end)
+            if not self.code[finish:end].strip():
+                if not statement.otherwise:
+                    raise ValueError("Kotlin if expression needs an else branch; analysis is incomplete")
+                # An unbraced else owns its expression, including Elvis and
+                # boolean operators. Splitting those first would incorrectly
+                # apply their refinement/result to the then branch as well.
+                # Braced ifs with a trailing operator still use normal splitting.
+                return self.flow((statement,), [state])
         elvis = self.operator(start, end, ("?:",))
         if elvis:
             position, _ = elvis

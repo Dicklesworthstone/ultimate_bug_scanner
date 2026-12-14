@@ -278,6 +278,172 @@ IF_EXPRESSION_CASES = (
             if (value == null) return 0
             return value!!.length
         }'''),
+    Case("assigned_if_guarded_result", '''
+        fun pick(flag: Boolean, a: String?, b: String?): Int {
+            val value = if (flag) a else b
+            if (value == null) return 0
+            return value!!.length
+        }'''),
+    Case("assigned_if_without_null_assertions", '''
+        fun pick(flag: Boolean, a: String?, b: String?): String? {
+            val value = if (flag) a else b
+            return value
+        }'''),
+    Case("assigned_if_null_branch", '''
+        fun f(flag: Boolean) {
+            val value = if (flag) "ready" else null
+            println(value!!.length) // expect-finding
+        }''', NULLABLE),
+    Case("assigned_if_nonnull_branches", '''
+        fun f(flag: Boolean) {
+            val value = if (flag) "ready" else "fallback"
+            println(value!!.length)
+        }'''),
+    Case("assigned_if_multiline_branches", '''
+        fun f(flag: Boolean) {
+            val value = if (flag)
+                "ready"
+            else
+                null
+            println(value!!.length) // expect-finding
+        }''', NULLABLE),
+    Case("assigned_if_nested_then_branch", '''
+        fun f(first: Boolean, second: Boolean) {
+            val value = if (first) if (second) "ready" else null else "fallback"
+            println(value!!.length) // expect-finding
+        }''', NULLABLE),
+    Case("assigned_if_nested_else_branch", '''
+        fun f(first: Boolean, second: Boolean) {
+            val value = if (first) "ready" else if (second) null else "fallback"
+            println(value!!.length) // expect-finding
+        }''', NULLABLE),
+    Case("assigned_if_nested_multiline_branches", '''
+        fun f(first: Boolean, second: Boolean) {
+            val value = if (first)
+                if (second)
+                    "ready"
+                else
+                    null
+            else
+                "fallback"
+            println(value!!.length) // expect-finding
+        }''', NULLABLE),
+    Case("assigned_if_block_results", '''
+        fun f(flag: Boolean) {
+            val value = if (flag) {
+                println("ready")
+                "ready"
+            } else {
+                println("missing")
+                null
+            }
+            println(value!!.length) // expect-finding
+        }''', NULLABLE),
+    Case("assigned_if_condition_refines_result", '''
+        fun f(input: String?) {
+            val value = if (input == null) "fallback" else input
+            println(value!!.length)
+        }'''),
+    Case("assigned_if_branch_return_is_abrupt", '''
+        fun f(input: String?) {
+            val value = if (input == null) return else input
+            println(value!!.length)
+        }'''),
+    Case("assigned_if_preserves_outer_else", '''
+        fun f(first: Boolean, second: Boolean) {
+            var value: String? = null
+            if (first) value = if (second) "ready" else "fallback"
+            else return
+            println(value!!.length)
+        }'''),
+    Case("assigned_if_preserves_unsafe_outer_else", '''
+        fun f(first: Boolean, second: Boolean) {
+            var value: String? = "initial"
+            if (first) value = if (second) "ready" else "fallback" else value = null
+            println(value!!.length) // expect-finding
+        }''', NULLABLE),
+    Case("assigned_if_keyword_suffix_identifiers", '''
+        fun _if(): String = "ready"
+        fun f(flag: Boolean, _else: String) {
+            val value = if (flag) _if() else _else
+            println(value!!.length)
+        }'''),
+    Case("assigned_if_else_elvis_keeps_null_then_branch", '''
+        fun f(flag: Boolean, input: String?) {
+            val value = if (flag) null else input ?: "fallback"
+            println(value!!.length) // expect-finding
+        }''', NULLABLE),
+    Case("assigned_if_else_elvis_return", '''
+        fun f(flag: Boolean, input: String?) {
+            val value = if (flag) "ready" else input ?: return
+            println(value!!.length)
+        }'''),
+    Case("parenthesized_if_elvis_guards_both_branches", '''
+        fun f(flag: Boolean, input: String?) {
+            val value = (if (flag) null else input) ?: "fallback"
+            println(value!!.length)
+        }'''),
+    Case("elvis_rhs_if_keeps_nullable_alternative", '''
+        fun f(flag: Boolean, input: String?) {
+            val value = input ?: if (flag) null else "fallback"
+            println(value!!.length) // expect-finding
+        }''', ELVIS),
+    Case("assigned_if_else_boolean_keeps_null_then_branch", '''
+        fun f(flag: Boolean, ready: Boolean) {
+            val value = if (flag) null else ready && true
+            println(value!!.hashCode()) // expect-finding
+        }''', NULLABLE),
+    Case("assigned_if_nested_condition_keeps_nullable_then_branch", '''
+        fun f(flag: Boolean) {
+            val value: String? = null
+            val result = if (if (flag) true else true && value != null) value!!.length else 0 // expect-finding
+            println(result)
+        }''', NULLABLE),
+    Case("assigned_if_nested_condition_refines_selected_branch", '''
+        fun f(flag: Boolean, value: String?) {
+            val result = if (if (flag) value != null else false) value!!.length else 0
+            println(result)
+        }'''),
+    Case("assigned_if_nested_condition_block_effects", '''
+        fun f(flag: Boolean) {
+            var value: String? = "initial"
+            val result = if (if (flag) { value = null; true } else false) value!!.length else 0 // expect-finding
+            println(result)
+        }''', NULLABLE),
+    Case("assigned_if_increment_branches", '''
+        fun f(flag: Boolean) {
+            var counter = 0
+            val value = if (flag)
+                counter++
+            else
+                counter--
+            println(value)
+        }'''),
+    Case("increment_does_not_consume_following_null_binding", '''
+        fun f() {
+            var counter = 0
+            counter++
+            counter--
+            val value: String? = null
+            println(value!!.length) // expect-finding
+        }''', NULLABLE),
+    Case("expression_body_if_before_selected_function", '''
+        fun pick(flag: Boolean, first: String?, second: String?) = if (flag) first else second
+        fun f() {
+            val value = "ready"
+            println(value!!.length)
+        }'''),
+    Case("expression_body_if_keeps_else_parameter_scope", '''
+        fun length(value: String?) =
+            if (value != null) value.length
+            else value!!.length // expect-finding
+        ''', POSITIVE),
+    Case("nested_expression_body_if_declarations", '''
+        fun length(value: String?) = if (value != null) {
+            fun inspect(item: String?) = if (item != null) item.length else item!!.length // expect-finding
+            value.length
+        } else 0
+        ''', POSITIVE),
 )
 
 COROUTINE_CASES = (
@@ -1479,6 +1645,60 @@ class KotlinNativeAnalyzerTests(LoggedKotlinCase):
 
     def test_if_expressions_preserve_branch_values_and_boundaries(self):
         self.check_cases(IF_EXPRESSION_CASES)
+
+    def test_if_expression_statement_boundaries(self):
+        from ubs_core.analyzers.coroutines_kotlin import KotlinCoroutines
+        from ubs_core.analyzers.narrowing_kotlin import NullParser
+
+        statements = (
+            "val value = if (flag) first else second",
+            "val value = if (flag)\n    first\nelse\n    second",
+            "val value = if (flag) if (inner) first else second else third",
+            "val value = if (flag) first else if (inner) second else third",
+            "val value = if (flag) { first } else { second }",
+            "val value = if (flag)\n    counter++\nelse\n    counter--",
+            "counter++",
+            "counter--",
+            "val value = _if(_else)",
+            "val value = elsewhere + something_else",
+            "val value = `if`(`else`)",
+            "val `else` = 1",
+        )
+        for statement in statements:
+            with self.subTest(statement=statement):
+                source = statement + "\nprintln(value)\n"
+                parser = NullParser(KotlinCoroutines(source))
+                parsed = parser.block(0, len(source))
+                self.assertEqual([source[item.start:item.end] for item in parsed],
+                                 [statement, "println(value)"])
+
+    def test_braced_compound_expression_outer_elvis(self):
+        from ubs_core.analyzers.narrowing_kotlin import scan_text
+
+        for expression in (
+            'if (flag) { null } else { input }',
+            'try { input } catch (problem: Exception) { null }',
+        ):
+            with self.subTest(expression=expression):
+                source = ("fun f(flag: Boolean, input: String?) {\n"
+                          "    val value = " + expression + " ?: \"fallback\"\n"
+                          "    println(value!!.length)\n}\n")
+                self.assertEqual(scan_text(source), [])
+
+    def test_if_expressions_require_else(self):
+        from ubs_core.analyzers.narrowing_kotlin import scan_text
+
+        sources = (
+            'fun f(flag: Boolean) { val value = if (flag) "ready"; println(value!!.length) }',
+            'fun f(flag: Boolean) = if (flag) { val value = "ready"; value!!.length }',
+            'fun f(flag: Boolean, value: String?) { if (if (flag) true) println(value!!.length) }',
+        )
+        for source in sources:
+            with (
+                self.subTest(source=source),
+                self.assertRaisesRegex(ValueError, "if expression needs an else branch"),
+            ):
+                scan_text(source)
 
     def test_coroutine_api_identity_context_and_ownership(self):
         self.check_cases(COROUTINE_CASES)

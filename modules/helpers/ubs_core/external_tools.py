@@ -577,6 +577,154 @@ def _uv_audit_inventory(manifest: Path, errors: list[str]) -> tuple[set[tuple[st
     return pins, sorted(projects)
 
 
+def parse_ruff_report(output: str | BinaryIO, files: Sequence[Path], root: Path,
+                      sink: TextIO, errors: list[str]) -> dict[str, int]:
+    """Stream located Ruff diagnostics and retain evidence before a bad tail.
+
+    Lint diagnostics are UBS warnings. Parse and input errors also mark
+    coverage incomplete. Count valid rows before selection and suppression so
+    hiding a finding cannot turn exit 1 into a tool failure.
+    """
+    selected = {path.resolve(): str(path) for path in files}
+    suppressions = SourceSuppressions("python")
+    reader = _JSONReportReader(output)
+    problems = _ReportErrors(errors, "ruff")
+    counts = {"reported": 0, "findings": 0}
+    try:
+        for _ in reader.elements():
+            row = reader.value()
+            try:
+                path = Path(_text(row["filename"]))
+                path = (path if path.is_absolute() else root / path).resolve()
+                # Preview diagnostics may have a name without a legacy code.
+                # Older reports also used null for syntax errors, so missing
+                # both identities cannot certify completed source analysis.
+                code = row.get("code")
+                if code is None:
+                    code = row.get("name")
+                code = "unclassified" if code is None else _text(code)
+                if re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]*", code) is None:
+                    raise ValueError("invalid Ruff rule code")
+                message = _text(row["message"])
+                line = _positive(row["location"]["row"])
+                column = _positive(row["location"]["column"])
+                if row.get("cell") is not None:
+                    raise ValueError("cell-relative locations require notebook mapping")
+                end = row.get("end_location")
+                if end is not None and (_positive(end["row"]), _positive(end["column"])) < (line, column):
+                    raise ValueError("reversed Ruff location")
+            except (KeyError, TypeError, ValueError, OSError, RuntimeError):
+                problems.append("ruff: malformed or unsupported finding")
+                continue
+            counts["reported"] += 1
+            if code in {"invalid-syntax", "E999", "E902", "io-error", "unclassified"}:
+                problems.append(f"ruff: {path}: {message}; source analysis is incomplete")
+            rule = "py.ruff." + code
+            if path not in selected or suppressions.is_suppressed(path, line, rule):
+                continue
+            extras = {"tool": "ruff", "code": code}
+            for field in ("url", "name", "severity"):
+                if isinstance(row.get(field), str):
+                    extras[field] = row[field]
+            if end is not None:
+                extras["end_line"], extras["end_col"] = end["row"], end["column"]
+            sink.write(json.dumps({
+                "rule": rule, "category_id": "python.uv-tools", "path": selected[path],
+                "line": line, "col": column, "severity": "warning",
+                "message": f"Ruff {code}: {message}", "suppressed": False, "extras": extras,
+            }, ensure_ascii=False) + "\n")
+            counts["findings"] += 1
+        if reader.token():
+            raise reader.error("unexpected data after Ruff report")
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
+        problems.append(f"ruff: invalid or incomplete report: {exc}")
+    return counts
+
+
+def scan_python_ruff(files: Sequence[Path], project_dir: str, sink: TextIO,
+                     timeout: float, errors: list[str], *, command: Sequence[str] = (),
+                     diagnostics: TextIO | None = None) -> dict:
+    """Collect fresh, read-only lint evidence for selected Python source files."""
+    sources = list(dict.fromkeys(path.resolve() for path in files
+                                if path.suffix in {".py", ".pyi", ".pyw"}))
+    project = Path(project_dir or ".").resolve()
+    root = project.parent if project.is_file() else project
+    outcome = {"tool": "ruff", "status": "skipped", "scope": "files",
+               "selected_files": len(sources), "reported": 0, "findings": 0}
+    if not sources:
+        outcome["reason"] = "no selected Python source files"
+        return outcome
+    if not command:
+        outcome["reason"] = "ruff not available; lint coverage not collected"
+        return outcome
+    before = len(errors)
+    if os.environ.get("UBS_KEEP_TEMP") == "1":
+        errors.append("ruff refused: UBS_KEEP_TEMP=1 cannot retain external analyzer scratch")
+        outcome["status"] = "partial"
+        return outcome
+    if not math.isfinite(timeout) or timeout <= 0:
+        errors.append("ruff: timeout must be a positive finite number")
+        outcome["status"] = "partial"
+        return outcome
+    environment = dict(os.environ, NO_COLOR="1", PYTHON_COLORS="0")
+    for key in ("FORCE_COLOR", "CLICOLOR_FORCE", "RUFF_OUTPUT_FILE"):
+        environment.pop(key, None)
+    # A project can enable fixing or fix-only in its configuration. A scan
+    # must neither rewrite sources nor hide unfixed diagnostics. Keep normal
+    # per-file configuration discovery, but do not reuse Ruff's source cache.
+    argv = [*command, "check", "--no-fix", "--no-fix-only", "--no-cache", "--output-format=json"]
+    if project.is_dir():
+        # Explicit batches otherwise bypass the exclusions honored by the
+        # former recursive project invocation. UBS selection is still an
+        # upper bound: Ruff never receives an unselected sibling or directory.
+        argv.append("--force-exclude")
+    deadline = time.monotonic() + timeout
+    exit_codes: list[int] = []
+    for start in range(0, len(sources), 50):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            errors.append("ruff: shared scan deadline exhausted before all selected files were scanned")
+            break
+        batch = sources[start:start + 50]
+        batch_before = len(errors)
+        with run_command_stream("ruff", [*argv, "--", *(str(path) for path in batch)],
+                                root, remaining, errors, env=environment) as output:
+            if output is None:
+                continue
+            collected = parse_ruff_report(output.stdout, batch, root, sink, errors)
+            for key, value in collected.items():
+                outcome[key] += value
+            exit_codes.append(output.returncode)
+            if output.returncode not in (0, 1):
+                errors.append(f"ruff exited {output.returncode}")
+            elif (output.returncode == 1) != bool(collected["reported"]):
+                errors.append(f"ruff: exit {output.returncode} contradicts {collected['reported']} diagnostic(s)")
+            if output.stderr.strip():
+                outcome["stderr_preview"] = (outcome.get("stderr_preview", "") + output.stderr)[:4096]
+                if len(errors) != batch_before:
+                    errors.append("ruff stderr: " + output.stderr.strip()[:400])
+            if diagnostics is not None:
+                streams = [("stdout (incomplete report)", output.stdout)] if len(errors) != batch_before else []
+                if output.stderr_stream is not None:
+                    streams.append(("stderr", output.stderr_stream))
+                elif output.stderr:
+                    diagnostics.write("ruff stderr:\n" + output.stderr + "\n")
+                for label, stream in streams:
+                    stream.seek(0)
+                    first = stream.read(64 * 1024)
+                    if first:
+                        diagnostics.write(f"ruff {label}:\n" + first.decode("utf-8", "replace"))
+                        for chunk in iter(lambda: stream.read(64 * 1024), b""):
+                            diagnostics.write(chunk.decode("utf-8", "replace"))
+                        diagnostics.write("\n")
+    if exit_codes:
+        outcome["exit_code"] = next((code for code in exit_codes if code not in (0, 1)), max(exit_codes))
+        if len(exit_codes) > 1:
+            outcome["exit_codes"] = exit_codes
+    outcome["status"] = "partial" if len(errors) != before else "ok"
+    return outcome
+
+
 def parse_bandit_report(output: str | BinaryIO, files: Sequence[Path], root: Path,
                         sink: TextIO, errors: list[str]) -> dict[str, int]:
     """Normalize selected Bandit diagnostics without treating stderr as results.

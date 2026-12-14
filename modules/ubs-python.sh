@@ -18,7 +18,7 @@ set -Eeuo pipefail
 
 # Shared primitives (bead A1): locale export, json_escape, format contract,
 # NUL-safe file listing. Shipped and checksum-verified next to the modules.
-UBS_LIB_CHECKSUM="2add13d3187bb893fb834d10ede176f5541a27920f91cd1e8b58aad9c8d7b63f"
+UBS_LIB_CHECKSUM="53236119d636cfd5c1e58aa9b5f783c5773565367dd91cda742b91b628b61165"
 UBS_MODULE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -n "${UBS_VERIFIED_ASSET_DIR:-}" ]]; then
   if [[ -f "${UBS_VERIFIED_ASSET_DIR}/lib/ubs-common.sh" ]]; then
@@ -110,47 +110,21 @@ FORCE_COLOR=0
 
 init_colors() {
   if [[ "$USE_COLOR" -eq 1 ]]; then
-    RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'
+    RED='\033[0;31m'; YELLOW='\033[1;33m'
     MAGENTA='\033[0;35m'; CYAN='\033[0;36m'; WHITE='\033[1;37m'; GRAY='\033[0;90m'
     BOLD='\033[1m'; DIM='\033[2m'; RESET='\033[0m'
   else
-    RED=''; GREEN=''; YELLOW=''; BLUE=''; MAGENTA=''; CYAN=''; WHITE=''; GRAY=''
+    RED=''; YELLOW=''; MAGENTA=''; CYAN=''; WHITE=''; GRAY=''
     BOLD=''; DIM=''; RESET=''
   fi
 }
 init_colors
 : "$MAGENTA" "$CYAN"
 
-CHECK="✓"; CROSS="✗"; WARN="⚠"; INFO="ℹ"; BULLET="•"; FIRE="🔥"
+CROSS="✗"; WARN="⚠"; INFO="ℹ"; BULLET="•"; FIRE="🔥"
 
 say() { echo -e "$*"; }
 print_subheader() { say "\n${YELLOW}${BOLD}${BULLET} $1${RESET}"; }
-print_finding() {
-  local severity=$1
-  case $severity in
-    good)
-      local title=${2:-}
-      if [[ "${2:-}" =~ ^[0-9]+$ && -n "${3:-}" ]]; then title=$3; fi
-      say "  ${GREEN}${CHECK} OK${RESET} ${DIM}$title${RESET}"
-      ;;
-    info)
-      local count=$2 title=$3 desc="${4:-}"
-      say "  ${BLUE}${INFO} Info${RESET} ${WHITE}($count found)${RESET}"
-      say "    ${WHITE}$title${RESET}"
-      if [ -n "$desc" ]; then say "    ${DIM}$desc${RESET}" || true; fi
-      ;;
-    warn|warning)
-      # An analyzer that did not complete is reported here: silence would make
-      # incomplete coverage indistinguishable from a clean result (issue #103).
-      local count=$2 title=$3 desc="${4:-}"
-      say "  ${YELLOW}${WARN} Warning${RESET} ${WHITE}($count found)${RESET}"
-      say "    ${WHITE}$title${RESET}"
-      if [ -n "$desc" ]; then say "    ${DIM}$desc${RESET}" || true; fi
-      ;;
-    *)
-      ;;
-  esac
-}
 
 # ────────────────────────────────────────────────────────────────────────────
 # CLI Parsing & Configuration
@@ -455,24 +429,18 @@ if [[ "$ENABLE_UV_TOOLS" -eq 1 ]] && command -v uv >/dev/null 2>&1; then
   UVX_CMD=(uv tool run --quiet)
 fi
 
-# Optional-analyzer invocation status (issue #103). `|| true` used to discard
-# it entirely, so a Ruff that exited 2 without producing findings was reported
-# as "Ruff clean". UV_TOOL_STATUS is the process exit status; -1 means the tool
-# was not available at all, which is a coverage gap rather than a failure.
-UV_TOOL_STATUS=0
+# Structured collectors distinguish native findings from incomplete execution.
 UV_TOOL_ERRORS=()
 
 run_uv_tool_text() {
   local tool="$1"; shift
   local rc=0 helpers_dir=""
   local -a command_args=()
-  UV_TOOL_STATUS=0
   if [[ "$HAS_UV" -eq 1 ]]; then
     command_args=("${UVX_CMD[@]}" "$tool" "$@")
   elif command -v "$tool" >/dev/null 2>&1; then
     command_args=("$tool" "$@")
   else
-    UV_TOOL_STATUS=-1
     return 0
   fi
   # A nested GNU timeout creates a group outside the meta-runner's cleanup.
@@ -520,8 +488,7 @@ for error in errors:
 sys.exit(2 if errors else status)
 PYUVTOOL
   ) || rc=$?
-  UV_TOOL_STATUS="$rc"
-  return 0
+  return "$rc"
 }
 
 # Record an optional analyzer that was selected but did not complete.
@@ -549,7 +516,7 @@ import json
 import os
 from pathlib import Path
 import sys
-from ubs_core.external_tools import scan_python_audit, scan_python_bandit
+from ubs_core.external_tools import scan_python_audit, scan_python_bandit, scan_python_ruff
 from ubs_core.io import read_ndjson
 from ubs_core.py_scan import _legacy_report
 
@@ -557,10 +524,14 @@ tool, sink_path, project, timeout, summary_path, max_samples, list_path, exclude
 errors = []
 try:
     with open(sink_path, "a", encoding="utf-8") as sink:
-        if tool == "bandit":
+        if tool in {"bandit", "ruff"}:
             files = [Path(os.fsdecode(raw)) for raw in Path(list_path).read_bytes().split(b"\0") if raw]
-            outcome = scan_python_bandit(files, project, sink, float(timeout), errors,
-                                        command=command, excludes=excludes, diagnostics=sys.stdout)
+            if tool == "bandit":
+                outcome = scan_python_bandit(files, project, sink, float(timeout), errors,
+                                            command=command, excludes=excludes, diagnostics=sys.stdout)
+            else:
+                outcome = scan_python_ruff(files, project, sink, float(timeout), errors,
+                                          command=command, diagnostics=sys.stdout)
         else:
             outcome = scan_python_audit(project, sink, float(timeout), errors,
                                         command=command, diagnostics=sys.stdout)
@@ -597,13 +568,16 @@ if outcome["status"] == "skipped":
 elif not errors:
     if tool == "bandit":
         print(f"Bandit scan completed ({outcome['findings']} findings)")
+    elif tool == "ruff":
+        print(f"Ruff scan completed ({outcome['findings']} findings)")
     else:
         print(f"pip-audit audited {outcome['dependencies']} dependencies from {outcome['input']} "
               f"({outcome['vulnerabilities']} advisories)")
 for error in errors:
     print(error)
 if errors:
-    print(("Security" if tool == "bandit" else "Dependency") + " coverage is incomplete for this scan")
+    print({"bandit": "Security", "ruff": "Lint"}.get(tool, "Dependency")
+          + " coverage is incomplete for this scan")
 sys.exit(2 if errors else 0)
 PYOPTIONAL
   )
@@ -628,17 +602,17 @@ run_v2_uv_tools_py(){
     say "  ${GRAY}${INFO} uv extra analyzers disabled (--no-uv)${RESET}"
     return 0
   fi
-  local TOOL ruff_stdout ruff_stderr ruff_trimmed ruff_count ruff_parsed ruff_rc _EXC _ign_pats _pat _match
+  local TOOL _EXC _ign_pats _pat _match
   IFS=',' read -r -a UVLIST < <(printf '%s\n' "$UV_TOOLS")
   # Optional analyzers/provisioners own caches and scratch outside UBS. Check
   # the selected available tools before launching any of them in this mode.
-  # Structured Bandit/pip-audit collectors apply the same refusal after
+  # Structured Ruff/Bandit/pip-audit collectors apply the same refusal after
   # determining whether this scan has applicable inputs; skips never launch.
   if [[ "${UBS_KEEP_TEMP:-0}" == "1" ]]; then
     for TOOL in "${UVLIST[@]}"; do
-      [[ "$FORMAT" != "text" && "$TOOL" != "bandit" && "$TOOL" != "pip-audit" ]] && continue
+      [[ "$FORMAT" != "text" && "$TOOL" != "ruff" && "$TOOL" != "bandit" && "$TOOL" != "pip-audit" ]] && continue
       case "$TOOL" in
-        ruff|mypy|detect-secrets|safety)
+        mypy|detect-secrets|safety)
           if [[ "$HAS_UV" -eq 1 ]] || command -v "$TOOL" >/dev/null 2>&1; then
             echo "ERROR: UBS_KEEP_TEMP=1 cannot retain optional $TOOL/uv scratch; select --no-uv for static analysis or disable category 20." >&2
             record_uv_tool_failure "$TOOL refused: UBS_KEEP_TEMP=1 cannot retain external analyzer scratch"
@@ -651,78 +625,13 @@ run_v2_uv_tools_py(){
   for TOOL in "${UVLIST[@]}"; do
     # Structured optional findings share the native sink in every format.
     # The remaining legacy tools still expose text-only passthrough reports.
-    [[ "$FORMAT" != "text" && "$TOOL" != "bandit" && "$TOOL" != "pip-audit" ]] && continue
+    [[ "$FORMAT" != "text" && "$TOOL" != "ruff" && "$TOOL" != "bandit" && "$TOOL" != "pip-audit" ]] && continue
     case "$TOOL" in
       ruff)
         print_subheader "ruff (lint)"
-        ruff_stdout="$(mktemp -t ubs-ruff.XXXXXX 2>/dev/null || mktemp)"
-        ruff_stderr="$(mktemp -t ubs-ruff.XXXXXX 2>/dev/null || mktemp)"
-        # `ruff check` exits 0 with no violations, 1 with violations, and >=1
-        # other codes for an error (unparseable source, bad configuration).
-        # `--no-fix` because a project config that turns fixing on would let a
-        # scan rewrite the tree it was asked to inspect.
-        run_uv_tool_text ruff check "$PROJECT_DIR" --no-fix --output-format=json >"$ruff_stdout" 2>"$ruff_stderr"
-        ruff_rc="$UV_TOOL_STATUS"
-        ruff_trimmed="$(tr -d '[:space:]' <"$ruff_stdout" 2>/dev/null || true)"
-        ruff_count=0
-        ruff_parsed=0
-        if command -v python3 >/dev/null 2>&1 && [[ -s "$ruff_stdout" ]]; then
-          ruff_parsed=1
-          ruff_count=$(
-          if [[ "${UBS_KEEP_TEMP:-0}" == "1" ]]; then
-            BASH_COMPAT="${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"
-          fi
-          python3 - "$ruff_stdout" <<'PYRUFF'
-import json, sys
-try:
-    data = json.load(open(sys.argv[1], encoding="utf-8"))
-except Exception:
-    print(-1)
-    sys.exit(0)
-print(len(data) if isinstance(data, list) else -1)
-PYRUFF
-)
+        if ! run_python_tool_py ruff "$sink" "$summary" "$list_file"; then
+          record_uv_tool_failure "ruff lint coverage is incomplete"
         fi
-        if [[ "$ruff_rc" -eq -1 ]]; then
-          say "  ${GRAY}${INFO} ruff not available; lint coverage not collected${RESET}"
-        elif [[ -z "$ruff_trimmed" ]]; then
-          # An attempted invocation without its required result document has
-          # incomplete coverage, including provisioning failures and timeouts.
-          print_finding "warn" 1 "Ruff produced no result document (exit $ruff_rc)" "Lint coverage is incomplete for this scan"
-          if [[ -s "$ruff_stderr" ]]; then
-            say "  ${DIM}ruff stderr:${RESET}"
-            cat "$ruff_stderr" 2>/dev/null || true
-          fi
-          record_uv_tool_failure "ruff produced no result document (exit $ruff_rc)"
-        elif [[ "$ruff_rc" -ne 0 && "$ruff_rc" -ne 1 ]]; then
-          # A failed invocation is never "clean", whatever it printed.
-          cat "$ruff_stdout" 2>/dev/null || true
-          print_finding "warn" 1 "Ruff did not complete (exit $ruff_rc)" "Lint coverage is incomplete for this scan"
-          say "  ${DIM}ruff stderr:${RESET}"
-          cat "$ruff_stderr" 2>/dev/null || true
-          record_uv_tool_failure "ruff exited $ruff_rc"
-        elif [[ "$ruff_parsed" -eq 1 && "${ruff_count:-0}" -lt 0 ]]; then
-          print_finding "warn" 1 "Ruff output could not be parsed" "Expected a JSON array from --output-format=json"
-          record_uv_tool_failure "ruff produced unparseable output"
-        elif [[ "$ruff_parsed" -eq 1 ]] \
-             && { [[ "$ruff_rc" -eq 0 && "${ruff_count:-0}" -gt 0 ]] || [[ "$ruff_rc" -eq 1 && "${ruff_count:-0}" -eq 0 ]]; }; then
-          # Exit status and result document disagree: neither can be trusted.
-          # Only checked when the document was actually parsed — without
-          # python3 the count is unknown, not zero.
-          print_finding "warn" 1 "Ruff exit status contradicts its output" "exit $ruff_rc with $ruff_count finding(s)"
-          record_uv_tool_failure "ruff exit $ruff_rc contradicts $ruff_count finding(s)"
-        elif [[ "$ruff_trimmed" == "[]" ]]; then
-          print_finding "good" "Ruff clean"
-        else
-          cat "$ruff_stdout" 2>/dev/null || true
-          if [[ -s "$ruff_stderr" ]]; then
-            say "  ${DIM}ruff stderr:${RESET}"
-            cat "$ruff_stderr" 2>/dev/null || true
-          fi
-          print_finding "info" "$ruff_count" "Ruff emitted findings" "Review ruff output above"
-          UV_EXTRA_INFO=$((UV_EXTRA_INFO + ruff_count))
-        fi
-        ubs_remove_temp -f "$ruff_stdout" "$ruff_stderr" 2>/dev/null || true
         ;;
       bandit)
         print_subheader "bandit (security)"

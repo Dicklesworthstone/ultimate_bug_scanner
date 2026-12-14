@@ -47,6 +47,15 @@ def bandit_diagnostic(**changes: object) -> dict:
     return result
 
 
+def ruff_diagnostic(**changes: object) -> dict:
+    """Ruff's located JSON diagnostic; source fixtures are never executed."""
+    result = {"filename": "sample.py", "code": "F821", "message": "Undefined name `missing`",
+              "location": {"row": 2, "column": 3}, "end_location": {"row": 2, "column": 10},
+              "fix": None, "url": "https://docs.astral.sh/ruff/rules/undefined-name/"}
+    result.update(changes)
+    return result
+
+
 def uv_lock(*pins: tuple[str, str], revision: int = 3) -> str:
     return f"version = 1\nrevision = {revision}\n" + "".join(
         f'\n[[package]]\nname = {json.dumps(name)}\nversion = {json.dumps(version)}\n'
@@ -63,6 +72,160 @@ def pipenv_lock(default, **categories):
     return {"_meta": {"pipfile-spec": 6, "sources": [
         {"name": "pypi", "url": "https://pypi.org/simple", "verify_ssl": True}]},
         "default": default, "develop": {}, **categories}
+
+
+class RuffResults(unittest.TestCase):
+    def setUp(self):
+        artifacts = ROOT / "test-suite/artifacts"
+        artifacts.mkdir(exist_ok=True)
+        self.root = Path(tempfile.mkdtemp(prefix="ruff-results-", dir=artifacts))
+        self.source = self.root / "sample.py"
+        self.source.write_text("first = 1\nsecond = 2\n")
+
+    def parse(self, rows=(), *, raw=None):
+        sink, errors = io.StringIO(), []
+        counts = external_tools.parse_ruff_report(
+            json.dumps(list(rows)) if raw is None else raw, [self.source], self.root, sink, errors)
+        return counts, [json.loads(line) for line in sink.getvalue().splitlines()], errors
+
+    def test_rule_identity_locations_and_native_metadata_survive(self):
+        counts, records, errors = self.parse([
+            ruff_diagnostic(name="undefined-name", severity="error"),
+            ruff_diagnostic(code=None, name="preview-rule", severity="warning"),
+        ])
+        self.assertFalse(errors, errors)
+        self.assertEqual(counts, {"reported": 2, "findings": 2})
+        self.assertEqual([(row["rule"], row["severity"], row["line"], row["col"]) for row in records],
+                         [("py.ruff.F821", "warning", 2, 3), ("py.ruff.preview-rule", "warning", 2, 3)])
+        self.assertEqual(records[0]["extras"]["severity"], "error")
+        self.assertEqual(records[0]["extras"]["end_col"], 10)
+        self.assertTrue(all(row["path"] == str(self.source) for row in records))
+
+    def test_selection_and_suppression_preserve_reported_count(self):
+        self.source.write_text("first = 1\nsecond = 2  # ubs:ignore[py.ruff.F821]\n")
+        counts, records, errors = self.parse([ruff_diagnostic(), ruff_diagnostic(filename="other.py")])
+        self.assertEqual(counts, {"reported": 2, "findings": 0})
+        self.assertFalse(records)
+        self.assertFalse(errors, errors)
+
+    def test_missing_invalid_and_truncated_reports_never_pass_silently(self):
+        row = json.dumps(ruff_diagnostic())
+        for raw in ("", " \n", "{}", "null", "not-json"):
+            with self.subTest(raw=raw):
+                counts, records, errors = self.parse(raw=raw)
+                self.assertTrue(errors)
+                self.assertEqual(counts["findings"], 0)
+                self.assertFalse(records)
+        for raw in ("[" + row + ",", "[" + row + "] trailing", io.BytesIO(("[" + row + ",").encode() + b"\xff")):
+            with self.subTest(raw=raw):
+                counts, records, errors = self.parse(raw=raw)
+                self.assertTrue(errors)
+                self.assertEqual(counts, {"reported": 1, "findings": 1})
+                self.assertEqual(records[0]["rule"], "py.ruff.F821")
+        for row in (ruff_diagnostic(location={"row": True, "column": 1}),
+                    ruff_diagnostic(code=0), ruff_diagnostic(cell=1),
+                    ruff_diagnostic(end_location={"row": 1, "column": 1})):
+            with self.subTest(row=row):
+                counts, records, errors = self.parse([row, ruff_diagnostic()])
+                self.assertTrue(errors)
+                self.assertEqual(counts["findings"], 1)
+                self.assertEqual(len(records), 1)
+
+    def test_source_errors_remain_partial_even_when_suppressed(self):
+        for code in (None, "invalid-syntax", "E999", "E902", "io-error"):
+            with self.subTest(code=code):
+                rule = code or "unclassified"
+                self.source.write_text(f"first = 1\nsecond = 2  # ubs:ignore[py.ruff.{rule}]\n")
+                counts, records, errors = self.parse([ruff_diagnostic(code=code)])
+                self.assertTrue(errors)
+                self.assertEqual(counts, {"reported": 1, "findings": 0})
+                self.assertFalse(records)
+
+    def scan(self, outputs, *, files=None, timeout=10):
+        calls, errors, sink = [], [], io.StringIO()
+
+        @contextmanager
+        def execute(tool, argv, root, remaining, problems, **kwargs):
+            calls.append((tool, argv, root, remaining, kwargs))
+            code, stdout, stderr = outputs[len(calls) - 1]
+            yield external_tools.ToolStreamOutput(code, io.BytesIO(stdout.encode()), stderr)
+
+        with patch.object(external_tools, "run_command_stream", execute), \
+                patch.dict(os.environ, {"UBS_KEEP_TEMP": "0", "RUFF_OUTPUT_FILE": "must-not-write.json"}):
+            outcome = external_tools.scan_python_ruff(
+                [self.source] if files is None else files, str(self.root), sink, timeout, errors, command=["ruff"])
+        return outcome, [json.loads(line) for line in sink.getvalue().splitlines()], errors, calls
+
+    def test_exit_contract_preserves_valid_prefix_and_checks_raw_count(self):
+        row = json.dumps([ruff_diagnostic()])
+        for code, output, status, count in ((0, "[]", "ok", 0), (1, row, "ok", 1),
+                                           (0, row, "partial", 1), (1, "[]", "partial", 0),
+                                           (2, row, "partial", 1), (0, "", "partial", 0)):
+            with self.subTest(code=code, output=output):
+                outcome, records, errors, calls = self.scan([(code, output, "native context")])
+                self.assertEqual(outcome["status"], status)
+                self.assertEqual(bool(errors), status == "partial", errors)
+                self.assertEqual(len(records), count)
+                self.assertNotIn("RUFF_OUTPUT_FILE", calls[0][4]["env"])
+        self.source.write_text("first = 1\nsecond = 2  # ubs:ignore[py.ruff.F821]\n")
+        outcome, records, errors, _calls = self.scan([(1, row, "")])
+        self.assertEqual(outcome["status"], "ok")
+        self.assertFalse(records)
+        self.assertFalse(errors, errors)
+
+    def test_batches_share_one_deadline_and_never_expand_selected_files(self):
+        files = [self.root / f"selected-{i}.py" for i in range(51)]
+        with patch.object(external_tools.time, "monotonic", side_effect=[1, 1, 5]):
+            outcome, _records, errors, calls = self.scan([(0, "[]", "")], files=files, timeout=4)
+        self.assertEqual(outcome["status"], "partial")
+        self.assertIn("shared scan deadline", " ".join(errors))
+        self.assertEqual(len(calls), 1)
+        argv = calls[0][1]
+        self.assertEqual(argv[argv.index("--") + 1:], list(map(str, files[:50])))
+        for timeout in (0, -1, float("inf"), float("nan")):
+            outcome, _records, errors, calls = self.scan([], timeout=timeout)
+            self.assertEqual(outcome["status"], "partial")
+            self.assertTrue(errors)
+            self.assertFalse(calls)
+
+    def test_absent_empty_and_retained_scans_do_not_launch(self):
+        for files, command, retention, status in (([], ["ruff"], "0", "skipped"),
+                                                  ([self.source], [], "0", "skipped"),
+                                                  ([self.source], ["ruff"], "1", "partial")):
+            with self.subTest(status=status), patch.object(external_tools, "run_command_stream") as execute, \
+                    patch.dict(os.environ, {"UBS_KEEP_TEMP": retention}):
+                errors = []
+                outcome = external_tools.scan_python_ruff(
+                    files, str(self.root), io.StringIO(), 10, errors, command=command)
+                self.assertEqual(outcome["status"], status)
+                execute.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("ruff"), "requires real Ruff")
+    def test_real_ruff_preserves_sources_policy_and_current_configuration(self):
+        self.source.write_text("import os\nvalue = 1\n")
+        ignored = self.root / "ignored.py"
+        ignored.write_text("missing\n")
+        config = self.root / "ruff.toml"
+        config.write_text('fix = true\nfix-only = true\nexclude = ["ignored.py"]\n[lint]\nselect = ["F401"]\n')
+        original = self.source.read_bytes()
+        report_path = self.root / "must-not-write.json"
+        for selected, count in (("F401", 1), ("F821", 0)):
+            config.write_text(f'fix = true\nfix-only = true\nexclude = ["ignored.py"]\n[lint]\nselect = ["{selected}"]\n')
+            sink, errors = io.StringIO(), []
+            with patch.dict(os.environ, {"UBS_KEEP_TEMP": "0", "RUFF_OUTPUT_FILE": str(report_path)}):
+                outcome = external_tools.scan_python_ruff(
+                    [self.source, ignored], str(self.root), sink, 10, errors, command=[shutil.which("ruff")])
+            self.assertFalse(errors, errors)
+            self.assertEqual((outcome["status"], outcome["findings"]), ("ok", count))
+            self.assertEqual(self.source.read_bytes(), original)
+            self.assertFalse(report_path.exists())
+            self.assertNotIn(str(ignored), sink.getvalue())
+        self.source.write_text("value = (\n")
+        errors = []
+        outcome = external_tools.scan_python_ruff(
+            [self.source], str(self.root), io.StringIO(), 10, errors, command=[shutil.which("ruff")])
+        self.assertEqual(outcome["status"], "partial")
+        self.assertTrue(errors)
 
 
 class BanditResults(unittest.TestCase):
@@ -1179,20 +1342,20 @@ sys.exit(int(os.environ.get("AUDIT_EXIT", "2")))
         self.assertEqual(len(self.calls.read_text().splitlines()), 6)
         self.assertGreater(summary["extras"]["profile"]["cache_hits"], 0)
 
-    def bandit_public_scan(self, *, meta=False, format="text", args=(), **env):
-        number = getattr(self, "bandit_runs", 0) + 1
-        self.bandit_runs = number
-        artifact = self.root / f"bandit-{number}-{meta}-{format}"
+    def python_tool_public_scan(self, *, tool="bandit", target=None, meta=False, format="text", args=(), **env):
+        number = getattr(self, "optional_runs", 0) + 1
+        self.optional_runs = number
+        artifact = self.root / f"{tool}-{number}-{meta}-{format}"
         summary = artifact.with_suffix(".summary.json")
         if meta:
-            command = [str(ROOT / "ubs"), str(self.project), "--only=python",
+            command = [str(ROOT / "ubs"), str(target or self.project), "--only=python",
                        f"--format={format}", "--ci", f"--report-json={summary}"]
         else:
-            command = [str(ROOT / "modules/ubs-python.sh"), str(self.project),
-                       f"--format={format}", "--uv-tools=bandit", f"--summary-json={summary}"]
+            command = [str(ROOT / "modules/ubs-python.sh"), str(target or self.project),
+                       f"--format={format}", f"--uv-tools={tool}", f"--summary-json={summary}"]
         command.extend(args)
         proc = subprocess.run(command, cwd=self.root,
-                              env={**self.env, "UV_TOOLS": "bandit", **env},
+                              env={**self.env, "UV_TOOLS": tool, **env},
                               capture_output=True, text=True, timeout=60, check=False)
         artifact.with_suffix(".stdout").write_text(proc.stdout)
         artifact.with_suffix(".stderr").write_text(proc.stderr)
@@ -1224,6 +1387,113 @@ sys.exit(config["exit"])
         target.write_text(script)
         target.chmod(0o755)
 
+    def ruff_tool(self, results=(), *, code=0, stderr="", raw=None):
+        config = {"stdout": json.dumps(list(results)) if raw is None else raw,
+                  "stderr": stderr, "exit": code}
+        (self.root / "ruff-config.json").write_text(json.dumps(config))
+        target = self.bin / "ruff"
+        target.write_text(f"#!{sys.executable}\n" + r'''
+import json, os, sys
+from pathlib import Path
+calls = Path(os.environ["AUDIT_CALLS"])
+with calls.open("a") as stream:
+    stream.write(json.dumps(sys.argv[1:]) + "\n")
+config = json.loads(calls.with_name("ruff-config.json").read_text())
+sys.stdout.write(config["stdout"])
+sys.stderr.write(config["stderr"])
+sys.exit(config["exit"])
+''')
+        target.chmod(0o755)
+
+    def test_ruff_clean_and_findings_agree_in_every_public_format(self):
+        self.source.write_text("first = 1\nsecond = 2\n")
+        for code, diagnostics in ((0, []), (1, [ruff_diagnostic()])):
+            self.ruff_tool(diagnostics, code=code, stderr="non-fatal Ruff note\n")
+            for meta in (False, True):
+                for format in ("text", "json", "sarif"):
+                    with self.subTest(code=code, meta=meta, format=format):
+                        proc, summary = self.python_tool_public_scan(
+                            tool="ruff", meta=meta, format=format, args=("--fail-on-warning",))
+                        self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+                        self.assertEqual(summary["status"], "ok", summary)
+                        counts = summary["totals"] if meta else summary
+                        self.assertEqual((counts["critical"], counts["warning"]), (0, len(diagnostics)))
+                        scan = summary["scanners"][0] if meta else summary
+                        outcome, = scan["extras"]["external_tools"]
+                        self.assertEqual((outcome["tool"], outcome["status"], outcome["findings"]),
+                                         ("ruff", "ok", len(diagnostics)))
+                        self.assertIn("non-fatal Ruff note", outcome["stderr_preview"])
+                        key = "rule_id" if meta else "rule"
+                        rows = [row for row in summary.get("findings", []) if row[key] == "py.ruff.F821"]
+                        self.assertEqual(len(rows), len(diagnostics))
+                        if rows and meta:
+                            self.assertEqual((rows[0]["line"], rows[0]["col"]), (2, 3))
+                        elif rows:
+                            self.assertEqual((rows[0]["count"], rows[0]["samples"][0]["line"]), (1, 2))
+                        if format == "json":
+                            self.assertEqual(json.loads(proc.stdout)["status"], "ok")
+                        elif format == "sarif":
+                            runs = json.loads(proc.stdout)["runs"]
+                            rows = [row for run in runs for row in run.get("results", [])
+                                    if row["ruleId"] == "py.ruff.F821"]
+                            self.assertEqual(len(rows), len(diagnostics))
+                            self.assertFalse(any(inv.get("executionSuccessful") is False
+                                                 for run in runs for inv in run.get("invocations", [])))
+                            if rows:
+                                region = rows[0]["locations"][0]["physicalLocation"]["region"]
+                                self.assertEqual((region["startLine"], region["startColumn"]), (2, 3))
+                        elif diagnostics:
+                            self.assertIn("Ruff F821", proc.stdout)
+        calls = [json.loads(raw) for raw in self.calls.read_text().splitlines()]
+        self.assertEqual(len(calls), 12)
+        for argv in calls:
+            self.assertIn("--no-fix", argv)
+            self.assertIn("--no-fix-only", argv)
+            self.assertIn("--no-cache", argv)
+            self.assertEqual(argv[argv.index("--") + 1:], [str(self.source)])
+
+    def test_ruff_selection_and_suppression_do_not_widen_or_fail_the_scan(self):
+        self.source.write_text("first = 1\nsecond = 2  # ubs:ignore[py.ruff.F821]\n")
+        sibling = self.project / "unselected.py"
+        sibling.write_text("value = 1\n")
+        self.ruff_tool([ruff_diagnostic(), ruff_diagnostic(filename=str(sibling))], code=1)
+        for meta in (False, True):
+            for format in ("text", "json", "sarif"):
+                with self.subTest(meta=meta, format=format):
+                    proc, summary = self.python_tool_public_scan(
+                        tool="ruff", target=self.source, meta=meta, format=format)
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertEqual(summary["status"], "ok", summary)
+                    scan = summary["scanners"][0] if meta else summary
+                    outcome, = scan["extras"]["external_tools"]
+                    self.assertEqual((outcome["selected_files"], outcome["reported"], outcome["findings"]),
+                                     (1, 2, 0))
+                    counts = summary["totals"] if meta else summary
+                    self.assertEqual((counts["critical"], counts["warning"]), (0, 0))
+                    self.assertFalse(summary.get("findings", []))
+        for raw in self.calls.read_text().splitlines():
+            argv = json.loads(raw)
+            self.assertEqual(argv[argv.index("--") + 1:], [str(self.source)])
+
+    def test_ruff_resolution_failure_reaches_every_public_format(self):
+        self.failure_tool("ruff", uv=True)
+        for meta in (False, True):
+            for format in ("text", "json", "sarif"):
+                with self.subTest(meta=meta, format=format):
+                    proc, summary = self.python_tool_public_scan(
+                        tool="ruff", meta=meta, format=format, AUDIT_MODE="resolution-error", AUDIT_EXIT="1")
+                    self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                    self.assertEqual(summary["status"], "partial", summary)
+                    self.assertIn("No matching distribution found", proc.stdout + proc.stderr)
+                    key = "rule_id" if meta else "rule"
+                    self.assertIn("python.lifecycle.file_handle", {row[key] for row in summary["findings"]})
+                    scan = summary["scanners"][0] if meta else summary
+                    self.assertEqual(scan["extras"]["external_tools"][0]["status"], "partial")
+                    if format == "sarif":
+                        self.assertTrue(any(inv.get("executionSuccessful") is False
+                                            for run in json.loads(proc.stdout)["runs"]
+                                            for inv in run.get("invocations", [])))
+
     def test_bandit_clean_and_findings_agree_in_every_public_format(self):
         self.source.write_text("first = 1\nsecond = 2\n")
         for code, diagnostics in ((0, []), (1, [bandit_diagnostic()])):
@@ -1231,7 +1501,7 @@ sys.exit(config["exit"])
             for meta in (False, True):
                 for format in ("text", "json", "sarif"):
                     with self.subTest(code=code, meta=meta, format=format):
-                        proc, summary = self.bandit_public_scan(meta=meta, format=format)
+                        proc, summary = self.python_tool_public_scan(meta=meta, format=format)
                         self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
                         self.assertEqual(summary["status"], "ok", summary)
                         counts = summary["totals"] if meta else summary
@@ -1279,7 +1549,7 @@ sys.exit(config["exit"])
         for meta in (False, True):
             for format in ("text", "json", "sarif"):
                 with self.subTest(meta=meta, format=format):
-                    proc, summary = self.bandit_public_scan(
+                    proc, summary = self.python_tool_public_scan(
                         meta=meta, format=format, AUDIT_MODE="resolution-error", AUDIT_EXIT="1")
                     self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
                     self.assertEqual(summary["status"], "partial", summary)
@@ -1788,8 +2058,10 @@ sys.exit(CODE)
         self.assertEqual(summary["status"], "ok", summary)
         self.assertNotIn("module_error", summary)
         self.assertGreater(summary["extras"]["profile"]["cache_hits"], 0)
-        self.assertIn('"code": "F401"', proc.stdout)
-        self.assertIn("Ruff emitted findings", proc.stdout)
+        self.assertIn("Ruff F401", proc.stdout)
+        self.assertIn("py.ruff.F401", {row["rule"] for row in summary["findings"]})
+        self.assertGreater(summary["warning"], 0)
+        self.assertIn("Ruff scan completed", proc.stdout)
         self.assertNotIn("analysis incomplete", proc.stderr)
 
     def test_retention_skips_inapplicable_dependency_audits_without_launching_tools(self):

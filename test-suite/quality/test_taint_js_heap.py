@@ -8012,6 +8012,16 @@ class HeapTaintTests(unittest.TestCase):
             ('opaque-bound', 'const items=[req.query.html];\n'
              'Array.prototype.fill.apply(items,["clean",offset]);\nres.send(items[0]);\n',
              [('javascript.taint.xss', 3, 1)], True, 'Array.fill'),
+            ('descriptor-apply', 'res.send(req.query.html);\n'
+             'const items=["safe"]; const args=["clean"];\n'
+             'Object.defineProperty(args,"3",{get(){return 0;}});\n'
+             'Array.prototype.fill.apply(items,args);\n',
+             [('javascript.taint.xss', 1, 1)], True, 'Array.fill'),
+            ('descriptor-reflect', 'const items=[req.query.html]; const observed=[];\n'
+             'const args={0:"clean",1:0,2:1,length:4};\n'
+             'Object.defineProperty(args,"3",{get(){observed.push(items[0]);return 0;}});\n'
+             'Reflect.apply(Array.prototype.fill,items,args);\nres.send(observed[0]);\n',
+             [], True, 'Array.fill'),
         )
         artifacts = ROOT / 'test-suite/artifacts/javascript-fill-apply-public'
         artifacts.mkdir(parents=True, exist_ok=True)
@@ -8025,6 +8035,55 @@ class HeapTaintTests(unittest.TestCase):
                 with self.subTest(case=name, meta=meta, format=fmt):
                     self.sort_public_report(target, project / f'{meta}-{fmt}', meta=meta, fmt=fmt,
                                             expected=expected, partial=partial, partial_reason=reason)
+
+    def test_fill_descriptor_lookup_limits_survive_borrowed_and_captured_dispatch(self):
+        calls = (
+            'items.fill("clean")',
+            'Array.prototype.fill.call(items,"clean")',
+            'Array.prototype.fill.apply(items,args)',
+            '[].fill.apply(items,args)',
+            'const late=Array.prototype.fill; late.apply(items,args)',
+            'early.apply(items,args)',
+            'Reflect.apply(Array.prototype.fill,items,args)',
+            'Reflect.apply(early,items,args)',
+        )
+        for call in calls:
+            for descriptor in ('{get(){return 0;}}', '{get:function(){return 0;}}'):
+                with self.subTest(call=call, descriptor=descriptor):
+                    self.assert_fill_partial('res.send(req.query.html); '
+                        'const items=["safe"]; const args=["clean"]; '
+                        'const early=Array.prototype.fill; '
+                        'Object.defineProperty(args,"3",' + descriptor + '); ' + call + ';', 'xss')
+
+    def test_fill_apply_ignored_getter_arguments_cannot_report_complete_cleanup(self):
+        for args in ('["clean"]', '{0:"clean",1:0,2:1,length:4}'):
+            for call in ('Array.prototype.fill.apply(items,args)',
+                         'Reflect.apply(Array.prototype.fill,items,args)'):
+                with self.subTest(args=args, call=call):
+                    source = ('res.send(req.query.html); const items=[req.query.html]; '
+                        'const observed=[]; const args=' + args + '; '
+                        'Object.defineProperty(args,"3",{get(){observed.push(items[0]);return 0;}}); '
+                        + call + '; res.send(observed[0]);')
+                    self.assert_runtime_sends(source, ['review-input', 'review-input'])
+                    self.assert_fill_partial(source, 'xss')
+
+    def test_fill_descriptor_installed_adapter_effects_remain_incomplete(self):
+        source = ('const items=["safe"]; '
+                  'Object.defineProperty(Function.prototype,"call",'
+                  '{value:function(){items[0]=req.query.html;},configurable:true}); '
+                  'Array.prototype.fill.call(items,"clean"); res.send(items[0]);')
+        self.assert_runtime_sends(source, ['review-input'])
+        self.assert_fill_partial(source)
+
+    def test_fill_borrowed_lookup_after_plain_data_descriptors_remains_precise(self):
+        for call in ('Array.prototype.fill.call(items,"clean")',
+                     'Array.prototype.fill.apply(items,["clean"])',
+                     'Reflect.apply(Array.prototype.fill,items,["clean"])'):
+            with self.subTest(call=call):
+                source = ('const box={}; Object.defineProperty(box,"label",{value:"safe"}); '
+                          'const items=[req.query.html]; ' + call + '; res.send(items[0]);')
+                self.assert_runtime_sends(source, ['clean'])
+                self.scan(source)
 
     def test_fill_opaque_bounds_keep_evidence_and_report_incomplete(self):
         self.assert_fill_partial('const items = [req.query.html]; '
@@ -8963,7 +9022,15 @@ class BorrowedArrayFillTests(unittest.TestCase):
             )
             self.assertEqual(node.returncode, 0, node.stdout + node.stderr)
             self.assertIn('<UNTRUSTED>', node.stdout, node.stdout)
-        self.assertEqual([f[0] for f in self.scan_file(defineprop_body)], ['js.taint.xss'])
+        # Descriptor-installed adapters are not executed by the native model.
+        # Preserve the independent finding without certifying completeness.
+        with tempfile.TemporaryDirectory(prefix='ubs-fill-adapter-') as tmp:
+            path = Path(tmp) / 'case.js'
+            path.write_text(defineprop_body, encoding='utf-8')
+            findings = []
+            with self.assertRaisesRegex(taint_js.AnalysisLimit, 'Array.fill'):
+                findings.extend(taint_js.scan_file_findings(path))
+        self.assertEqual([finding[0] for finding in findings], ['js.taint.xss'])
         delete_body = 'delete Function.prototype.call; const a = [req.query.html]; Array.prototype.fill.call(a, "clean"); res.send(a[0]);'
         if node_bin is not None:
             node = subprocess.run(

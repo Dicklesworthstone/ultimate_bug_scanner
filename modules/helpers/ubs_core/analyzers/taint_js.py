@@ -1756,6 +1756,12 @@ class _Flow:
                 continue
             if key in {'at', 'fill'} and (ref in state.array_lengths or ref == ('builtin', 'Array.prototype')):
                 prototype = state.heap.get(('builtin', 'Array.prototype'), {})
+                if key == 'fill' and any(name in slots or name in prototype for name in (
+                        None, _ARRAY_WRITE_CONTRACT, _METHOD_LOOKUP_CONTRACT, '__proto__')):
+                    # Losing the native identity is uncertainty, not evidence
+                    # of a clean callable. Borrowed and reflective calls need
+                    # this limit even when no native dispatch remains.
+                    self.incomplete.add('Array.fill property access requires ordinary member lookup')
                 if not any(name in slots or name in prototype for name in (
                         key, None, _ARRAY_WRITE_CONTRACT, _METHOD_LOOKUP_CONTRACT, '__proto__')):
                     builtin_ref = _ARRAY_AT if key == 'at' else _ARRAY_FILL

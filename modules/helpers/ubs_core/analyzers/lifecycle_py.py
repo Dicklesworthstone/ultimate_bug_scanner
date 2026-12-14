@@ -44,6 +44,10 @@ TASK_SUPERVISOR_SIGS = {
 
 # Avoid materializing exponentially growing aliases such as [*xs, *xs].
 MAX_GROUP_MEMBERS = 2048
+COLLECTION_METHODS = {"append", "add", "clear", "pop", "extend", "remove", "discard", "insert", "copy"}
+STACK_METHODS = {"push", "callback", "enter_context", "pop_all", "close", "aclose",
+                 "push_async_callback", "push_async_exit", "enter_async_context"}
+CAPTURED_METHODS = COLLECTION_METHODS | STACK_METHODS | set().union(*RELEASE_METHODS.values())
 
 MESSAGE_TEMPLATES = {
     "file_handle": "File handle {name} opened without context manager or close()",
@@ -84,7 +88,7 @@ class Binding:
     """A resource, collection, supervisor, or context owner; not binding history."""
 
     __slots__ = ("records", "items", "ordered", "awaited", "cancel_children", "context", "closes_context", "symbol",
-                 "releases", "mutable", "bulk", "wait_group", "method", "possible")
+                 "releases", "mutable", "bulk", "wait_group", "method", "possible", "stack", "async_stack_op")
 
     def __init__(
         self,
@@ -97,6 +101,8 @@ class Binding:
         wait_group: Optional[Binding] = None,
         method: Optional[tuple[Binding, str]] = None,
         possible: frozenset[Binding] = frozenset(),
+        stack: Optional[str] = None,
+        async_stack_op: Optional[tuple[Binding, Optional[Binding]]] = None,
         awaited: Optional[tuple[Binding, ...]] = None,
         cancel_children: bool = False,
         context: Optional[Binding] = None,
@@ -114,6 +120,8 @@ class Binding:
         self.wait_group = wait_group
         self.method = method
         self.possible = possible
+        self.stack = stack
+        self.async_stack_op = async_stack_op
         self.awaited = awaited
         self.cancel_children = cancel_children
         self.context = context
@@ -152,7 +160,14 @@ class Flow:
         return other
 
     def members(self, binding: Binding) -> Optional[tuple[Binding, ...]]:
+        # A stack shares the append-only tracking used for collections, but
+        # its callbacks are not exposed as iterable or indexable handles.
+        if binding.stack:
+            return None
         return self.writes.get(binding, (binding.items, binding))[0]
+
+    def registrations(self, stack: Binding) -> Optional[tuple[Binding, ...]]:
+        return self.writes.get(stack, (stack.items, stack))[0]
 
     def replace(self, binding: Binding, items: Optional[tuple[Binding, ...]], *, append: bool = False) -> None:
         epoch = self.writes.get(binding, (None, binding))[1] if append else object()
@@ -170,7 +185,8 @@ class Flow:
         symbol = left.symbol if left.symbol == right.symbol else None
         releases = tuple(set(left.releases).intersection(right.releases))
         possible = (left.possible | right.possible
-                    | frozenset(b for b in (left, right) if b.mutable))
+                    | frozenset(b for b in (left, right) if b.mutable or b.stack)
+                    | frozenset(b.method[0] for b in (left, right) if b.method and b.method[1] == "pop_all"))
         if not records and not symbol and not releases and not possible:
             return UNKNOWN_BINDING
         return Binding(records, symbol=symbol, releases=releases, possible=possible)
@@ -178,7 +194,10 @@ class Flow:
     def _append_join(self, binding: Binding, other: Flow, result: Flow) -> None:
         left, epoch = self.writes.get(binding, (binding.items, binding))
         right, other_epoch = other.writes.get(binding, (binding.items, binding))
-        if epoch is not other_epoch or left is None or right is None:
+        # A stack can be emptied and closed on just one branch. Keep only
+        # callbacks proven to cover the remaining live sites, without
+        # claiming append-only growth across the move.
+        if (epoch is not other_epoch and not binding.stack) or left is None or right is None:
             result.replace(binding, None)
             return
         # Keep the identical prefix. A branch-local addition covers only a
@@ -191,7 +210,7 @@ class Flow:
         b = {r for item in right[prefix:] for r in item.records if item.bulk or r not in other.repeated}
         owned = ((a & b) | (a - other.pending - other.repeated) | (b - self.pending - self.repeated))
         summary = Binding(records=frozenset(owned), bulk=True)
-        result.writes[binding] = (left[:prefix] + (summary,), epoch)
+        result.writes[binding] = (left[:prefix] + (summary,), epoch if epoch is other_epoch else object())
 
     def join(self, other: Flow) -> Flow:
         if not self.live:
@@ -223,6 +242,7 @@ class Scope:
         self.breaks = Flow(live=False)
         self.continues = Flow(live=False)
         self.acquired: set[ResourceRecord] = set()
+        self.detaches: set[Binding] = set()
         self.loop_entries: list[Flow] = []
         self.attribute_children: dict[str, set[str]] = {}
         self.globals: set[str] = set()
@@ -395,8 +415,8 @@ class Analyzer(ast.NodeVisitor):
         finally:
             self.scope_stack.pop()
         exits = scope.finish()
-        if exits.deferred and not isinstance(node, ast.Lambda):
-            self._bind_name(node.name, Binding(releases=tuple(exits.deferred)))
+        if (exits.deferred or scope.detaches) and not isinstance(node, ast.Lambda):
+            self._bind_name(node.name, Binding(releases=tuple(exits.deferred), possible=frozenset(scope.detaches)))
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         for value in (*node.decorator_list, *node.bases):
@@ -768,11 +788,15 @@ class Analyzer(ast.NodeVisitor):
         self._visit_with(node.items, node.body, is_async=True)
 
     def _visit_with(self, items: list[ast.withitem], body: list[ast.stmt], *, is_async: bool) -> None:
+        stacks = []
         for item in items:
             self.visit(item.context_expr)
             binding = self._binding_from_expr(item.context_expr)
             entered = UNKNOWN_BINDING
-            if binding.context is not None:
+            if binding.stack == ("AsyncExitStack" if is_async else "ExitStack"):
+                stacks.append(binding)
+                entered = binding
+            elif binding.context is not None:
                 if not is_async or not binding.closes_context:
                     entered = binding.context
                     if binding.closes_context:
@@ -788,7 +812,25 @@ class Analyzer(ast.NodeVisitor):
             if item.optional_vars is not None:
                 for name, bound in self._target_bindings(item.optional_vars, entered):
                     self._bind_name(name, bound)
+        if not stacks:
+            self._block(body)
+            return
+        # A stack's registrations are dynamic. Run the callbacks that are
+        # still registered on each exit, even if the name was rebound. Keep
+        # exits which bypassed this with statement out of the cleanup.
+        scope = self.current_scope
+        previous = scope.returns, scope.raises, scope.breaks, scope.continues
+        scope.returns, scope.raises = Flow(live=False), Flow(live=False)
+        scope.breaks, scope.continues = Flow(live=False), Flow(live=False)
         self._block(body)
+        for flow in (scope.flow, scope.returns, scope.raises, scope.breaks, scope.continues):
+            if flow.live:
+                for stack in reversed(stacks):
+                    self._drain_stack(flow, stack)
+        scope.returns = previous[0].join(scope.returns)
+        scope.raises = previous[1].join(scope.raises)
+        scope.breaks = previous[2].join(scope.breaks)
+        scope.continues = previous[3].join(scope.continues)
 
     # Assignments --------------------------------------------------------
     def visit_Assign(self, node: ast.Assign) -> None:
@@ -865,7 +907,10 @@ class Analyzer(ast.NodeVisitor):
             owned = element.records.intersection(self.records[element_start:])
             items = (Binding(records=owned, bulk=size != 1 or bool(generator.ifs)),)
         if size != 1:
-            scope.flow.repeated.update(scope.flow.pending.intersection(self.records[start:]))
+            carried = scope.flow.pending.intersection(self.records[start:])
+            if carried:
+                self._accumulations(entry, scope.flow, carried)
+                scope.flow.repeated.update(carried)
         for name in targets:
             if name in entry.by_name:
                 scope.by_name[name] = entry.by_name[name]
@@ -915,6 +960,12 @@ class Analyzer(ast.NodeVisitor):
             self._bind_name(name, bound)
 
     def _target_bindings(self, target: ast.AST, binding: Binding) -> Iterable[tuple[str, Binding]]:
+        if isinstance(target, ast.Attribute) and target.attr in STACK_METHODS:
+            # Method replacement through any alias defeats stdlib identity.
+            receiver = self._binding_from_expr(target.value)
+            for candidate in (receiver, *receiver.possible):
+                if candidate.stack:
+                    self.current_scope.flow.replace(candidate, None)
         if isinstance(target, ast.Subscript):
             self._write_index(target, binding)
             return
@@ -952,7 +1003,7 @@ class Analyzer(ast.NodeVisitor):
                 record.name = name
 
     def _binding_from_expr(self, expr: ast.AST) -> Binding:
-        if isinstance(expr, (ast.Call, ast.IfExp, ast.ListComp, ast.SetComp)):
+        if isinstance(expr, (ast.Call, ast.IfExp, ast.ListComp, ast.SetComp, ast.Await)):
             return self.expression_bindings.get(id(expr), UNKNOWN_BINDING)
         if isinstance(expr, ast.Subscript):
             binding = self._binding_from_expr(expr.value)
@@ -989,10 +1040,11 @@ class Analyzer(ast.NodeVisitor):
             binding = self._lookup_execution_binding(name) if name is not None else None
             if binding is not None:
                 return binding
-            if isinstance(expr, ast.Attribute) and expr.attr in {
-                    "append", "add", "clear", "pop", "extend", "remove", "discard", "insert", "copy"}:
+            if isinstance(expr, ast.Attribute) and expr.attr in CAPTURED_METHODS:
                 receiver = self._binding_from_expr(expr.value)
-                if receiver.mutable:
+                if ((receiver.stack and expr.attr in STACK_METHODS)
+                        or (receiver.mutable and expr.attr in COLLECTION_METHODS)
+                        or any(expr.attr in RELEASE_METHODS[r.kind] for r in receiver.records)):
                     return Binding(method=(receiver, expr.attr))
             symbol = self._qualified_reference(expr)
             return Binding(symbol=symbol) if symbol is not None else UNKNOWN_BINDING
@@ -1028,6 +1080,9 @@ class Analyzer(ast.NodeVisitor):
                 self.expression_bindings[id(node)] = self._acquire(TARGET_SIGS[sig], node.lineno)
         elif sig in TASK_SUPERVISOR_SIGS:
             self.expression_bindings[id(node)] = self._supervisor_binding(node, sig[1])
+        elif sig in {("contextlib", "ExitStack"), ("contextlib", "AsyncExitStack")}:
+            if not node.args and not node.keywords:
+                self.expression_bindings[id(node)] = Binding(items=(), stack=sig[1])
         elif sig in {("contextlib", "closing"), ("contextlib", "nullcontext")}:
             keyword = "thing" if sig[1] == "closing" else "enter_result"
             argument = self._first_argument(node, keyword, {keyword}, max_positional=1)
@@ -1036,9 +1091,16 @@ class Analyzer(ast.NodeVisitor):
                 closes_context=sig[1] == "closing",
             )
         else:
-            captured = self._binding_from_expr(node.func).method
-            if captured:
+            callee = self._binding_from_expr(node.func)
+            for possible in callee.possible:
+                self.current_scope.flow.replace(possible, None)
+            captured = callee.method
+            if captured and captured[0].stack:
+                self._stack_call(captured[0], node, captured[1])
+            elif captured and captured[0].mutable:
                 self._collection_call(captured[0], node, captured[1])
+            elif captured and isinstance(node.func, ast.Name) and not node.args and not node.keywords:
+                self._release_method(*captured)
             else:
                 if isinstance(node.func, ast.Attribute):
                     receiver = self._binding_from_expr(node.func.value)
@@ -1056,9 +1118,89 @@ class Analyzer(ast.NodeVisitor):
                             value = self._binding_from_expr(arg)
                             for possible in value.possible:
                                 self.current_scope.flow.replace(possible, None)
-                            if value.mutable:
+                            if value.mutable or value.stack:
                                 self.current_scope.flow.replace(value, None)
         self._handle_release(node)
+
+    @staticmethod
+    def _drain_stack(flow: Flow, stack: Binding) -> None:
+        # A nested stack can receive new callbacks after it is registered.
+        # Drain its current contents, clearing before descent to bound cycles.
+        pending = [stack]
+        while pending:
+            current = pending.pop()
+            if current.stack:
+                registered = flow.registrations(current)
+                if registered is not None:
+                    pending.extend(registered)
+                    flow.replace(current, ())
+            else:
+                flow.pending.difference_update(current.records)
+                if current.bulk:
+                    flow.repeated.difference_update(current.records)
+
+    def _register(self, stack: Binding, cleanup: Binding) -> None:
+        flow = self.current_scope.flow
+        current = flow.registrations(stack)
+        if current is not None and len(current) < MAX_GROUP_MEMBERS:
+            flow.replace(stack, current + (cleanup,), append=True)
+
+    def _stack_call(self, stack: Binding, node: ast.Call, method: str) -> None:
+        flow = self.current_scope.flow
+        if flow.registrations(stack) is None:
+            return
+        if not node.args and not node.keywords:
+            if method == "close" and stack.stack == "ExitStack":
+                self._drain_stack(flow, stack)
+            elif method == "aclose" and stack.stack == "AsyncExitStack":
+                # The coroutine sees the registrations at await time.
+                self.expression_bindings[id(node)] = Binding(async_stack_op=(stack, None))
+            elif method == "pop_all":
+                moved = Binding(stack=stack.stack, items=flow.registrations(stack))
+                flow.replace(stack, ())
+                self.expression_bindings[id(node)] = moved
+            return
+        if len(node.args) != 1 or node.keywords or isinstance(node.args[0], ast.Starred):
+            return
+        value = self._binding_from_expr(node.args[0])
+        if method in {"enter_async_context", "push_async_exit"}:
+            if stack.stack == value.stack == "AsyncExitStack":
+                if method == "enter_async_context":
+                    self.expression_bindings[id(node)] = Binding(async_stack_op=(stack, value))
+                else:
+                    self._register(stack, value)
+                    self.expression_bindings[id(node)] = value
+            return
+        if method in {"callback", "push_async_callback"} and value.method:
+            # Capture the bound receiver now. Reassigning its name later
+            # cannot retarget this callback.
+            handle, release = value.method
+            self.expression_bindings[id(node)] = value
+            if method == "push_async_callback":
+                if stack.stack == handle.stack == "AsyncExitStack" and release == "aclose":
+                    self._register(stack, handle)
+                return
+            if handle.stack == "ExitStack" and release == "close":
+                self._register(stack, handle)
+                return
+            records = frozenset(r for r in handle.records if release in RELEASE_METHODS[r.kind])
+        elif method in {"enter_context", "push"}:
+            handle = value.context if value.context is not None else value
+            self.expression_bindings[id(node)] = handle if method == "enter_context" else value
+            if value.context is not None:
+                if not value.closes_context:
+                    return
+                records = frozenset(r for r in handle.records if "close" in RELEASE_METHODS[r.kind])
+            else:
+                records = frozenset(r for r in handle.records
+                                    if r.kind in {"file_handle", "socket_handle", "popen_handle"})
+            if handle.stack == "ExitStack":
+                self._register(stack, handle)
+                return
+        else:
+            return
+        if records:
+            self._register(stack, Binding(records))
 
     def _collection_call(self, receiver: Binding, node: ast.Call, method: str) -> None:
         flow = self.current_scope.flow
@@ -1092,7 +1234,15 @@ class Analyzer(ast.NodeVisitor):
 
     def visit_Await(self, node: ast.Await) -> None:
         self.generic_visit(node)
-        self._release_awaitable(self._binding_from_expr(node.value))
+        binding = self._binding_from_expr(node.value)
+        if binding.async_stack_op is not None:
+            stack, nested = binding.async_stack_op
+            if nested is None:
+                self._drain_stack(self.current_scope.flow, stack)
+            else:
+                self._register(stack, nested)
+                self.expression_bindings[id(node)] = nested
+        self._release_awaitable(binding)
 
     def _handle_release(self, node: ast.Call) -> None:
         func = node.func
@@ -1112,6 +1262,8 @@ class Analyzer(ast.NodeVisitor):
                 name = self._dotted_name(func.value)
                 outer = self._lookup_symbol_binding(name) if name is not None else None
                 if outer is not None:
+                    if outer is not binding and outer.stack and func.attr == "pop_all":
+                        self.current_scope.detaches.add(outer)
                     self.current_scope.flow.deferred.update(
                         record for record in outer.records if func.attr in RELEASE_METHODS[record.kind]
                     )

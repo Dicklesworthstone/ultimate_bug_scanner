@@ -427,6 +427,81 @@ class LifecycleBindingsTests(unittest.TestCase):
     def test_direct_factory_cleanup_still_works(self):
         self.assertLeaks("open('x').close()\nimport socket\nsocket.socket().close()", [])
 
+    def test_stack_tracks_registrations_by_identity_across_rebinding_and_transfer(self):
+        for body, lines in (
+                ("f = s.enter_context(open('a'))", []),
+                ("f = open('a')\ns.push(f)", []),
+                ("f = open('a')\ns.callback(f.close)\nf = open('b')", [5]),
+                ("f = open('a')\nclose = f.close\nf = open('b')\ns.callback(close)", [5]),
+                ("s.enter_context(open('a'))\ns = Stack()\ns.enter_context(open('b'))", [5]),
+                ("f = open('a')\nif flag:\n    s.callback(f.close)", [3]),
+                ("f = open('a')\nif flag:\n    s.callback(f.close)\nelse:\n    f.close()", []),
+                ("f = open('a')\ns.enter_context(lib.nullcontext(f))", [3]),
+                ("s.enter_context(lib.closing(open('a')))", []),
+                ("alias = s\nadd = alias.enter_context\nadd(open('a'))", []),
+                ("s.enter_context(open('a'))\ns.pop_all()\ns.enter_context(open('b'))", [3]),
+                ("s.enter_context(open('a'))\nmoved = s.pop_all()\nmoved.close()", []),
+                ("s.enter_context(open('a'))\nif flag:\n    s.pop_all()", [3]),
+                ("s.enter_context(open('a'))\nif flag:\n    s.pop_all().close()", []),
+                ("s.enter_context(open('a'))\ndetach = s.pop_all if flag else noop\ndetach()", [3]),
+                ("s.enter_context(open('a'))\ndef detach():\n    s.pop_all()\ndetach()", [3]),
+                ("s.enter_context(open('a'))\ndef detach():\n    s.pop_all()", []),
+                ("alias = s\nalias.callback = noop\nf = open('a')\ns.callback(f.close)", [5]),
+                ("inner = s.enter_context(Stack())\ninner.enter_context(open('a'))", []),
+                ("inner = Stack()\ns.callback(inner.close)\ninner.enter_context(open('a'))", []),
+                ("inner = s.enter_context(Stack())\ninner.enter_context(open('a'))\ninner.pop_all()", [4])):
+            with self.subTest(body=body):
+                self.assertLeaks("import contextlib as lib; Stack = lib.ExitStack\nwith Stack() as s:\n" +
+                                 textwrap.indent(body, "    "), [("file_handle", line) for line in lines])
+
+    def test_stack_cleanup_runs_only_on_exits_reaching_it(self):
+        for tail, leaked in (
+                ("", True), ("s.close()", False), ("with s:\n    pass", False),
+                ("if flag:\n    return\nwith s:\n    pass", True),
+                ("try:\n    return\nfinally:\n    s.close()", False),
+                ("s.pop_all()\ns.close()", True), ("other = Stack()\nother.close()", True)):
+            with self.subTest(tail=tail):
+                self.assertLeaks("from contextlib import ExitStack as Stack\ndef run():\n    s = Stack()\n"
+                                 "    s.enter_context(open('a'))\n" + textwrap.indent(tail, "    "),
+                                 [("file_handle", 4)] if leaked else [])
+        self.assertLeaks("import contextlib\ns = contextlib.ExitStack()\ns.enter_context(open('a'))\n"
+                         "s.close()\ns.enter_context(open('b'))", [("file_handle", 5)])
+        self.assertLeaks("def f(ExitStack):\n    with ExitStack() as s:\n        s.enter_context(open('a'))",
+                         [("file_handle", 3)])
+        for exit_ in ("return", "raise ValueError()", "break", "continue"):
+            with self.subTest(exit_=exit_):
+                self.assertLeaks("import contextlib\ndef f():\n    for path in paths:\n"
+                                 "        with contextlib.ExitStack() as s:\n"
+                                 "            s.enter_context(open(path))\n            " + exit_, [])
+
+    def test_stack_repeated_registrations_and_resource_families(self):
+        for body, expected in (
+                ("for p in paths:\n    s.enter_context(open(p))", []),
+                ("for p in paths:\n    f = open(p)\n    s.callback(f.close)", []),
+                ("for p in paths:\n    f = open(p)\ns.callback(f.close)", [("file_handle", 4)]),
+                ("files = [s.enter_context(open(p)) for p in paths]", []),
+                ("files = [s.enter_context(open(p)) for p in paths]\ns.pop_all()", [("file_handle", 3)]),
+                ("s.enter_context(socket.socket())\ns.push(subprocess.Popen(cmd))", []),
+                ("task = asyncio.create_task(work())\ns.callback(task.cancel)", []),
+                ("task = asyncio.create_task(work())\ns.push(task)", [("asyncio_task", 3)])):
+            with self.subTest(body=body):
+                self.assertLeaks("import asyncio, contextlib, socket, subprocess\nwith contextlib.ExitStack() as s:\n"
+                                 + textwrap.indent(body, "    "), expected)
+
+    def test_async_exit_stack_requires_actual_execution(self):
+        for tail, leaked in (
+                ("s.aclose()", True), ("await s.aclose()", False),
+                ("drain = s.aclose()\nawait drain", False),
+                ("drain = s.aclose()\ns.pop_all()\nawait drain", True),
+                ("async with s:\n    return", False), ("await s.pop_all().aclose()", False),
+                ("async with Stack() as outer:\n    await outer.enter_async_context(s)", False),
+                ("async with Stack() as outer:\n    outer.enter_async_context(s)", True),
+                ("async with Stack() as outer:\n    outer.push_async_callback(s.aclose)", False)):
+            with self.subTest(tail=tail):
+                self.assertLeaks("from contextlib import AsyncExitStack as Stack\nasync def run():\n"
+                                 "    s = Stack()\n    s.enter_context(open('a'))\n" +
+                                 textwrap.indent(tail, "    "), [("file_handle", 4)] if leaked else [])
+
     def test_with_existing_handle_and_alias_closes_that_identity(self):
         self.assertLeaks("handle = open('x')\nwith handle as alias:\n    alias.read()", [])
 

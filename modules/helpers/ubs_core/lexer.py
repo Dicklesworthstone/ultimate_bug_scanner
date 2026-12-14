@@ -49,6 +49,7 @@ class Interval:
 
 _HASH_COMMENT_LANGS = frozenset({"ruby", "rb", "python", "py", "elixir", "ex", "exs", "sh", "bash"})
 _NO_SINGLE_QUOTE_STRING_LANGS = frozenset({"swift"})
+NESTED_BLOCK_COMMENT_LANGS = frozenset({"rust", "rs", "swift", "kotlin", "kt", "kts"})
 # Tokens after which Swift begins an expression, so a bare `/` there opens a
 # regex literal rather than dividing.
 _SWIFT_REGEX_PREFIX = frozenset({'', '=', '(', '[', '{', ',', ':', ';', '?',
@@ -413,6 +414,7 @@ def strip_comments_and_strings(
                     output[pos] = '\n' if text[pos] == '\n' else ' '
         return ''.join(output)
     is_rust = lang_norm in {"rust", "rs"}
+    nested_block_comments = lang_norm in NESTED_BLOCK_COMMENT_LANGS
     is_hash_comment = lang_norm in _HASH_COMMENT_LANGS
     supports_single_quote_strings = lang_norm not in _NO_SINGLE_QUOTE_STRING_LANGS
 
@@ -446,7 +448,7 @@ def strip_comments_and_strings(
         # Inside block comment
         if block_comment_depth:
             result.append(ch if preserve_comments else mask_char(ch))
-            if is_rust and ch == "/" and nxt == "*":
+            if nested_block_comments and ch == "/" and nxt == "*":
                 result.append("*" if preserve_comments else " ")
                 block_comment_depth += 1
                 i += 2

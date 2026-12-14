@@ -405,6 +405,161 @@ class MarkerParsingTests(unittest.TestCase):
         self.assertEqual(markers[0].line, 1)
 
 
+class CommentBodyMarkerTests(unittest.TestCase):
+    BLOCK_LANGUAGES = ("javascript", "typescript", "jsx", "tsx", "c_like", "cpp",
+                       "java", "csharp", "golang", "rust", "rs", "swift",
+                       "kotlin", "kt", "kts", "php", "phtml")
+    NESTED_LANGUAGES = ("rust", "rs", "swift", "kotlin", "kt", "kts")
+
+    @staticmethod
+    def source(language, body):
+        return ("<?php " if language in {"php", "phtml"} else "") + body
+
+    def test_empty_block_reason_cannot_borrow_closer_code_or_later_comment(self):
+        for language in self.BLOCK_LANGUAGES:
+            source = self.source(language, "use(value); /* ubs:ignore[taint-source] */ "
+                                 "next(); /* reviewed elsewhere */ // unrelated note\n")
+            with self.subTest(language=language):
+                self.assertEqual(parse_markers(source, language),
+                                 [Marker(1, frozenset({"taint-source"}), False)])
+                self.assertEqual(build_index(source, language).taint_source_drops(), ({}, [1]))
+
+    def test_block_reasons_end_at_their_own_comment_body(self):
+        for language in self.BLOCK_LANGUAGES:
+            source = self.source(language, "use(value); /* ubs:ignore[first] checked * / */ "
+                                 "next(); /* ubs:ignore[second] reviewed / */ "
+                                 "// ubs:ignore[third] literal */ stays\n")
+            with self.subTest(language=language):
+                self.assertEqual(parse_markers(source, language), [
+                    Marker(1, frozenset({"first"}), False, "checked * /"),
+                    Marker(1, frozenset({"second"}), False, "reviewed /"),
+                    Marker(1, frozenset({"third"}), False, "literal */ stays"),
+                ])
+
+    def test_line_comment_reasons_keep_literal_block_delimiters(self):
+        languages = (("python", "#"), ("py", "#"), ("ruby", "#"), ("rb", "#"),
+                     ("elixir", "#"), ("ex", "#"), ("exs", "#"), ("bash", "#"),
+                     ("sh", "#"), ("javascript", "//"), ("swift", "//"),
+                     ("rust", "//"), ("rs", "//"), ("kotlin", "//"),
+                     ("kt", "//"), ("kts", "//"), ("php", "//"), ("php", "#"))
+        reason = "literal */path and /* patterns were reviewed"
+        for language, delimiter in languages:
+            source = self.source(language, f"use(value); {delimiter} ubs:ignore[taint-source] {reason}\n")
+            with self.subTest(language=language, delimiter=delimiter):
+                self.assertEqual(parse_markers(source, language),
+                                 [Marker(1, frozenset({"taint-source"}), False, reason)])
+                self.assertEqual(build_index(source, language).taint_source_drops(), ({1: reason}, []))
+
+    def test_multiline_block_reasons_keep_physical_line_and_statement_ownership(self):
+        for language in self.BLOCK_LANGUAGES:
+            source = self.source(language, "invoke(\n  value /* note\n"
+                                 "    ubs:ignore[target.rule] own reason\n"
+                                 "    unrelated later explanation\n  */\n);\nafter();\n")
+            with self.subTest(language=language):
+                self.assertEqual(parse_markers(source, language),
+                                 [Marker(3, frozenset({"target.rule"}), True, "own reason")])
+                index = build_index(source, language)
+                self.assertEqual([line for line in range(1, 8)
+                                  if index.is_suppressed(line, "target.rule")], list(range(1, 7)))
+                self.assertFalse(index.is_suppressed(3, "other.rule"))
+                empty = source.replace("ubs:ignore[target.rule] own reason", "ubs:ignore[taint-source]")
+                self.assertEqual(build_index(empty, language).taint_source_drops(), ({}, [3]))
+
+    def test_nested_comments_do_not_lend_inner_or_outer_text_to_reasons(self):
+        cases = (
+            ("use(); /* outer /* ubs:ignore[taint-source] */ outer rationale */\n", ""),
+            ("use(); /* ubs:ignore[taint-source] /**/ outer rationale */\n", ""),
+            ("use(); /* outer /* ubs:ignore[taint-source] inner rationale */ outer rationale */\n",
+             "inner rationale"),
+        )
+        for language in self.NESTED_LANGUAGES:
+            for source, reason in cases:
+                with self.subTest(language=language, source=source):
+                    self.assertEqual(parse_markers(source, language),
+                                     [Marker(1, frozenset({"taint-source"}), False, reason)])
+                    self.assertEqual(build_index(source, language).taint_source_drops(),
+                                     ({1: reason}, []) if reason else ({}, [1]))
+
+    def test_nested_multiline_comments_keep_outer_markers_and_offsets(self):
+        source = ("use(); /* outer\n  /* inner\n"
+                  "    ubs:ignore[inner.rule] inner reason\n  */\n"
+                  "  ubs:ignore[outer.rule] outer reason\n*/\nafter();\n")
+        for language in self.NESTED_LANGUAGES:
+            with self.subTest(language=language):
+                self.assertEqual(parse_markers(source, language), [
+                    Marker(3, frozenset({"inner.rule"}), True, "inner reason"),
+                    Marker(5, frozenset({"outer.rule"}), True, "outer reason"),
+                ])
+                masked = strip_comments_and_strings(source, language, strip_strings=False)
+                self.assertEqual([line.strip() for line in masked.splitlines() if line.strip()],
+                                 ["use();", "after();"])
+                self.assertEqual(len(masked), len(source))
+                self.assertEqual([i for i, c in enumerate(masked) if c == "\n"],
+                                 [i for i, c in enumerate(source) if c == "\n"])
+
+    def test_non_nested_block_languages_preserve_nested_looking_reason_text(self):
+        for language in ("javascript", "cpp", "java", "csharp", "golang", "php"):
+            reason = "note /* ordinary text"
+            source = self.source(language, f"use(); /* ubs:ignore[taint-source] {reason} */ after();\n")
+            with self.subTest(language=language):
+                self.assertEqual(parse_markers(source, language),
+                                 [Marker(1, frozenset({"taint-source"}), False, reason)])
+                self.assertEqual(build_index(source, language).taint_source_drops(), ({1: reason}, []))
+
+    def test_php_line_comments_end_before_html_and_other_php_comments(self):
+        for language in ("php", "phtml"):
+            for delimiter in ("//", "#"):
+                source = (f"<?php $value=1; {delimiter} ubs:ignore[taint-source] ?>"
+                          "reviewed html<?php /* ubs:ignore[other.rule] own reason */ ?>\n")
+                with self.subTest(language=language, delimiter=delimiter):
+                    self.assertEqual(parse_markers(source, language), [
+                        Marker(1, frozenset({"taint-source"}), False),
+                        Marker(1, frozenset({"other.rule"}), False, "own reason"),
+                    ])
+                    self.assertEqual(build_index(source, language).taint_source_drops(), ({}, [1]))
+
+    def test_php_block_reason_keeps_literal_closing_tag_text(self):
+        source = "<?php $value=1; /* ubs:ignore[taint-source] literal ?> was reviewed */ ?>\n"
+        self.assertEqual(parse_markers(source, "php"),
+                         [Marker(1, frozenset({"taint-source"}), False, "literal ?> was reviewed")])
+        self.assertEqual(build_index(source, "php").taint_source_drops(),
+                         ({1: "literal ?> was reviewed"}, []))
+
+    def test_qualified_scope_cannot_consume_an_alias_in_the_next_comment(self):
+        for first in ("ubs:ignore[unfinished", "noqa: other.rule", "nolint(unfinished"):
+            source = f"use(); /* {first} */ /* noqa */\n"
+            with self.subTest(first=first):
+                self.assertEqual(parse_markers(source, "cpp"), [Marker(1, None, False)])
+        self.assertEqual(parse_markers("use(); /* ubs:ignore[nolint] */ /* noqa */\n", "cpp"),
+                         [Marker(1, frozenset({"nolint"}), False), Marker(1, None, False)])
+
+    def test_swift_source_witnesses_require_their_own_nonempty_reason(self):
+        from ubs_core.analyzers.taint_swift_traversal import swift_taint_source_drops
+
+        cases = (
+            ("/* ubs:ignore[taint-source] */", None),
+            ("/* ubs:ignore[taint-source] */ // reviewed elsewhere", None),
+            ("/* ubs:ignore[taint-source] /* nested explanation */ */", None),
+            ("/* ubs:ignore[taint-source] trusted local input */", "trusted local input"),
+            ("// ubs:ignore[taint-source] reviewed literal */", "reviewed literal */"),
+            ("/* ubs:ignore[taint-source,other.rule] trusted local input */", None),
+        )
+        for comment, reason in cases:
+            source = f"let value = file.filename {comment}\n"
+            with self.subTest(comment=comment):
+                offsets, drops, warnings = swift_taint_source_drops("upload.swift", source)
+                if reason is None:
+                    self.assertEqual((offsets, drops), (frozenset(), []))
+                    self.assertEqual(warnings, [{"path": "upload.swift", "line": 1}])
+                else:
+                    self.assertEqual(offsets, frozenset({source.index("filename")}))
+                    self.assertEqual(drops, [{"path": "upload.swift", "line": 1, "reason": reason}])
+                    self.assertEqual(warnings, [])
+        previous_line = "/* ubs:ignore[taint-source] trusted local input */\nlet value = file.filename\n"
+        self.assertEqual(swift_taint_source_drops("upload.swift", previous_line),
+                         (frozenset(), [], [{"path": "upload.swift", "line": 1}]))
+
+
 class SourceIntervalBoundaryTests(unittest.TestCase):
     def test_split_brace_marker_covers_only_its_control_header(self) -> None:
         for header in ("using (var digest = MD5.Create())", "if (check())", "lock (mutex)"):

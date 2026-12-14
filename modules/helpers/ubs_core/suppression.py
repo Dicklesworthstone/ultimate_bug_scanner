@@ -28,7 +28,9 @@ from heapq import heappop, heappush
 from pathlib import Path
 from threading import RLock
 
-from ubs_core.lexer import javascript_lexical_views, strip_comments_and_strings
+from ubs_core.lexer import (
+    NESTED_BLOCK_COMMENT_LANGS, javascript_lexical_views, strip_comments_and_strings,
+)
 
 # An explicit empty scope is bare; a malformed scope must not backtrack to bare.
 MARKER_RE = re.compile(r"ubs:ignore(?:\[([A-Za-z0-9_.,\- ]*)\])?(?!\[)")
@@ -41,6 +43,8 @@ _QUALIFIED_MARKER_RE = re.compile(
     r"(?:\[[^\]\n]*(?:\]|$)|\([^\)\n]*(?:\)|$)|:[^\n]*)",
     re.IGNORECASE,
 )
+_COMMENT_START_RE = re.compile(r"/\*|//|#")
+_NESTED_BLOCK_BOUNDARY_RE = re.compile(r"/\*|\*/")
 
 _HASH_LANGS = frozenset({"python", "ruby", "elixir"})
 _JAVASCRIPT_LANGS = frozenset({"javascript", "js", "typescript", "ts", "jsx", "tsx", "mjs", "cjs", "mts", "cts"})
@@ -343,6 +347,50 @@ class SourceSuppressions:
         )]
 
 
+def _comment_body_lines(comments: str, text: str, lang: str):
+    """Yield physical-line fragments owned by one lexical comment body.
+
+    The offset-preserving mask has already proved which tokens are comments.
+    Delimiters end a reason; they cannot supply one, nor can a later comment.
+    Nested comment bodies have separate ownership, while delimiter-like text
+    in a line comment or a non-nesting block remains ordinary reason text.
+    """
+    nested = lang in NESTED_BLOCK_COMMENT_LANGS
+    source_lines = text.splitlines() if lang in {"php", "phtml"} else ()
+    depth = 0
+    for lineno, line in enumerate(comments.splitlines(), start=1):
+        position = 0
+        while position < len(line):
+            if depth:
+                if nested:
+                    boundary = _NESTED_BLOCK_BOUNDARY_RE.search(line, position)
+                    end = boundary.start() if boundary else -1
+                else:
+                    end = line.find("*/", position)
+                if end < 0:
+                    yield lineno, line[position:]
+                    break
+                yield lineno, line[position:end]
+                depth += 1 if nested and line.startswith("/*", end) else -1
+                position = end + 2
+                continue
+            opening = _COMMENT_START_RE.search(line, position)
+            if opening is None:
+                break
+            position = opening.end()
+            if opening.group() == "/*":
+                depth = 1
+                continue
+            end = len(line)
+            if source_lines:
+                # PHP can return to HTML before a line comment reaches EOL.
+                closing_tag = source_lines[lineno - 1].find("?>", position)
+                if closing_tag >= 0:
+                    end = closing_tag
+            yield lineno, line[position:end]
+            position = end
+
+
 def parse_markers(text: str, lang: str = "python") -> list[Marker]:
     """Return scoped markers and bare aliases from actual comments only.
 
@@ -350,9 +398,11 @@ def parse_markers(text: str, lang: str = "python") -> list[Marker]:
     live in comments; string contents are blanked so documented examples like
     `use "ubs:ignore" carefully` never suppress anything. Comment detection
     stays active, so an apostrophe in a comment ("don't") cannot open a
-    phantom string and hide later markers.
+    phantom string and hide later markers. Each reason stays on its marker's
+    physical line and inside that comment body.
     """
-    if lang.lower().strip() in _JAVASCRIPT_LANGS:
+    lang = lang.lower().strip()
+    if lang in _JAVASCRIPT_LANGS:
         code, _ = javascript_lexical_views(text)
         masked = text
     else:
@@ -371,7 +421,7 @@ def parse_markers(text: str, lang: str = "python") -> list[Marker]:
         for char, code_char in zip(masked, code)
     )
     markers: list[Marker] = []
-    for lineno, line in enumerate(comments.splitlines(), start=1):
+    for lineno, line in _comment_body_lines(comments, text, lang):
         standalone = lineno <= len(code_lines) and not code_lines[lineno - 1].strip()
         for match in MARKER_RE.finditer(line):
             rules_blob = match.group(1)

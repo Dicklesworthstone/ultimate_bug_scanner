@@ -4520,6 +4520,91 @@ else:
         with self.assertRaisesRegex(taint_py.AnalysisLimit, 'incomplete'):
             self.scan(source)
 
+    def test_dynamic_range_bounds_fall_back_and_preserve_taint_and_header_flow(self):
+        from ubs_core.py_detectors import header_injection
+
+        clean_cases = (
+            '''
+            def demo(args, service) -> None:
+                headers = ["Record ID", "Business Name", "County", "Status", "Date Filed"]
+                test_data = [headers]
+                for i in range(args.count):
+                    record_id = f"REC-{i + 1:04d}"
+                    county = ["Harris", "Dallas", "Travis"][i % 3]
+                    test_data.append([record_id, county])
+                result = [{"Record ID": r[0], "County": r[1]} for r in test_data[1:]]
+                service.spreadsheets().values().update(
+                    spreadsheetId="abc", range="Sheet1!A1", body={"values": result},
+                ).execute()
+            ''',
+            '''
+            def iterate_bounds(args, items):
+                args.seen = True
+                total = 0
+                for idx in range(len(items)):
+                    total += idx
+                for idx in range(0, args.count, 2):
+                    total += idx
+                return total
+            ''',
+        )
+        for source in clean_cases:
+            dedented = textwrap.dedent(source).lstrip('\n')
+            with self.subTest(clean=dedented.splitlines()[0]):
+                self.assert_rules(dedented)
+                with tempfile.TemporaryDirectory(prefix='ubs-range-hdr-') as tmp:
+                    path = Path(tmp) / 'clean.py'
+                    path.write_text(dedented, encoding='utf-8')
+                    self.assertEqual(list(header_injection.find([path])), [])
+
+        self.assert_rules('''
+            def run(args, cursor):
+                for idx in range(args.count):
+                    cursor.execute(input())
+        ''', 'sql')
+        self.assert_rules('''
+            import os
+            def run(items):
+                for idx in range(len(items)):
+                    os.system(input())
+        ''', 'command')
+        self.assert_rules('''
+            def run(request, cursor):
+                for idx in range(request.args['n']):
+                    cursor.execute(idx)
+        ''', 'sql')
+        tainted_header = textwrap.dedent('''
+            from flask import make_response
+            def view(args, request):
+                resp = make_response("ok")
+                for idx in range(args.count):
+                    resp.headers["X-Trace"] = request.args["v"]
+                return resp
+        ''').lstrip('\n')
+        with tempfile.TemporaryDirectory(prefix='ubs-range-hdr-pos-') as tmp:
+            path = Path(tmp) / 'bad.py'
+            path.write_text(tainted_header, encoding='utf-8')
+            findings = list(header_injection.find([path]))
+            self.assertEqual(len(findings), 1, findings)
+            self.assertEqual(findings[0][1], 5)
+
+    def test_dynamic_range_fallback_preserves_generator_protocol_and_error_boundaries(self):
+        boundary_cases = (
+            'def f(args):\n    return list(i for i in range(args.count))\n',
+            'def f(args):\n    return list(range(args.count) for _ in (1,))\n',
+            'class Bound:\n    def __index__(self):\n        return 1\n'
+            'def f(args):\n    for i in range(args.count):\n        pass\n',
+            'class Release:\n    def __del__(self):\n        pass\n'
+            'def f():\n    for i in range(Release()):\n        pass\n',
+            "def f(args):\n    for i in range('invalid', args.count):\n        pass\n",
+            'def f(args):\n    for i in range(stop=args.count):\n        pass\n',
+            'def f(args):\n    for i in range(1, 2, 3, args.count):\n        pass\n',
+            'def f(args):\n    for i in range([args.count]):\n        pass\n',
+        )
+        for source in boundary_cases:
+            with self.subTest(source=source), self.assertRaisesRegex(taint_py.AnalysisLimit, 'incomplete'):
+                self.scan(source)
+
 
 @unittest.skipUnless(os.environ.get('UBS_TAINT_E2E') == '1',
                      'set UBS_TAINT_E2E=1 for real native-range module/runner checks')

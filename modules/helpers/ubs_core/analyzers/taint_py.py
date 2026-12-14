@@ -8045,6 +8045,48 @@ class _Flow:
         return join_facts(*scalar_facts, *(fact for output in outputs if output is not None
                                           for _row, fact in output.operands))
 
+    def _range_can_fallback_opaque(self, positions, inputs, state):
+        """Allow ordinary opaque-call transfer for non-generator dynamic bounds.
+
+        Concrete integer/boolean bounds still build an exact _NativeRange so
+        empty-range, iteration-order, and generator materialization proofs keep
+        full precision. Only non-generator 1..3-arg calls with no keywords,
+        no known non-int scalar (which raises TypeError), no unproved producer,
+        no local/opaque instance or container/iterator operand, and no class
+        defining __index__ in the peer graph may fall back to conservative
+        opaque-call transfer.
+        """
+        if self.materialized_generator_depth or inputs.keywords or not 1 <= len(positions) <= 3:
+            return False
+        if any(engine.generator_index_protocol_defined for engine in self.engine.generator_peers):
+            return False
+        forbidden = (
+            _OpaqueInstance, _LocalInstance, _OpaqueClass, ast.ClassDef,
+            _DeferredGenerator, _GeneratorNext, _ZipIterator, _UnprovedProducer,
+            _LiteralString, _GeneratorString, _GeneratorBytes,
+            _ArgumentVector, _LiteralMapping, _NativeSequence, _NativeRange,
+            _LiteralJoinInstance, _LiteralMethodInstance,
+        )
+        for _expression, _fact, binding, references in positions:
+            if self.unproved_producer(binding):
+                return False
+            if references & state.mutated and not (
+                    isinstance(binding, _BoundCallable) and not binding.namespace_proven
+                    and not binding.producer_unproved):
+                return False
+            for choice in _binding_choices(binding):
+                if isinstance(choice, forbidden):
+                    return False
+                if isinstance(choice, ast.Constant) and type(choice.value) not in {int, bool}:
+                    return False
+                if isinstance(choice, _BoundCallable):
+                    if choice.producer_unproved:
+                        return False
+                    for receiver in _binding_choices(choice.receiver_binding):
+                        if isinstance(receiver, forbidden):
+                            return False
+        return True
+
     def range_value(self, node, state, target, inputs):
         """Capture native integer bounds after evaluating every argument once.
 
@@ -8064,14 +8106,19 @@ class _Flow:
                           self.expression_references.get(expression, NO_REFERENCES))
                          for expression in inputs.keyword_nodes.values())
         symbolic = False
+        unproved = False
         for binding, references in evaluated:
             self.require_value(binding)
             if isinstance(binding, _SymbolicValue):
                 symbolic = True
             elif not self.materialized_generator_binding(binding, references, state):
-                # All arguments run before even an arity/type error. A
-                # later discarded operand may own a state-changing finalizer.
-                raise AnalysisLimit('native range argument producer effects are unresolved; analysis is incomplete')
+                unproved = True
+        if unproved:
+            if self._range_can_fallback_opaque(positions, inputs, state):
+                return None
+            # All arguments run before even an arity/type error. A
+            # later discarded operand may own a state-changing finalizer.
+            raise AnalysisLimit('native range argument producer effects are unresolved; analysis is incomplete')
         if symbolic:
             # Revisit the selected caller with actual scalar identities.
             return CLEAN
@@ -10586,13 +10633,19 @@ class _Flow:
                 if headers is not None:
                     binding = self.expression_bindings.get(headers)
                     self.require_value(binding)
+                    choices = _binding_choices(binding)
                     literal = isinstance(headers, ast.Dict) and all(
                         isinstance(key, ast.Constant) and type(key.value) is str for key in headers.keys)
-                    native = all(isinstance(choice, _LiteralMapping) and choice.keys is not None
-                                 and all(type(key) is str for key in choice.keys)
-                                 for choice in _binding_choices(binding))
+                    native = bool(choices) and all(
+                        isinstance(choice, _SymbolicValue)
+                        or isinstance(choice, _LiteralMapping) and choice.keys is not None
+                        and all(type(key) is str for key in choice.keys)
+                        for choice in choices)
                     if not (literal or native) or self.expression_references.get(headers, NO_REFERENCES) & state.mutated:
                         raise AnalysisLimit('urllib header iteration or key protocol is unresolved; analysis is incomplete')
+                    if not literal:
+                        self.http_parameters.update(
+                            choice.parameter for choice in choices if isinstance(choice, _SymbolicValue))
                 destination = self.urllib_destination(node, inputs, state, request_allowed=False)
                 marker, contract = '@urllib.request', _UrllibRequest()
             self.expression_bindings[node] = _BoundCallable(
@@ -11538,7 +11591,9 @@ class _Flow:
             self.possible_exception(state)
             return join_facts(receiver, *arguments, *keywords.values())
         if native_name in {'range', 'builtins.range'}:
-            return self.range_value(node, state, target, inputs)
+            ranged = self.range_value(node, state, target, inputs)
+            if ranged is not None:
+                return ranged
         if (self.materialized_generator_depth and native_name in _STDIN_EAGER_PARSERS
                 and len(node.args) == 1 and not node.keywords):
             streams = _binding_choices(self.expression_bindings.get(node.args[0]))
@@ -14577,6 +14632,15 @@ class _Analysis:
             for node in literal_authority)
         self.generator_attribute_writes = {node.attr for node in nodes if isinstance(node, ast.Attribute)
                                            and isinstance(node.ctx, (ast.Store, ast.Del))}
+        self.generator_index_protocol_defined = any(
+            isinstance(node, ast.ClassDef) and any(
+                isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) and member.name == '__index__'
+                or isinstance(member, ast.Assign) and any(
+                    isinstance(target, ast.Name) and target.id == '__index__' for target in member.targets)
+                or isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name)
+                and member.target.id == '__index__'
+                for member in node.body)
+            for node in nodes)
         self.generator_csv_registry_exposed = any(
             isinstance(node, ast.Attribute) and node.attr in {'register_dialect', 'unregister_dialect'}
             or isinstance(node, ast.Name) and node.id in {'register_dialect', 'unregister_dialect'}

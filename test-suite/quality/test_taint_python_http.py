@@ -1748,6 +1748,81 @@ urllib.request.urlopen(urllib.request.Request(target))
                           'headers = {"X-Value": input()}\n'
                           'urlopen(Request("https://safe.invalid", headers=headers))\n')
 
+    def test_request_helper_header_parameter_specializes_for_literal_dicts(self):
+        from ubs_core.py_detectors import header_injection
+
+        async_clean = textwrap.dedent('''
+            from urllib.request import Request, urlopen
+
+            async def post_message(url, headers):
+                request = Request(url, data=b"{}", headers=headers)
+                return urlopen(request)
+
+            async def send():
+                result = await post_message("https://example.com", {"content-type": "application/json"})
+                return result
+        ''').lstrip('\n')
+        self.assert_rules(async_clean)
+        with temporary_directory(prefix='ubs-urllib-hdr-') as tmp:
+            path = Path(tmp) / 'clean.py'
+            path.write_text(async_clean, encoding='utf-8')
+            self.assertEqual(list(header_injection.find([path])), [])
+
+        self.assert_rules('''
+            from urllib.request import Request, urlopen
+
+            def post_message(url, headers):
+                request = Request(url, data=b"{}", headers=headers)
+                return urlopen(request)
+
+            def send():
+                return post_message("https://example.com", {"content-type": "application/json"})
+        ''')
+        self.assert_rules('''
+            from urllib.request import Request, urlopen
+
+            async def post_message(url, headers):
+                request = Request(url, data=b"{}", headers=headers)
+                return urlopen(request)
+
+            async def send():
+                return await post_message(input(), {"content-type": "application/json"})
+        ''', 'ssrf')
+
+        for label, source in (
+            ('uncalled', '''
+                from urllib.request import Request, urlopen
+                async def post_message(url, headers):
+                    return urlopen(Request(url, data=b"{}", headers=headers))
+            '''),
+            ('opaque-caller-headers', '''
+                from urllib.request import Request, urlopen
+                async def post_message(url, headers):
+                    return urlopen(Request(url, data=b"{}", headers=headers))
+                async def send(raw_headers):
+                    return await post_message("https://example.com", raw_headers)
+            '''),
+            ('mutated-caller-headers', '''
+                from urllib.request import Request, urlopen
+                async def post_message(url, headers):
+                    return urlopen(Request(url, data=b"{}", headers=headers))
+                async def send():
+                    headers = {"content-type": "application/json"}
+                    headers["x-extra"] = "1"
+                    return await post_message("https://example.com", headers)
+            '''),
+            ('escaped-helper', '''
+                from urllib.request import Request, urlopen
+                async def post_message(url, headers):
+                    return urlopen(Request(url, data=b"{}", headers=headers))
+                async def send():
+                    return await post_message("https://example.com", {"content-type": "application/json"})
+                CALLBACKS = [post_message]
+            '''),
+        ):
+            with self.subTest(boundary=label), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan(textwrap.dedent(source).lstrip('\n'))
+
     def test_custom_url_string_conversion_cannot_certify_clean(self):
         for method in (
             'return input()',

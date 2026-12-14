@@ -2984,6 +2984,199 @@ class SQLValueCaptureTests(unittest.TestCase):
             with self.subTest(case=name):
                 self.inspect('nested-generator-' + name, program(body), expected)
 
+    def test_native_string_generator_result_shapes(self):
+        cases = (
+            ('trim-case', '    inner = (item.strip() for item in (" a ", " b "))\n'
+             '    return tuple(name.upper() for name in inner)\n'),
+            ('split-destructure', '    listed = "mode blob\\tname"\n'
+             '    files = (entry.split("\\t", 1) for entry in listed.split("\\0") if "\\t" in entry)\n'
+             '    return frozenset(name for about, name in files if about.split()[1] == "blob")\n'),
+            ('rsplit-keywords', '    inner = (item.rsplit(sep=":", maxsplit=1) for item in ("key:alpha",))\n'
+             '    return tuple(right.strip().upper() for left, right in inner)\n'),
+            ('splitlines', '    return tuple(line.rstrip().title() for line in "alpha\\nbeta".splitlines(keepends=True))\n'),
+            ('partition', '    inner = (item.partition(":") for item in ("key:alpha",))\n'
+             '    return tuple(right.capitalize() for left, separator, right in inner)\n'),
+            ('rpartition', '    inner = (item.rpartition(":") for item in ("key:alpha",))\n'
+             '    return tuple(right.casefold() for left, separator, right in inner)\n'),
+            ('prefix-suffix', '    inner = (item.removeprefix("pre-") for item in ("pre-name.py",))\n'
+             '    return tuple(name.removesuffix(".py").swapcase() for name in inner)\n'),
+            ('anonymous-index', '    return tuple(item.split()[1].lower() for item in ("key VALUE",))\n'),
+            ('anonymous-join', '    return tuple("".join(item.split()) for item in ("a b",))\n'),
+            ('private-split-list', '    parts = "a b".split(None)\n    parts.append("c")\n'
+             '    return tuple(item.lstrip(None) for item in parts)\n'),
+            ('split-predicate', '    return any(item.strip() == "x" for item in "x,y".split(","))\n'),
+        )
+        for name, body in cases:
+            with self.subTest(case=name):
+                self.inspect('native-string-shape-' + name,
+                             program('    cursor.execute("SELECT 1")\n' + body), ())
+
+    def test_native_string_generator_text_provenance(self):
+        cases = (
+            ('transformed-sql', '    inner = (item.strip().upper() for item in (f"SELECT {user}",))\n'
+             '    query = "".join(part for part in inner)\n'
+             '    cursor.execute(query)\n', ((CRITICAL, 4),)),
+            ('split-sql', '    inner = (item.rsplit("|", 1) for item in (f"SELECT {user}|tail",))\n'
+             '    query = "".join(left for left, right in inner)\n'
+             '    cursor.execute(query)\n', ((CRITICAL, 4),)),
+            ('partition-sql', '    inner = (item.partition("|") for item in (f"SELECT {user}|tail",))\n'
+             '    query = "".join(left for left, separator, right in inner)\n'
+             '    cursor.execute(query)\n', ((CRITICAL, 4),)),
+            ('literal-clean', '    inner = (item.strip().upper() for item in (" select 1 ",))\n'
+             '    query = "".join(part for part in inner)\n'
+             '    cursor.execute(query)\n', ()),
+            ('parameters-clean', '    query = "SELECT %s".strip()\n'
+             '    cursor.execute(query, (user,))\n', ()),
+            ('control-not-text', '    control = f"SELECT {user}"\n'
+             '    query = "SELECT 1".strip(control).removeprefix(control).removesuffix(control)\n'
+             '    cursor.execute(query)\n', ()),
+            ('split-control-not-text', '    control = f"SELECT {user}"\n'
+             '    query = "".join("SELECT 1".split(control))\n'
+             '    cursor.execute(query)\n', ()),
+            ('captured-receiver', '    query = f"SELECT {user}"\n'
+             '    selected = query.removeprefix((query := "SELECT 1"))\n'
+             '    cursor.execute(selected)\n    cursor.execute(query)\n', ((CRITICAL, 4),)),
+            ('captured-clean-receiver', '    query = "SELECT 1"\n'
+             '    selected = query.removeprefix((query := f"SELECT {user}"))\n'
+             '    cursor.execute(selected)\n    cursor.execute(query)\n', ((CRITICAL, 5),)),
+            ('unconsumed-body', '    query = "SELECT 1"\n'
+             '    pending = ((query := f"SELECT {user}").strip() for item in (0,))\n'
+             '    cursor.execute(query)\n', ()),
+            ('eager-outer-iterable', '    pending = (item.strip() for item in '
+             '(cursor.execute(f"SELECT {user}") or "a,b").split(","))\n', ((CRITICAL, 2),)),
+            ('caught-argument-error', '    query = f"SELECT {user}"\n'
+             '    try:\n        "a b".split(maxsplit=1 / 0)\n        query = "SELECT 1"\n'
+             '    except Exception:\n        pass\n    cursor.execute(query)\n', ((CRITICAL, 8),)),
+        )
+        for name, body, expected in cases:
+            with self.subTest(case=name):
+                self.inspect('native-string-provenance-' + name, program(body), expected)
+
+    def test_native_string_generator_effect_boundaries(self):
+        cases = (
+            ('opaque-receiver', '    inner = (item.strip() for item in rows)\n'
+             '    return tuple(name.upper() for name in inner)\n'),
+            ('annotation-only', '    def names(text: str):\n'
+             '        inner = (item.strip() for item in text.split())\n'
+             '        return tuple(name.upper() for name in inner)\n'
+             '    return names(user)\n'),
+            ('subclass-receiver', '    class Text(str):\n        def split(self):\n            return rows\n'
+             '    inner = (item for item in Text("a b").split())\n'
+             '    return tuple(name.upper() for name in inner)\n'),
+            ('custom-index', '    class Count:\n        def __index__(self):\n            return 1\n'
+             '    inner = (item.split(maxsplit=Count()) for item in ("a b",))\n'
+             '    return tuple(parts for parts in inner)\n'),
+            ('escaped-list', '    parts = "a b".split()\n    saved = parts\n'
+             '    saved[0] = user\n    inner = (item for item in parts)\n'
+             '    return tuple(name.upper() for name in inner)\n'),
+            ('opaque-list-mutation', '    parts = "a b".split()\n    mutate(parts)\n'
+             '    inner = (item for item in parts)\n'
+             '    return tuple(name.upper() for name in inner)\n'),
+            ('yielded-mutable-alias', '    parts = "a b".split()\n'
+             '    inner = (parts for marker in (0,))\n'
+             '    parts[0] = user\n    return tuple(left.upper() for left, right in inner)\n'),
+            ('partial-cursor', '    inner = (item.strip() for item in ("a", "b"))\n'
+             '    any(True for name in inner)\n    return tuple(name.upper() for name in inner)\n'),
+        )
+        for name, body in cases:
+            with self.subTest(case=name):
+                source = program('    cursor.execute("SELECT 1")\n' + body)
+                path = self.artifacts / ('native-string-boundary-' + name + '.py')
+                path.write_text(source, encoding='utf-8')
+                with self.assertRaisesRegex(detector.SQLFlowLimit, 'incomplete'):
+                    list(detector.find([path]))
+
+    def test_native_string_transforms_do_not_extend_sanitizer_contracts(self):
+        # Static origin and trusted sanitizer output share a provenance tier.
+        # Native return types cannot certify a transformed quoting contract.
+        # Analyze these snippets only; no sanitizer or SQL is executed.
+        for label, expression in (
+                ('trim', 'text.strip(\'"\')'),
+                ('prefix', 'text.removeprefix("quoted:")'),
+                ('suffix', 'text.removesuffix(":quoted")'),
+                ('case', 'text.upper()'),
+                ('split', 'text.split("|", 1)[0]'),
+                ('partition', 'text.partition("|")[0]'),
+                ('generator', '"".join(item.removeprefix("quoted:") for item in (text,))')):
+            source = program('    text = f"{quote_ident(user)} "\n'
+                             f'    selected = {expression}\n'
+                             '    cursor.execute(f"SELECT {selected}")\n')
+            path = self.artifacts / ('native-string-sanitizer-' + label + '.py')
+            path.write_text(source, encoding='utf-8')
+            with self.subTest(transform=label), patch.dict(os.environ, {detector.SANITIZER_ENV: 'quote_ident'}):
+                self.assertEqual([(rule, line) for rule, _, line, _, _ in detector.find([path])],
+                                 [(CRITICAL, 4)])
+        source = program('    selected = "SELECT 1".strip(f"SELECT {user}")\n'
+                         '    cursor.execute(selected)\n')
+        path = self.artifacts / 'native-string-sanitizer-literal-control.py'
+        path.write_text(source, encoding='utf-8')
+        with patch.dict(os.environ, {detector.SANITIZER_ENV: 'quote_ident'}):
+            self.assertEqual(list(detector.find([path])), [])
+
+    def test_native_string_lazy_order_with_inert_recorder(self):
+        # These witnesses execute only native string operations and an inert
+        # recorder. No database, interpolated statement, or external input is
+        # executed. The recorded prefix independently checks Python's timing.
+        cases = (
+            ('deferred-body', '    query = "initial"\n'
+             '    inner = ((query := item).strip() for item in (" alpha ", " beta "))\n'
+             '    cursor.execute(query)\n    tuple(name.upper() for name in inner)\n'
+             '    cursor.execute(query)\n', ["initial", " beta "]),
+            ('eager-iterable', '    inner = (item.upper() for item in '
+             '(cursor.execute("outer") or "alpha,beta").split(","))\n'
+             '    cursor.execute("created")\n', ["outer", "created"]),
+            ('early-stop', '    query = "initial"\n'
+             '    inner = ((query := item).strip() for item in (" alpha ", " beta "))\n'
+             '    any(True for name in inner)\n    cursor.execute(query)\n', [" alpha "]),
+            ('bound-receiver', '    query = "pre-value"\n'
+             '    selected = query.removeprefix((query := "pre-"))\n'
+             '    cursor.execute(selected)\n    cursor.execute(query)\n', ["value", "pre-"]),
+            ('argument-before-error', '    query = "initial"\n'
+             '    try:\n        "a b".split(maxsplit=((query := "argument"), 1 / 0)[1])\n'
+             '    except ZeroDivisionError:\n        cursor.execute(query)\n', ["argument"]),
+        )
+        for name, body, expected in cases:
+            with self.subTest(case=name):
+                recorded = []
+                class Recorder:
+                    def execute(self, text):
+                        recorded.append(text)
+                namespace = {}
+                exec(compile(program(body), '<native-string-order>', 'exec'), namespace)
+                namespace['run'](Recorder(), None, None, None)
+                self.assertEqual(recorded, expected)
+                self.inspect('native-string-order-' + name, program(body), ())
+
+    @unittest.skipUnless((ROOT / 'ubs').is_file(), 'real CLI requires full checkout')
+    def test_real_cli_native_string_generator_composition(self):
+        self.assert_real_cli_capture((
+            ('native-string-cli-split', 'listed = "mode blob\\tname"\n'
+             'files = (entry.split("\\t", 1) for entry in listed.split("\\0") if "\\t" in entry)\n'
+             'names = frozenset(name for about, name in files if about.split()[1] == "blob")\n'
+             'cursor.execute("SELECT 1")\n', ()),
+        ), wrap=False)
+        # The independent taint engine still refuses these generator cursor
+        # operands. SQL completion must retain that partial status and every
+        # known SQL finding, rather than claiming whole-scanner completeness.
+        for name, source, sink_line in (
+            ('native-string-cli-clean', 'inner = (item.strip() for item in (" a ", " b "))\n'
+             'names = tuple(name.upper() for name in inner)\ncursor.execute("SELECT 1")\n', None),
+            ('native-string-cli-sql', 'value = input()\n'
+             'inner = (item.strip().upper() for item in (f"SELECT {value}",))\n'
+             'query = "".join(part for part in inner)\ncursor.execute(query)\n', 4),
+        ):
+            self._assert_partial_cli(name, source, sink_line, error_type='AnalysisLimit',
+                                     reason='generator materialization reads an opaque operand')
+            for entry in ('ubs', 'modules/ubs-python.sh'):
+                folder = self.artifacts / (name + '-' + entry.replace('/', '-') + '-json')
+                report = json.loads((folder / 'stdout.log').read_text(encoding='utf-8'))
+                scan = report['scanners'][0] if entry == 'ubs' else report
+                self.assertEqual([error['exception_type'] for error in scan['analysis_errors']], ['AnalysisLimit'])
+                self.assertTrue(scan['analysis_errors'][0]['stage'].startswith('taint_py ('))
+                self.assertEqual(sum(finding['count'] for finding in scan['findings']
+                                     if finding.get('rule_id', finding.get('rule')) == CRITICAL),
+                                 int(sink_line is not None))
+
     def test_sqlite_nested_generator_effect_order(self):
         unsafe = 'f"SELECT count(*) FROM users WHERE name = \'{user}\'"'
         safe = '"SELECT count(*) FROM users WHERE name = \'alice\'"'

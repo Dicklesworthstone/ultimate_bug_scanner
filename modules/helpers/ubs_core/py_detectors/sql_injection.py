@@ -6557,7 +6557,7 @@ class SQLInjectionAnalyzer(ast.NodeVisitor):
             return (*pair, (index, item))
         if (numeric is None and self.fact_kinds(facts)[0] == 'list' and self.fact_kinds(facts)[1] != ''
                 and not (isinstance(value, ast.Name) and value.id in self.exclusive_lists
-                         or isinstance(value, ast.List))):
+                         or self.fresh_list(value))):
             # Immutable initial elements do not freeze a mutable outer list.
             # Escaped storage may now hold callbacks, even if it held only
             # strings, numbers or tuples before. Do not project stale types.
@@ -7242,6 +7242,7 @@ class SQLInjectionAnalyzer(ast.NodeVisitor):
                 argument_epochs[keyword.value] = self.validation_epoch(keyword.value)
                 self.remember_list_argument(keyword.value)
             joined = self.string_join_facts(node)
+            native_string = self.native_string_result_facts(node)
             if (isinstance(node.func, ast.Name) and node.func.id == 'getattr'
                     and self.builtin_is_unshadowed('getattr') and len(node.args) >= 2
                     and self.value_kind(node.args[0])[0] == 'list'
@@ -7337,7 +7338,8 @@ class SQLInjectionAnalyzer(ast.NodeVisitor):
                 raise SQLFlowLimit('SQL set.update helper binding is unresolved; analysis is incomplete')
             self.check_set_update_keys(node)
             handled = (list_plan is not None and self.local_list_effect_call(node, list_plan)
-                       or self.sealed_closure_call(node) or self.generator_call(node) or joined is not None)
+                       or self.sealed_closure_call(node) or self.generator_call(node)
+                       or joined is not None or native_string is not None)
             if (self._short_circuiting and not handled and not is_sink
                     and not self.generator_database_fetch(node)
                     and not self.primitive_facade_call(node)
@@ -7434,6 +7436,8 @@ class SQLInjectionAnalyzer(ast.NodeVisitor):
                 # Keep every argument's captured SQL facts and all call effects;
                 # only subsequent iteration of an exact string is intrinsic.
                 self._evaluated_values[node] = self.with_kinds(self.value_facts(node), 'str', 'str')
+            if native_string is not None:
+                self._evaluated_values[node] = native_string
             regex_shape = self.regex_result_shape(node)
             if regex_shape is not None:
                 self._evaluated_values[node] = self.with_kinds(self.value_facts(node), *regex_shape)
@@ -7887,6 +7891,68 @@ class SQLInjectionAnalyzer(ast.NodeVisitor):
                 and 1 <= len(call.args) <= 3 and not call.keywords
                 and not any(isinstance(argument, ast.Starred) for argument in call.args))
 
+    def native_string_result_facts(self, call):
+        """Text-preserving native str calls with exact successful result types.
+
+        Resolve the receiver captured before argument evaluation. These
+        methods return only its text; separators, character sets and counts
+        select portions without becoming new text sources. Argument effects
+        and exceptional paths still run in visit_Call. Replacement, padding,
+        formatting and codec operations need different contracts.
+        """
+        bindings = self.ownership_bindings()
+        if (not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute)
+                or bindings.dynamic_namespace or bindings.builtin_namespace
+                or self.value_kind(call.func.value)[0] != 'str'
+                or any(isinstance(argument, ast.Starred) for argument in call.args)
+                or any(keyword.arg is None for keyword in call.keywords)):
+            return None
+        method = call.func.attr
+        kind = 'str'
+        minimum = 0
+        keyword_names = frozenset()
+        if method in {'capitalize', 'casefold', 'lower', 'upper', 'swapcase', 'title'}:
+            parameters = ()
+        elif method in {'strip', 'lstrip', 'rstrip'}:
+            parameters = (('chars', {'str', 'none'}),)
+        elif method in {'removeprefix', 'removesuffix', 'partition', 'rpartition'}:
+            parameters = (('part', {'str'}),)
+            minimum = 1
+            if method in {'partition', 'rpartition'}:
+                kind = 'tuple'
+        elif method in {'split', 'rsplit'}:
+            parameters = (('sep', {'str', 'none'}), ('maxsplit', {'number'}))
+            keyword_names = {'sep', 'maxsplit'}
+            kind = 'list'
+        elif method == 'splitlines':
+            parameters = (('keepends', {'number'}),)
+            keyword_names = {'keepends'}
+            kind = 'list'
+        else:
+            return None
+        if len(call.args) > len(parameters):
+            return None
+        supplied = dict(zip((name for name, _ in parameters), call.args))
+        for keyword in call.keywords:
+            if keyword.arg not in keyword_names or keyword.arg in supplied:
+                return None
+            supplied[keyword.arg] = keyword.value
+        if len(supplied) < minimum or any(
+                name in supplied and self.value_kind(supplied[name])[0] not in allowed
+                for name, allowed in parameters):
+            return None
+        # Preserve statement/fragment/source facts, not the receiver's lazy
+        # cursor or ownership identity. All successful elements are exact
+        # strings, and split creates distinct mutable outer storage.
+        facts = self.value_facts(call.func.value)[:5]
+        if self.sanitizers and facts[4] == 'static' and not all_static_strings(call.func.value):
+            # The current lattice also calls configured sanitizer results
+            # static. Removing or changing text can undo their quoting or
+            # validation contract. Without literal-origin proof keep the
+            # ordinary call provenance, while still proving native shape.
+            facts = self.value_facts(call)[:5]
+        return self.with_kinds(facts, kind, 'str')
+
     def intrinsic_string_join(self, call):
         """Resolve join from the already evaluated exact builtin receiver.
 
@@ -7915,7 +7981,7 @@ class SQLInjectionAnalyzer(ast.NodeVisitor):
         kind, element = self.fact_kinds(facts)
         if kind not in {'list', 'tuple', 'str'} or element != 'str' or self.generator_refs(facts):
             return None
-        if kind == 'list' and not (isinstance(argument, (ast.List, ast.ListComp))
+        if kind == 'list' and not (self.fresh_list(argument)
                                   or isinstance(argument, ast.Name) and argument.id in self.exclusive_lists):
             return None
         if self.string_join_uses_separator(argument):
@@ -8789,6 +8855,10 @@ class SQLInjectionAnalyzer(ast.NodeVisitor):
                 pending.extend(ast.iter_child_nodes(child))
 
     def fresh_list(self, value):
+        if isinstance(value, ast.Call):
+            facts = self.native_string_result_facts(value)
+            if facts is not None and self.fact_kinds(facts)[0] == 'list':
+                return True
         if isinstance(value, ast.IfExp):
             self.step()
             return self.fresh_list(value.body) and self.fresh_list(value.orelse)

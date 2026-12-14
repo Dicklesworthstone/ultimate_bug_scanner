@@ -629,6 +629,105 @@ class LifecycleBindingsTests(unittest.TestCase):
             with self.subTest(name=name):
                 check()
 
+    def test_ensure_future_schedules_and_preserves_known_task_identity(self):
+        for body, lines in (
+                ("asyncio.ensure_future(work())", [3]),
+                ("task = asyncio.ensure_future(work())\nawait task", []),
+                ("task = asyncio.ensure_future(work())\ntask.cancel()", []),
+                ("task = asyncio.ensure_future(work())\nif ready:\n    await task", [3]),
+                ("task = asyncio.create_task(work())\nother = asyncio.ensure_future(task)\nawait other", []),
+                ("task = asyncio.create_task(work())\nasyncio.ensure_future(task)", [3]),
+                ("task = asyncio.create_task(work())\nother = asyncio.ensure_future(task)\nawait task", []),
+                ("task = asyncio.create_task(work())\nother = asyncio.ensure_future(asyncio.gather(task))\nawait other", []),
+                ("from asyncio import ensure_future as schedule\njob = schedule(work())", [4]),
+                ("schedule = asyncio.ensure_future\njob = schedule(work())\nawait job", []),
+                ("schedule = custom.ensure_future\njob = schedule(work())", []),
+                ("asyncio.ensure_future = custom\njob = asyncio.ensure_future(work())", [])):
+            with self.subTest(body=body):
+                self.assertLeaks("import asyncio\nasync def run():\n" + textwrap.indent(body, "    "),
+                                 [("asyncio_task", line) for line in lines])
+
+    def test_scheduled_coroutine_observation_follows_its_actual_completion(self):
+        for body, lines in (
+                ("task = asyncio.create_task(work())\nwrapped = asyncio.ensure_future(asyncio.wait_for(task, 5))\nawait wrapped", []),
+                ("task = asyncio.create_task(work())\nwrapped = asyncio.ensure_future(asyncio.wait_for(task, 5))\nwrapped.cancel()", [3]),
+                ("tasks = [asyncio.ensure_future(work(x)) for x in xs]\nawait asyncio.gather(*tasks)", []),
+                ("tasks = [asyncio.ensure_future(work(x)) for x in xs]\nawait tasks[-1]", [3]),
+                ("for x in xs:\n    task = asyncio.ensure_future(work(x))\nawait task", [4]),
+                ("task = asyncio.ensure_future(work())\nawait asyncio.wait_for(task, 5)", [])):
+            with self.subTest(body=body):
+                self.assertLeaks("import asyncio\nasync def run():\n" + textwrap.indent(body, "    "),
+                                 [("asyncio_task", line) for line in lines])
+
+        self.assertLeaks("import asyncio\nasync def run():\n    task = asyncio.ensure_future(work())\n"
+                         "    await asyncio.wait([task])", [])
+        self.assertTaskLeaks("await asyncio.wait([asyncio.ensure_future(asyncio.wait_for(task, 1))])", [])
+
+    def test_shield_schedules_a_coroutine_but_does_not_forward_cancellation(self):
+        for body, lines in (
+                ("asyncio.shield(work())", [3]),
+                ("await asyncio.shield(work())", []),
+                ("guard = asyncio.shield(work())\nguard.cancel()", [3]),
+                ("guard = asyncio.shield(work())\nawait asyncio.wait_for(guard, 1)", [3]),
+                ("guard = asyncio.shield(work())\nawait asyncio.wait_for(guard, None)", []),
+                ("task = asyncio.create_task(work())\nawait asyncio.shield(task)", []),
+                ("task = asyncio.create_task(work())\nguard = asyncio.shield(task)\nguard.cancel()", [3]),
+                ("task = asyncio.create_task(work())\nawait asyncio.wait_for(asyncio.shield(task), 1)", [3]),
+                ("task = asyncio.create_task(work())\nawait asyncio.wait_for(asyncio.gather(asyncio.shield(task)), 1)", [3]),
+                ("task = asyncio.create_task(work())\ngroup = asyncio.gather(asyncio.shield(task))\ngroup.cancel()", [3]),
+                ("task = asyncio.create_task(work())\nawait asyncio.wait_for(asyncio.gather(task), 1)", []),
+                ("task = asyncio.create_task(work())\nguard = asyncio.ensure_future(asyncio.shield(task))\nguard.cancel()", [3]),
+                ("from asyncio import shield as guard\nawait guard(work())", []),
+                ("shield = custom.shield\nshield(work())", [])):
+            with self.subTest(body=body):
+                self.assertLeaks("import asyncio\nasync def run():\n" + textwrap.indent(body, "    "),
+                                 [("asyncio_task", line) for line in lines])
+
+    def test_task_group_owns_only_its_native_children_and_reached_async_exit(self):
+        for body, lines in (
+                ("async with asyncio.TaskGroup() as group:\n    group.create_task(work())", []),
+                ("async with asyncio.TaskGroup() as group:\n    task = group.create_task(work())\n    asyncio.ensure_future(task)", []),
+                ("async with asyncio.TaskGroup() as group:\n    task = asyncio.create_task(work())", [4]),
+                ("async with asyncio.TaskGroup() as group:\n    asyncio.ensure_future(work())", [4]),
+                ("async with asyncio.TaskGroup() as group:\n    group.create_task(asyncio.create_task(work()))", [4]),
+                ("async with asyncio.TaskGroup() as group:\n    group.create_task(work())\n    if ready:\n        return", []),
+                ("async with asyncio.TaskGroup() as group:\n    group.create_task(work())\n    raise RuntimeError()", []),
+                ("async with asyncio.TaskGroup() as group:\n    create = group.create_task\n    for x in xs:\n        create(work(x))", []),
+                ("group = asyncio.TaskGroup()\nasync with group as alias:\n    alias.create_task(work())", []),
+                ("async with asyncio.TaskGroup() as group:\n    alias = group\n    group = custom\n    alias.create_task(work())", []),
+                ("async with asyncio.TaskGroup() as group:\n    task = group.create_task(work())\n    group = asyncio.TaskGroup()\n    asyncio.ensure_future(task)", []),
+                ("async with asyncio.TaskGroup() as group:\n    group.create_task = asyncio.create_task\n    group.create_task(work())", [5]),
+                ("from asyncio import TaskGroup as Group\nasync with Group() as group:\n    group.create_task(work())", []),
+                ("async with custom.TaskGroup() as group:\n    asyncio.ensure_future(work())", [4])):
+            with self.subTest(body=body):
+                self.assertLeaks("import asyncio\nasync def run():\n" + textwrap.indent(body, "    "),
+                                 [("asyncio_task", line) for line in lines])
+
+    def test_timeout_context_cancels_the_waiter_without_adopting_shielded_tasks(self):
+        for owner, body, leaked in (
+                ("asyncio.timeout(1)", "await asyncio.shield(task)", True),
+                ("asyncio.timeout_at(deadline)", "await asyncio.shield(task)", True),
+                ("asyncio.timeout(None)", "await asyncio.shield(task)", False),
+                ("asyncio.timeout_at(None)", "await asyncio.shield(task)", False),
+                ("asyncio.timeout(None)", "scope.reschedule(deadline)\nawait asyncio.shield(task)", True),
+                ("asyncio.timeout(1)", "scope.reschedule(None)\nawait asyncio.shield(task)", False),
+                ("asyncio.timeout(None)", "alias = scope\nalias.reschedule(deadline)\nawait asyncio.shield(task)", True),
+                ("asyncio.timeout(None)", "if flag:\n    scope.reschedule(deadline)\nawait asyncio.shield(task)", True),
+                ("asyncio.timeout(None)", "change = scope.reschedule\nchange(deadline)\nawait asyncio.shield(task)", True),
+                ("asyncio.timeout(None)", "change = scope.reschedule if flag else noop\nchange(deadline)\nawait asyncio.shield(task)", True),
+                ("asyncio.timeout(None)", "alias = scope if flag else other\nalias.reschedule(deadline)\nawait asyncio.shield(task)", True),
+                ("asyncio.timeout(None)", "change(scope)\nawait asyncio.shield(task)", True),
+                ("asyncio.timeout(1)", "await task", False),
+                ("asyncio.timeout(1)", "await asyncio.gather(task)", False),
+                ("asyncio.timeout(1)", "await asyncio.gather(asyncio.shield(task))", True),
+                ("asyncio.timeout(1)", "await asyncio.wait([task])", True)):
+            with self.subTest(owner=owner, body=body):
+                self.assertTaskLeaks(f"async with {owner} as scope:\n" + textwrap.indent(body, "    "),
+                                     [("asyncio_task", 3)] if leaked else [])
+        self.assertTaskLeaks("from asyncio import timeout as limit\nasync with limit(1):\n"
+                             "    await asyncio.shield(task)", [("asyncio_task", 3)])
+        self.assertTaskLeaks("async with asyncio.timeout(1):\n    pass\nawait asyncio.shield(task)", [])
+
     def test_shadowed_builtin_open_is_not_a_known_factory(self):
         for code in (
             "open = custom_factory\nhandle = open('x')",

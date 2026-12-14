@@ -47,7 +47,7 @@ MAX_GROUP_MEMBERS = 2048
 COLLECTION_METHODS = {"append", "add", "clear", "pop", "extend", "remove", "discard", "insert", "copy"}
 STACK_METHODS = {"push", "callback", "enter_context", "pop_all", "close", "aclose",
                  "push_async_callback", "push_async_exit", "enter_async_context"}
-CAPTURED_METHODS = COLLECTION_METHODS | STACK_METHODS | set().union(*RELEASE_METHODS.values())
+CAPTURED_METHODS = COLLECTION_METHODS | STACK_METHODS | {"create_task", "reschedule"} | set().union(*RELEASE_METHODS.values())
 
 MESSAGE_TEMPLATES = {
     "file_handle": "File handle {name} opened without context manager or close()",
@@ -88,7 +88,8 @@ class Binding:
     """A resource, collection, supervisor, or context owner; not binding history."""
 
     __slots__ = ("records", "items", "ordered", "awaited", "cancel_children", "context", "closes_context", "symbol",
-                 "releases", "mutable", "bulk", "wait_group", "method", "possible", "stack", "async_stack_op")
+                 "releases", "mutable", "bulk", "wait_group", "method", "possible", "stack", "async_stack_op",
+                 "future", "timeout_child", "deadline")
 
     def __init__(
         self,
@@ -105,6 +106,9 @@ class Binding:
         async_stack_op: Optional[tuple[Binding, Optional[Binding]]] = None,
         awaited: Optional[tuple[Binding, ...]] = None,
         cancel_children: bool = False,
+        future: bool = False,
+        timeout_child: Optional[Binding] = None,
+        deadline: Optional[bool] = None,
         context: Optional[Binding] = None,
         closes_context: bool = False,
         symbol: Optional[str] = None,
@@ -124,6 +128,9 @@ class Binding:
         self.async_stack_op = async_stack_op
         self.awaited = awaited
         self.cancel_children = cancel_children
+        self.future = future
+        self.timeout_child = timeout_child
+        self.deadline = deadline
         self.context = context
         self.closes_context = closes_context
         self.symbol = symbol
@@ -149,6 +156,8 @@ class Flow:
         # change distinguishes replacement from append-only growth.
         self.writes: dict[Binding, tuple[Optional[tuple[Binding, ...]], object]] = {}
         self.deferred: set[ResourceRecord] = set()
+        self.task_groups: set[Binding] = set()
+        self.deadlines: dict[Binding, bool] = {}
 
     def fork(self) -> Flow:
         other = Flow(live=self.live)
@@ -157,6 +166,8 @@ class Flow:
         other.repeated = self.repeated.copy()
         other.writes = self.writes.copy()
         other.deferred = self.deferred.copy()
+        other.task_groups = self.task_groups.copy()
+        other.deadlines = self.deadlines.copy()
         return other
 
     def members(self, binding: Binding) -> Optional[tuple[Binding, ...]]:
@@ -185,11 +196,13 @@ class Flow:
         symbol = left.symbol if left.symbol == right.symbol else None
         releases = tuple(set(left.releases).intersection(right.releases))
         possible = (left.possible | right.possible
-                    | frozenset(b for b in (left, right) if b.mutable or b.stack)
-                    | frozenset(b.method[0] for b in (left, right) if b.method and b.method[1] == "pop_all"))
+                    | frozenset(b for b in (left, right) if b.mutable or b.stack or b.deadline is not None)
+                    | frozenset(b.method[0] for b in (left, right)
+                                if b.method and b.method[1] in {"pop_all", "reschedule"}))
         if not records and not symbol and not releases and not possible:
             return UNKNOWN_BINDING
-        return Binding(records, symbol=symbol, releases=releases, possible=possible)
+        return Binding(records, symbol=symbol, releases=releases, possible=possible,
+                       future=left.future and right.future)
 
     def _append_join(self, binding: Binding, other: Flow, result: Flow) -> None:
         left, epoch = self.writes.get(binding, (binding.items, binding))
@@ -226,6 +239,10 @@ class Flow:
             else:
                 self._append_join(binding, other, result)
         result.deferred = self.deferred & other.deferred
+        result.task_groups = self.task_groups & other.task_groups
+        for binding in self.deadlines.keys() | other.deadlines.keys():
+            result.deadlines[binding] = (self.deadlines.get(binding, binding.deadline)
+                                         or other.deadlines.get(binding, binding.deadline))
         for name in self.by_name.keys() | other.by_name.keys():
             result.by_name[name] = self.join_binding(
                 self.by_name.get(name, UNKNOWN_BINDING), other, other.by_name.get(name, UNKNOWN_BINDING)
@@ -244,6 +261,7 @@ class Scope:
         self.acquired: set[ResourceRecord] = set()
         self.detaches: set[Binding] = set()
         self.loop_entries: list[Flow] = []
+        self.timeout_contexts: list[Binding] = []
         self.attribute_children: dict[str, set[str]] = {}
         self.globals: set[str] = set()
         self.nonlocals: set[str] = set()
@@ -428,6 +446,7 @@ class Analyzer(ast.NodeVisitor):
         scope.flow.pending = parent.flow.pending.copy()
         scope.flow.repeated = parent.flow.repeated.copy()
         scope.flow.writes = parent.flow.writes.copy()
+        scope.flow.task_groups = parent.flow.task_groups.copy()
         self.scope_stack.append(scope)
         try:
             self._block(node.body)
@@ -789,13 +808,20 @@ class Analyzer(ast.NodeVisitor):
 
     def _visit_with(self, items: list[ast.withitem], body: list[ast.stmt], *, is_async: bool) -> None:
         stacks = []
+        timeouts = []
         for item in items:
             self.visit(item.context_expr)
             binding = self._binding_from_expr(item.context_expr)
             entered = UNKNOWN_BINDING
-            if binding.stack == ("AsyncExitStack" if is_async else "ExitStack"):
+            if (binding.stack == ("AsyncExitStack" if is_async else "ExitStack")
+                    or is_async and binding.stack == "TaskGroup"):
                 stacks.append(binding)
                 entered = binding
+                if binding.stack == "TaskGroup":
+                    self.current_scope.flow.task_groups.add(binding)
+            elif is_async and binding.deadline is not None:
+                entered = binding
+                timeouts.append(binding)
             elif binding.context is not None:
                 if not is_async or not binding.closes_context:
                     entered = binding.context
@@ -812,21 +838,27 @@ class Analyzer(ast.NodeVisitor):
             if item.optional_vars is not None:
                 for name, bound in self._target_bindings(item.optional_vars, entered):
                     self._bind_name(name, bound)
+        scope = self.current_scope
+        scope.timeout_contexts.extend(timeouts)
         if not stacks:
             self._block(body)
+            if timeouts:
+                del scope.timeout_contexts[-len(timeouts):]
             return
         # A stack's registrations are dynamic. Run the callbacks that are
         # still registered on each exit, even if the name was rebound. Keep
         # exits which bypassed this with statement out of the cleanup.
-        scope = self.current_scope
         previous = scope.returns, scope.raises, scope.breaks, scope.continues
         scope.returns, scope.raises = Flow(live=False), Flow(live=False)
         scope.breaks, scope.continues = Flow(live=False), Flow(live=False)
         self._block(body)
+        if timeouts:
+            del scope.timeout_contexts[-len(timeouts):]
         for flow in (scope.flow, scope.returns, scope.raises, scope.breaks, scope.continues):
             if flow.live:
                 for stack in reversed(stacks):
                     self._drain_stack(flow, stack)
+                    flow.task_groups.discard(stack)
         scope.returns = previous[0].join(scope.returns)
         scope.raises = previous[1].join(scope.raises)
         scope.breaks = previous[2].join(scope.breaks)
@@ -960,7 +992,12 @@ class Analyzer(ast.NodeVisitor):
             self._bind_name(name, bound)
 
     def _target_bindings(self, target: ast.AST, binding: Binding) -> Iterable[tuple[str, Binding]]:
-        if isinstance(target, ast.Attribute) and target.attr in STACK_METHODS:
+        if isinstance(target, ast.Attribute) and target.attr == "reschedule":
+            receiver = self._binding_from_expr(target.value)
+            for candidate in (receiver, *receiver.possible):
+                if candidate.deadline is not None:
+                    self.current_scope.flow.deadlines[candidate] = True
+        if isinstance(target, ast.Attribute) and target.attr in STACK_METHODS | {"create_task"}:
             # Method replacement through any alias defeats stdlib identity.
             receiver = self._binding_from_expr(target.value)
             for candidate in (receiver, *receiver.possible):
@@ -1042,7 +1079,9 @@ class Analyzer(ast.NodeVisitor):
                 return binding
             if isinstance(expr, ast.Attribute) and expr.attr in CAPTURED_METHODS:
                 receiver = self._binding_from_expr(expr.value)
-                if ((receiver.stack and expr.attr in STACK_METHODS)
+                if ((receiver.stack in {"ExitStack", "AsyncExitStack"} and expr.attr in STACK_METHODS)
+                        or receiver.stack == "TaskGroup" and expr.attr == "create_task"
+                        or receiver.deadline is not None and expr.attr == "reschedule"
                         or (receiver.mutable and expr.attr in COLLECTION_METHODS)
                         or any(expr.attr in RELEASE_METHODS[r.kind] for r in receiver.records)):
                     return Binding(method=(receiver, expr.attr))
@@ -1080,6 +1119,24 @@ class Analyzer(ast.NodeVisitor):
                 self.expression_bindings[id(node)] = self._acquire(TARGET_SIGS[sig], node.lineno)
         elif sig in TASK_SUPERVISOR_SIGS:
             self.expression_bindings[id(node)] = self._supervisor_binding(node, sig[1])
+        elif sig in {("asyncio", "ensure_future"), ("asyncio", "shield")}:
+            name = "obj" if sig[1] == "ensure_future" else "arg"
+            allowed = {name, "loop"} if sig[1] == "ensure_future" else {name}
+            argument = self._first_argument(node, name, allowed, max_positional=1)
+            if argument is not None:
+                child = self._schedule(self._binding_from_expr(argument), node.lineno)
+                self.expression_bindings[id(node)] = (
+                    Binding(awaited=(child,), future=True) if sig[1] == "shield" else child
+                )
+        elif sig == ("asyncio", "TaskGroup"):
+            if not node.args and not node.keywords:
+                self.expression_bindings[id(node)] = Binding(items=(), stack="TaskGroup")
+        elif sig in {("asyncio", "timeout"), ("asyncio", "timeout_at")}:
+            name = "delay" if sig[1] == "timeout" else "when"
+            argument = self._first_argument(node, name, {name}, max_positional=1)
+            if argument is not None:
+                self.expression_bindings[id(node)] = Binding(
+                    deadline=not (isinstance(argument, ast.Constant) and argument.value is None))
         elif sig in {("contextlib", "ExitStack"), ("contextlib", "AsyncExitStack")}:
             if not node.args and not node.keywords:
                 self.expression_bindings[id(node)] = Binding(items=(), stack=sig[1])
@@ -1094,9 +1151,16 @@ class Analyzer(ast.NodeVisitor):
             callee = self._binding_from_expr(node.func)
             for possible in callee.possible:
                 self.current_scope.flow.replace(possible, None)
+                if possible.deadline is not None:
+                    self.current_scope.flow.deadlines[possible] = True
             captured = callee.method
             if captured and captured[0].stack:
                 self._stack_call(captured[0], node, captured[1])
+            elif captured and captured[0].deadline is not None:
+                argument = self._first_argument(node, "when", {"when"}, max_positional=1)
+                if argument is not None:
+                    self.current_scope.flow.deadlines[captured[0]] = not (
+                        isinstance(argument, ast.Constant) and argument.value is None)
             elif captured and captured[0].mutable:
                 self._collection_call(captured[0], node, captured[1])
             elif captured and isinstance(node.func, ast.Name) and not node.args and not node.keywords:
@@ -1106,6 +1170,8 @@ class Analyzer(ast.NodeVisitor):
                     receiver = self._binding_from_expr(node.func.value)
                     for possible in receiver.possible:
                         self.current_scope.flow.replace(possible, None)
+                        if possible.deadline is not None:
+                            self.current_scope.flow.deadlines[possible] = True
                     if receiver.mutable:
                         self._collection_call(receiver, node, node.func.attr)
                 # An unknown callee can remove elements through a list alias.
@@ -1118,8 +1184,12 @@ class Analyzer(ast.NodeVisitor):
                             value = self._binding_from_expr(arg)
                             for possible in value.possible:
                                 self.current_scope.flow.replace(possible, None)
+                                if possible.deadline is not None:
+                                    self.current_scope.flow.deadlines[possible] = True
                             if value.mutable or value.stack:
                                 self.current_scope.flow.replace(value, None)
+                            if value.deadline is not None:
+                                self.current_scope.flow.deadlines[value] = True
         self._handle_release(node)
 
     @staticmethod
@@ -1148,6 +1218,19 @@ class Analyzer(ast.NodeVisitor):
     def _stack_call(self, stack: Binding, node: ast.Call, method: str) -> None:
         flow = self.current_scope.flow
         if flow.registrations(stack) is None:
+            return
+        if stack.stack == "TaskGroup":
+            # Only the active native async context guarantees joining these
+            # children. A constructor or another task group cannot adopt an
+            # independently scheduled task.
+            argument = self._first_argument(node, "coro", {"coro", "name", "context", "eager_start"},
+                                            max_positional=1)
+            if method == "create_task" and stack in flow.task_groups and argument is not None:
+                child = self._binding_from_expr(argument)
+                if not child.future:
+                    task = self._schedule(child, node.lineno)
+                    self._register(stack, task)
+                    self.expression_bindings[id(node)] = task
             return
         if not node.args and not node.keywords:
             if method == "close" and stack.stack == "ExitStack":
@@ -1255,7 +1338,7 @@ class Analyzer(ast.NodeVisitor):
             if binding.records:
                 self._release_method(binding, func.attr)
             elif func.attr == "cancel" and binding.cancel_children:
-                self._release_awaitable(binding)
+                self._release_awaitable(binding, cancelled=True)
             elif self.current_scope.kind == "function":
                 # A closure releasing an enclosing-scope resource: that
                 # release happens only if and when this function is called.
@@ -1318,7 +1401,12 @@ class Analyzer(ast.NodeVisitor):
             if (len(node.args) == 2) + timeout_keywords != 1:
                 return UNKNOWN_BINDING
             if argument is not None:
-                children.append(self._binding_from_expr(argument))
+                child = self._binding_from_expr(argument)
+                timeout = node.args[1] if len(node.args) == 2 else next(
+                    kw.value for kw in node.keywords if kw.arg == "timeout")
+                if not (isinstance(timeout, ast.Constant) and timeout.value is None):
+                    return Binding(awaited=(), timeout_child=child)
+                children.append(child)
         elif name == "wait":
             argument = self._first_argument(node, "fs", {"fs", "timeout", "return_when"}, max_positional=1)
             options = {kw.arg: kw.value for kw in node.keywords}
@@ -1334,31 +1422,48 @@ class Analyzer(ast.NodeVisitor):
                 # wait() is lazy. Unlike gather(*tasks), it sees the mutable
                 # collection when its coroutine starts, not at construction.
                 return Binding(awaited=(), wait_group=self._binding_from_expr(argument))
-        return Binding(awaited=tuple(children), cancel_children=name == "gather")
+        return Binding(awaited=tuple(children), cancel_children=name == "gather", future=name == "gather")
 
-    def _release_awaitable(self, binding: Binding) -> None:
-        pending = [binding]
-        seen: set[int] = set()
+    def _release_awaitable(self, binding: Binding, *, cancelled: bool = False) -> None:
+        scope = self.current_scope
+        cancelled = cancelled or any(scope.flow.deadlines.get(owner, owner.deadline)
+                                     for owner in scope.timeout_contexts)
+        pending = [(binding, cancelled)]
+        seen: set[tuple[int, bool]] = set()
         while pending:
-            current = pending.pop()
-            if id(current) in seen:
+            current, cancellation = pending.pop()
+            key = id(current), cancellation
+            if key in seen:
                 continue
-            seen.add(id(current))
+            seen.add(key)
             flow = self.current_scope.flow
             for record in current.records:
                 if record.kind == "asyncio_task":
                     flow.pending.discard(record)
                     if current.bulk:
                         flow.repeated.discard(record)
-            if current.wait_group is not None:
+            if current.wait_group is not None and not cancellation:
                 items = flow.members(current.wait_group)
                 # wait() accepts Tasks/Futures, not wait_for/wait coroutines.
-                if items and not any(item.awaited is not None and not item.cancel_children for item in items):
-                    pending.extend(items)
+                if items and not any(item.awaited is not None and not item.future for item in items):
+                    pending.extend((item, False) for item in items)
             # A collection itself is not awaitable. Only an actual supervisor
             # observes its recorded children; shared DAGs are traversed once.
-            if current.awaited is not None:
-                pending.extend(current.awaited)
+            if current.awaited is not None and (not cancellation or current.cancel_children):
+                pending.extend((item, cancellation) for item in current.awaited)
+            if current.timeout_child is not None and not cancellation:
+                # A finite wait can finish by cancelling its child. Only
+                # obligations covered on that path are unconditionally joined.
+                # shield() deliberately stops that propagation.
+                pending.append((current.timeout_child, True))
+
+    def _schedule(self, child: Binding, lineno: int) -> Binding:
+        if child.future:
+            return child
+        task = self._acquire("asyncio_task", lineno)
+        # Cancellation before the task starts does not execute its coroutine.
+        task.awaited = (child,)
+        return task
 
     # Helpers ------------------------------------------------------------
     def _acquire(self, kind: str, lineno: int) -> Binding:
@@ -1366,7 +1471,7 @@ class Analyzer(ast.NodeVisitor):
         self.records.append(rec)
         self.current_scope.acquired.add(rec)
         self.current_scope.flow.pending.add(rec)
-        return Binding(frozenset({rec}))
+        return Binding(frozenset({rec}), future=kind == "asyncio_task")
 
     def _call_signature(self, call: ast.Call) -> Optional[tuple[Optional[str], str]]:
         return self._reference_signature(call.func)
@@ -1385,12 +1490,14 @@ class Analyzer(ast.NodeVisitor):
                 return binding.symbol
             return "builtins.open" if expr.id == "open" else None
         if isinstance(expr, ast.Attribute):
+            dotted = self._dotted_name(expr)
+            binding = self._lookup_symbol_binding(dotted) if dotted is not None else None
+            if binding is not None:
+                return binding.symbol
             base = self._qualified_reference(expr.value)
             if base is None:
                 return None
-            dotted = self._dotted_name(expr)
-            binding = self._lookup_symbol_binding(dotted) if dotted is not None else None
-            return binding.symbol if binding is not None else f"{base}.{expr.attr}"
+            return f"{base}.{expr.attr}"
         if isinstance(expr, ast.Call):
             # Only a known Path constructor gives meaning to chained .open().
             # An arbitrary factory with a similar name is not a stdlib object.

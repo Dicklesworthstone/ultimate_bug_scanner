@@ -1,6 +1,6 @@
 # UBS Language Modules
 
-Each `ubs-<lang>.sh` provides a consistent CLI (current modules: `js`, `python`, `cpp`, `rust`, `golang`, `java`, `kotlin`, `ruby`, `swift`, `csharp`, `elixir`, `bash`, `php`, `sql`):
+Each `ubs-<lang>.sh` provides a consistent CLI (current modules: `js`, `python`, `cpp`, `rust`, `golang`, `java`, `kotlin`, `ruby`, `swift`, `csharp`, `elixir`, `hcl`, `bash`, `php`, `sql`):
 
 ```
 ubs-<lang>.sh [PROJECT_DIR] [options] [OUTPUT_FILE]

@@ -217,19 +217,19 @@ MODULE_PATH_TEMPLATE_LATEST="$REPO_RAW_LATEST/modules/ubs-%s.sh"
 declare -A MODULE_CHECKSUMS=(
   [bash]='9d9b4915d0b1ed20db8af0eb9690085a2d445f582c56ca3a9aba94873440809d'
   [cpp]='0d6e7b07c26feead217798edb5f6496fcde2eeadbda3d122593734de175700eb'
-  [csharp]='a3ad8e1a6f4cccd6a3910dab04239b0208e58177f2be3603abe4723d707cf1ea'
+  [csharp]='8e9b0ca6e82c83b8581fb8b6e8c94a3d37027d760080a8d8e65bf9ddd83cc6fe'
   [elixir]='fb38c52cd73d4df19cda518495d8acbb33839155e4b9b8cfde19375332c76a9c'
   [golang]='8263e07b2b834c639a6cbf34139b68ff6165a23765cd408e01831024195b037b'
   [hcl]='ec4c0db252745643908b54bf35a14925b7217a43089a51bb427366d12619316f'
   [java]='43f9a9773280d2a9a3056390782d862c32ad5feb844387f374a1e9a70314d68c'
-  [js]='d2ac9ac8dc6ad23ac9e4bdecfd9b7e12039005712e56b71701332249229efd33'
+  [js]='f2cecb1878fa98bde5231bb90cdc1d5d5ebc8eaeeb57a54fa815617a17d66104'
   [kotlin]='170227f576a619483e13af6a9bb098ef645dbb2b5534cb464b653063e383407f'
   [php]='74f500e7b8056ca835676813c32ff4fe5698b58a9624ff08b053c245937d3bd5'
   [python]='cb5a2d1cdb45e8885069129a2a73d33000cf696535b2a7d6825dc909b05c9494'
   [ruby]='708539b081908def9c2adeb703297fe293f21afb3db45844ff02578f6780c236'
   [rust]='bc4f565afe4416ff0b46af34f3fee1769ed621f51441db94e4fe841d060f2093'
   [sql]='65b9232c0a25a9ead98e40cddc370312da31b4a5e23fae76329ab224135ee27c'
-  [swift]='67d89da727969e3ccd0e0afb24123d6eb799802493831653024f52a1111bb958'
+  [swift]='35ee67e19acef25b1f4bda340d7ba6aa4c07ea796352977451a439b76a948887'
 )
 
 # Helper assets used by some modules (AST correlation and type narrowing).
@@ -1965,8 +1965,8 @@ category_slug_to_num(){
 select_diff_file_project(){
   local root i
   for i in "${!SCAN_FILES[@]}"; do
-    [[ -n "${SCAN_FILES[$i]}" ]] || refuse_scan "invalid-target" "Empty paths are not valid --diff-only file targets" ""
-    [[ "${SCAN_FILES[$i]}" == /* ]] || SCAN_FILES[$i]="$PWD/${SCAN_FILES[$i]}"
+    [[ -n "${SCAN_FILES[i]}" ]] || refuse_scan "invalid-target" "Empty paths are not valid --diff-only file targets" ""
+    [[ "${SCAN_FILES[i]}" == /* ]] || SCAN_FILES[i]="$PWD/${SCAN_FILES[i]}"
   done
   if ! root="$(python3 - "$COMPARISON_FILE_SET" "${SCAN_FILES[@]}" <<'PYBASELINEROOT'
 from pathlib import Path
@@ -3881,10 +3881,11 @@ dir_size_mb_filtered(){
   local dir="$1"
   local patterns_csv="${2:-}"
   local result=""
-  local du_can_exclude=0
+  local du_can_exclude=0 _du_help=""
   if [[ -z "${UBS_SCAN_CONFIG_EXCLUDES:-}" ]] && need_cmd du; then
     local -a du_args=()
-    if [[ -n "$patterns_csv" ]] && du --help 2>/dev/null | grep -q -- '--exclude'; then
+    _du_help="$(du --help 2>/dev/null || true)"
+    if [[ -n "$patterns_csv" ]] && grep -q -- '--exclude' <<<"$_du_help"; then
       # du --exclude matches patterns against each entry's basename, not the
       # full relative path.  Path-based patterns (containing '/') silently
       # fail to match anything, causing the size calculation to ignore the
@@ -6828,8 +6829,8 @@ detect_lang(){
         rg -q --hidden -g '!node_modules/**' -g '!dist/**' -g '!build/**' -g '!coverage/**' -g '!*.min.*' -g '!venv/**' -g '!.venv/**' \
            -g '*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}' -g 'package.json' . "$PROJECT_DIR" 2>/dev/null && found=0
       else
-        find "$PROJECT_DIR" \( -name node_modules -o -name dist -o -name build -o -name coverage -o -name venv -o -name .venv -o -name .git \) -prune -o \
-          -type f \( -name '*.js' -o -name '*.jsx' -o -name '*.ts' -o -name '*.tsx' -o -name '*.mjs' -o -name '*.cjs' -o -name '*.mts' -o -name '*.cts' -o -name 'package.json' \) -print -quit 2>/dev/null | grep -q . && found=0
+        [[ -n "$(find "$PROJECT_DIR" \( -name node_modules -o -name dist -o -name build -o -name coverage -o -name venv -o -name .venv -o -name .git \) -prune -o \
+          -type f \( -name '*.js' -o -name '*.jsx' -o -name '*.ts' -o -name '*.tsx' -o -name '*.mjs' -o -name '*.cjs' -o -name '*.mts' -o -name '*.cts' -o -name 'package.json' \) -print -quit 2>/dev/null)" ]] && found=0
       fi
       ;;
     python)
@@ -6837,8 +6838,8 @@ detect_lang(){
         rg -q --hidden -g '!venv/**' -g '!.venv/**' -g '!**/__pycache__/**' -g '!build/**' -g '!dist/**' \
            -g '*.py' -g 'pyproject.toml' -g 'requirements.txt' -g 'setup.py' -g 'pylock.toml' -g 'pylock.*.toml' -g 'Pipfile.lock' -g 'poetry.lock' -g 'uv.lock' . "$PROJECT_DIR" 2>/dev/null && found=0
       else
-        find "$PROJECT_DIR" \( -name venv -o -name .venv -o -name __pycache__ -o -name build -o -name dist -o -name .git \) -prune -o \
-          -type f \( -name '*.py' -o -name 'pyproject.toml' -o -name 'requirements.txt' -o -name 'setup.py' -o -name 'pylock.toml' -o -name 'pylock.*.toml' -o -name 'Pipfile.lock' -o -name 'poetry.lock' -o -name 'uv.lock' \) -print -quit 2>/dev/null | grep -q . && found=0
+        [[ -n "$(find "$PROJECT_DIR" \( -name venv -o -name .venv -o -name __pycache__ -o -name build -o -name dist -o -name .git \) -prune -o \
+          -type f \( -name '*.py' -o -name 'pyproject.toml' -o -name 'requirements.txt' -o -name 'setup.py' -o -name 'pylock.toml' -o -name 'pylock.*.toml' -o -name 'Pipfile.lock' -o -name 'poetry.lock' -o -name 'uv.lock' \) -print -quit 2>/dev/null)" ]] && found=0
       fi
       ;;
     c)
@@ -6846,8 +6847,8 @@ detect_lang(){
         rg -q --hidden -g '!build/**' -g '!out/**' -g '!**/.cache/**' \
            -g '*.{c,h}' -g 'Makefile' -g 'compile_commands.json' . "$PROJECT_DIR" 2>/dev/null && found=0
       else
-        find "$PROJECT_DIR" \( -name build -o -name out -o -name .cache -o -name .git \) -prune -o \
-          -type f \( -name '*.c' -o -name '*.h' -o -name 'Makefile' -o -name 'compile_commands.json' \) -print -quit 2>/dev/null | grep -q . && found=0
+        [[ -n "$(find "$PROJECT_DIR" \( -name build -o -name out -o -name .cache -o -name .git \) -prune -o \
+          -type f \( -name '*.c' -o -name '*.h' -o -name 'Makefile' -o -name 'compile_commands.json' \) -print -quit 2>/dev/null)" ]] && found=0
       fi
       ;;
     cpp)
@@ -6855,16 +6856,16 @@ detect_lang(){
         rg -q --hidden -g '!build/**' -g '!out/**' -g '!**/.cache/**' \
            -g '*.{c,cc,cpp,cxx,h,hh,hpp,hxx}' -g 'CMakeLists.txt' -g 'compile_commands.json' . "$PROJECT_DIR" 2>/dev/null && found=0
       else
-        find "$PROJECT_DIR" \( -name build -o -name out -o -name .cache -o -name .git \) -prune -o \
-          -type f \( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.cxx' -o -name '*.h' -o -name '*.hh' -o -name '*.hpp' -o -name '*.hxx' -o -name 'CMakeLists.txt' -o -name 'compile_commands.json' \) -print -quit 2>/dev/null | grep -q . && found=0
+        [[ -n "$(find "$PROJECT_DIR" \( -name build -o -name out -o -name .cache -o -name .git \) -prune -o \
+          -type f \( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.cxx' -o -name '*.h' -o -name '*.hh' -o -name '*.hpp' -o -name '*.hxx' -o -name 'CMakeLists.txt' -o -name 'compile_commands.json' \) -print -quit 2>/dev/null)" ]] && found=0
       fi
       ;;
     rust)
       if need_cmd rg; then
         rg -q --hidden -g '!target/**' -g '!**/.cargo/**' -g '*.rs' -g 'Cargo.toml' . "$PROJECT_DIR" 2>/dev/null && found=0
       else
-        find "$PROJECT_DIR" \( -name target -o -name .cargo -o -name .git \) -prune -o \
-          -type f \( -name '*.rs' -o -name 'Cargo.toml' \) -print -quit 2>/dev/null | grep -q . && found=0
+        [[ -n "$(find "$PROJECT_DIR" \( -name target -o -name .cargo -o -name .git \) -prune -o \
+          -type f \( -name '*.rs' -o -name 'Cargo.toml' \) -print -quit 2>/dev/null)" ]] && found=0
       fi
       ;;
     golang)
@@ -6872,8 +6873,8 @@ detect_lang(){
         rg -q --hidden -g '!vendor/**' -g '!dist/**' -g '!build/**' \
            -g '*.go' -g 'go.mod' -g 'go.sum' -g 'go.work' . "$PROJECT_DIR" 2>/dev/null && found=0
       else
-        find "$PROJECT_DIR" \( -name vendor -o -name dist -o -name build -o -name .git \) -prune -o \
-          -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' -o -name 'go.work' \) -print -quit 2>/dev/null | grep -q . && found=0
+        [[ -n "$(find "$PROJECT_DIR" \( -name vendor -o -name dist -o -name build -o -name .git \) -prune -o \
+          -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' -o -name 'go.work' \) -print -quit 2>/dev/null)" ]] && found=0
       fi
       ;;
     java)
@@ -6881,8 +6882,8 @@ detect_lang(){
         rg -q --hidden -g '!target/**' -g '!build/**' -g '!out/**' -g '!dist/**' \
            -g '*.java' -g 'pom.xml' -g 'build.gradle' -g 'settings.gradle' -g 'gradlew' -g 'mvnw' . "$PROJECT_DIR" 2>/dev/null && found=0
       else
-        find "$PROJECT_DIR" \( -name target -o -name build -o -name out -o -name dist -o -name .git \) -prune -o \
-          -type f \( -name '*.java' -o -name 'pom.xml' -o -name 'build.gradle' -o -name 'settings.gradle' -o -name 'gradlew' -o -name 'mvnw' \) -print -quit 2>/dev/null | grep -q . && found=0
+        [[ -n "$(find "$PROJECT_DIR" \( -name target -o -name build -o -name out -o -name dist -o -name .git \) -prune -o \
+          -type f \( -name '*.java' -o -name 'pom.xml' -o -name 'build.gradle' -o -name 'settings.gradle' -o -name 'gradlew' -o -name 'mvnw' \) -print -quit 2>/dev/null)" ]] && found=0
       fi
       ;;
     kotlin)
@@ -6890,8 +6891,8 @@ detect_lang(){
         rg -q --hidden -g '!target/**' -g '!build/**' -g '!out/**' -g '!dist/**' \
            -g '*.kt' -g '*.kts' -g 'build.gradle.kts' -g 'settings.gradle.kts' . "$PROJECT_DIR" 2>/dev/null && found=0
       else
-        find "$PROJECT_DIR" \( -name target -o -name build -o -name out -o -name dist -o -name .git \) -prune -o \
-          -type f \( -name '*.kt' -o -name '*.kts' -o -name 'build.gradle.kts' -o -name 'settings.gradle.kts' \) -print -quit 2>/dev/null | grep -q . && found=0
+        [[ -n "$(find "$PROJECT_DIR" \( -name target -o -name build -o -name out -o -name dist -o -name .git \) -prune -o \
+          -type f \( -name '*.kt' -o -name '*.kts' -o -name 'build.gradle.kts' -o -name 'settings.gradle.kts' \) -print -quit 2>/dev/null)" ]] && found=0
       fi
       ;;
     ruby)
@@ -6899,8 +6900,8 @@ detect_lang(){
         rg -q --hidden -g '!vendor/bundle/**' -g '!tmp/**' -g '!dist/**' \
            -g '*.rb' -g 'Gemfile' -g 'Gemfile.lock' -g '*.gemspec' -g 'Rakefile' . "$PROJECT_DIR" 2>/dev/null && found=0
       else
-        find "$PROJECT_DIR" \( -name vendor -o -name bundle -o -name tmp -o -name dist -o -name .git \) -prune -o \
-          -type f \( -name '*.rb' -o -name 'Gemfile' -o -name 'Gemfile.lock' -o -name '*.gemspec' -o -name 'Rakefile' \) -print -quit 2>/dev/null | grep -q . && found=0
+        [[ -n "$(find "$PROJECT_DIR" \( -name vendor -o -name bundle -o -name tmp -o -name dist -o -name .git \) -prune -o \
+          -type f \( -name '*.rb' -o -name 'Gemfile' -o -name 'Gemfile.lock' -o -name '*.gemspec' -o -name 'Rakefile' \) -print -quit 2>/dev/null)" ]] && found=0
       fi
       ;;
     swift)
@@ -6908,8 +6909,8 @@ detect_lang(){
         rg -q --hidden -g '!DerivedData/**' -g '!build/**' -g '!buck-out/**' -g '!dist/**' \
            -g '*.swift' -g '*.metal' -g 'Package.swift' -g '*.xcodeproj/project.pbxproj' -g '*.xcworkspace/contents.xcworkspacedata' . "$PROJECT_DIR" 2>/dev/null && found=0
       else
-        find "$PROJECT_DIR" \( -name DerivedData -o -name build -o -name buck-out -o -name dist -o -name .git \) -prune -o \
-          -type f \( -name '*.swift' -o -name '*.metal' -o -name 'Package.swift' -o -name '*.xcodeproj' -o -name '*.xcworkspace' \) -print -quit 2>/dev/null | grep -q . && found=0
+        [[ -n "$(find "$PROJECT_DIR" \( -name DerivedData -o -name build -o -name buck-out -o -name dist -o -name .git \) -prune -o \
+          -type f \( -name '*.swift' -o -name '*.metal' -o -name 'Package.swift' -o -name '*.xcodeproj' -o -name '*.xcworkspace' \) -print -quit 2>/dev/null)" ]] && found=0
       fi
       ;;
     csharp)
@@ -6917,8 +6918,8 @@ detect_lang(){
         rg -q --hidden -g '!bin/**' -g '!obj/**' -g '!packages/**' -g '!dist/**' -g '!build/**' -g '!coverage/**' -g '!TestResults/**' \
            -g '*.cs' -g '*.csx' -g '*.csproj' -g '*.sln' -g 'Directory.Build.props' -g 'Directory.Build.targets' -g 'global.json' -g 'nuget.config' . "$PROJECT_DIR" 2>/dev/null && found=0
       else
-        find "$PROJECT_DIR" \( -name bin -o -name obj -o -name packages -o -name dist -o -name build -o -name coverage -o -name TestResults -o -name .git \) -prune -o \
-          -type f \( -name '*.cs' -o -name '*.csx' -o -name '*.csproj' -o -name '*.sln' -o -name 'Directory.Build.props' -o -name 'Directory.Build.targets' -o -name 'global.json' -o -name 'nuget.config' \) -print -quit 2>/dev/null | grep -q . && found=0
+        [[ -n "$(find "$PROJECT_DIR" \( -name bin -o -name obj -o -name packages -o -name dist -o -name build -o -name coverage -o -name TestResults -o -name .git \) -prune -o \
+          -type f \( -name '*.cs' -o -name '*.csx' -o -name '*.csproj' -o -name '*.sln' -o -name 'Directory.Build.props' -o -name 'Directory.Build.targets' -o -name 'global.json' -o -name 'nuget.config' \) -print -quit 2>/dev/null)" ]] && found=0
       fi
       ;;
     elixir)
@@ -6926,8 +6927,8 @@ detect_lang(){
         rg -q --hidden -g '!_build/**' -g '!deps/**' -g '!.elixir_ls/**' -g '!cover/**' \
            -g '*.ex' -g '*.exs' -g 'mix.exs' -g 'mix.lock' . "$PROJECT_DIR" 2>/dev/null && found=0
       else
-        find "$PROJECT_DIR" \( -name _build -o -name deps -o -name .elixir_ls -o -name cover -o -name .git \) -prune -o \
-          -type f \( -name '*.ex' -o -name '*.exs' -o -name 'mix.exs' -o -name 'mix.lock' \) -print -quit 2>/dev/null | grep -q . && found=0
+        [[ -n "$(find "$PROJECT_DIR" \( -name _build -o -name deps -o -name .elixir_ls -o -name cover -o -name .git \) -prune -o \
+          -type f \( -name '*.ex' -o -name '*.exs' -o -name 'mix.exs' -o -name 'mix.lock' \) -print -quit 2>/dev/null)" ]] && found=0
       fi
       ;;
     hcl)
@@ -6935,8 +6936,8 @@ detect_lang(){
         rg --files --hidden -g '*.tf' -g '*.tf.json' -g '!.terraform' -g '!vendor' \
            -g '!node_modules' -g '!.git' -- "$PROJECT_DIR" 2>/dev/null | grep . >/dev/null && found=0
       else
-        find "$PROJECT_DIR" \( -name .terraform -o -name vendor -o -name node_modules -o -name .git \) -prune -o \
-          -type f \( -name '*.tf' -o -name '*.tf.json' \) -print -quit 2>/dev/null | grep -q . && found=0
+        [[ -n "$(find "$PROJECT_DIR" \( -name .terraform -o -name vendor -o -name node_modules -o -name .git \) -prune -o \
+          -type f \( -name '*.tf' -o -name '*.tf.json' \) -print -quit 2>/dev/null)" ]] && found=0
       fi
       ;;
     sql)
@@ -6944,8 +6945,8 @@ detect_lang(){
         rg --files --hidden -g '!vendor/**' -g '!node_modules/**' -g '!dist/**' -g '!build/**' -g '!.git/**' \
            -g '*.{sql,psql,pgsql}' -- "$PROJECT_DIR" 2>/dev/null | grep . >/dev/null && found=0
       else
-        find "$PROJECT_DIR" \( -name vendor -o -name node_modules -o -name dist -o -name build -o -name .git \) -prune -o \
-          -type f \( -name '*.sql' -o -name '*.psql' -o -name '*.pgsql' \) -print -quit 2>/dev/null | grep -q . && found=0
+        [[ -n "$(find "$PROJECT_DIR" \( -name vendor -o -name node_modules -o -name dist -o -name build -o -name .git \) -prune -o \
+          -type f \( -name '*.sql' -o -name '*.psql' -o -name '*.pgsql' \) -print -quit 2>/dev/null)" ]] && found=0
       fi
       ;;
     php)
@@ -6953,8 +6954,8 @@ detect_lang(){
         rg --files --hidden -g '!vendor/**' -g '!storage/**' -g '!cache/**' -g '!dist/**' -g '!.git/**' \
            -g '*.{php,phtml}' -g 'composer.json' -g 'composer.lock' -- "$PROJECT_DIR" 2>/dev/null | grep . >/dev/null && found=0
       else
-        find "$PROJECT_DIR" \( -name vendor -o -name storage -o -name cache -o -name dist -o -name .git \) -prune -o \
-          -type f \( -name '*.php' -o -name '*.phtml' -o -name 'composer.json' -o -name 'composer.lock' \) -print -quit 2>/dev/null | grep -q . && found=0
+        [[ -n "$(find "$PROJECT_DIR" \( -name vendor -o -name storage -o -name cache -o -name dist -o -name .git \) -prune -o \
+          -type f \( -name '*.php' -o -name '*.phtml' -o -name 'composer.json' -o -name 'composer.lock' \) -print -quit 2>/dev/null)" ]] && found=0
       fi
       ;;
     bash)
@@ -6962,8 +6963,8 @@ detect_lang(){
         rg -q --hidden -g '!node_modules/**' -g '!dist/**' -g '!build/**' -g '!coverage/**' -g '!target/**' -g '!vendor/**' \
            -g '*.{sh,bash}' . "$PROJECT_DIR" 2>/dev/null && found=0
       else
-        find "$PROJECT_DIR" \( -name node_modules -o -name dist -o -name build -o -name coverage -o -name target -o -name vendor -o -name .git \) -prune -o \
-          -type f \( -name '*.sh' -o -name '*.bash' \) -print -quit 2>/dev/null | grep -q . && found=0
+        [[ -n "$(find "$PROJECT_DIR" \( -name node_modules -o -name dist -o -name build -o -name coverage -o -name target -o -name vendor -o -name .git \) -prune -o \
+          -type f \( -name '*.sh' -o -name '*.bash' \) -print -quit 2>/dev/null)" ]] && found=0
       fi
       if [[ $found -ne 0 ]]; then
         if need_cmd rg; then
@@ -7017,7 +7018,7 @@ is_module_v2(){
     # Probe with the same Bash as run_module. A byte-preserved module's
     # /usr/bin/env shebang need not resolve inside a Nix build sandbox.
     help_out="$("$BASH" "$module_path" --help 2>&1 || true)"
-    if printf '%s' "$help_out" | grep -q 'contract: v2'; then
+    if grep -q 'contract: v2' <<<"$help_out"; then
       printf '1' > "$cache_file" 2>/dev/null || true
       return 0
     fi

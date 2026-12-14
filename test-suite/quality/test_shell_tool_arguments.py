@@ -5,12 +5,14 @@ developer tool, build, or Simulator is launched.
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 from pathlib import Path
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -47,14 +49,15 @@ class OptionalToolArgumentsTest(unittest.TestCase):
             bundle = project / ("App with spaces." + container)
             bundle.mkdir()
             capture = root / "argv.json"
+            helper = module_function("ubs-swift.sh", "swift_xcode_container")
             function = module_function("ubs-swift.sh", "run_xcodebuild_analyze")
             script = (
-                "set -Eeuo pipefail\nIFS=$'\\n'\n" + function + "\n"
+                "set -Eeuo pipefail\nIFS=$'\\n'\n" + helper + "\n" + function + "\n"
                 f"PROJECT_DIR={shlex.quote(str(project))}\n"
                 f"SDK_KIND={shlex.quote(kind)}\n"
                 f"CAPTURE={shlex.quote(str(capture))}\n"
                 "print_subheader(){ :; }; say(){ :; }; cleanup_add(){ :; }\n"
-                "opt_push_counts(){ :; }\n"
+                "opt_push_counts(){ :; }; swift_optional_error(){ return 1; }\n"
                 "GREEN=''; CHECK=''; RESET=''\n"
                 # Bash function resolution ensures this never calls real Xcode.
                 "xcodebuild(){\n"
@@ -62,7 +65,9 @@ class OptionalToolArgumentsTest(unittest.TestCase):
                 "'{\"workspace\":{\"schemes\":[\"Scheme with spaces\"]},"
                 "\"project\":{\"schemes\":[\"Scheme with spaces\"]}}'; fi\n"
                 "}\n"
-                "with_timeout(){ python3 -c "
+                "with_timeout(){ "
+                "if [[ $1 == xcodebuild && $2 == -list ]]; then \"$@\"; return $?; fi; "
+                "python3 -c "
                 "'import json,sys; from pathlib import Path; "
                 "Path(sys.argv[1]).write_text(json.dumps(sys.argv[2:]))' "
                 '"$CAPTURE" "$@"; }\n'
@@ -95,22 +100,43 @@ class OptionalToolArgumentsTest(unittest.TestCase):
             with self.subTest(container=container):
                 self.check_swift("unknown", None, container)
 
-    def test_mix_task_and_extra_arguments_keep_literal_boundaries(self) -> None:
+    def test_mix_tool_uses_fixed_argv_without_shell_expansion(self) -> None:
+        from contextlib import contextmanager
+        from unittest.mock import patch
+
+        sys.path.insert(0, str(REPO_ROOT / "modules" / "helpers"))
+        from ubs_core import external_tools
+
         with tempfile.TemporaryDirectory(prefix="ubs-mix-argv-") as tmp:
             root = Path(tmp)
+            (root / "mix.exs").write_text('defmodule Sample do use Mix.Project end\n', encoding="utf-8")
             (root / "would-expand").touch()
-            function = module_function("ubs-elixir.sh", "run_mix_tool")
-            script = (
-                "set -Eeuo pipefail\n" + function + "\n"
-                f"PROJECT_DIR={shlex.quote(str(root))}\n"
-                "ENABLE_MIX_TOOLS=1; HAS_MIX=1; EX_TIMEOUT=1200\n"
-                "with_timeout(){ printf '%s\\0' \"$@\"; }\n"
-                "run_mix_tool 'task with *' '--option=value with spaces' '*'\n"
-            )
-            result = self.run_bash(script, root)
-            self.assertEqual(result.stdout.split("\0"),
-                             ["1200", "mix", "task with *",
-                              "--option=value with spaces", "*", ""])
+            source = root / "lib.ex"
+            source.write_text("defmodule Sample do end\n", encoding="utf-8")
+            recorded: list[list[str]] = []
+
+            def fake_run_command(tool, cmd, cwd, timeout, errors, env=None):
+                recorded.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            @contextmanager
+            def fake_stream(tool, cmd, cwd, timeout, errors, env=None):
+                recorded.append(list(cmd))
+                yield subprocess.CompletedProcess(cmd, 0, io.BytesIO(b'{"issues":[]}'), "")
+
+            sink = io.StringIO()
+            errors: list[str] = []
+            with patch.object(external_tools.shutil, "which", side_effect=lambda name: "/usr/bin/mix" if name == "mix" else None), \
+                 patch.object(external_tools, "run_command", side_effect=fake_run_command), \
+                 patch.object(external_tools, "run_command_stream", side_effect=fake_stream), \
+                 patch.dict(os.environ, {"UBS_KEEP_TEMP": ""}, clear=False):
+                outcomes = external_tools.scan_elixir_tools([source], sink, str(root), "credo", 30.0, errors)
+            self.assertEqual(errors, [])
+            self.assertEqual(outcomes, [{"tool": "credo", "status": "ok"}])
+            self.assertEqual(recorded, [
+                ["/usr/bin/mix", "help", "credo"],
+                ["/usr/bin/mix", "credo", "--strict", "--format", "json"],
+            ])
 
 
 if __name__ == "__main__":

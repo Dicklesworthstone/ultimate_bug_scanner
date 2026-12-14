@@ -516,15 +516,16 @@ run_xcodebuild_analyze(){
     say " ${GRAY}${INFO} xcodebuild not installed${RESET}"
     return 0
   fi
-  local container kind=project scheme sdk scratch output rc=0 w e
+  local container kind=project scheme scratch output rc=0 w e
+  local -a sdk_args=()
   container=$(swift_xcode_container)
   [[ -n "$container" ]] || return 0
   [[ "$container" != *.xcworkspace ]] || kind=workspace
   case "$SDK_KIND" in
-    ios) sdk=iphonesimulator ;;
-    macos) sdk=macosx ;;
-    tvos) sdk=appletvsimulator ;;
-    watchos) sdk=watchsimulator ;;
+    ios) sdk_args=(-sdk iphonesimulator) ;;
+    macos) sdk_args=(-sdk macosx) ;;
+    tvos) sdk_args=(-sdk appletvsimulator) ;;
+    watchos) sdk_args=(-sdk watchsimulator) ;;
   esac
   scratch="$(mktemp -d 2>/dev/null || mktemp -d -t ubs_xc_analyze.XXXXXX)" || {
     swift_optional_error "xcodebuild could not allocate its report"; return 0
@@ -555,7 +556,7 @@ PY
     swift_optional_error "xcodebuild -list returned no usable $kind scheme"
     return 0
   fi
-  with_timeout xcodebuild "-$kind" "$container" -scheme "$scheme" analyze -sdk "$sdk" >"$output" 2>&1 || rc=$?
+  with_timeout xcodebuild "-$kind" "$container" -scheme "$scheme" analyze ${sdk_args[@]+"${sdk_args[@]}"} >"$output" 2>&1 || rc=$?
   w=$(grep -c 'warning:' "$output" || true)
   e=$(grep -c 'error:' "$output" || true)
   if (( w + e > 0 )); then

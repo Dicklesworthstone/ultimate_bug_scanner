@@ -1277,14 +1277,28 @@ class PythonOptionalIntegration(unittest.TestCase):
         self.source.write_text('import os\nhandle = open("data", encoding="utf-8")\n')
         self.bin = self.root / "bin"
         self.bin.mkdir()
+        self.sysbin = self.root / "sysbin"
+        self.sysbin.mkdir()
+        for base in ("/usr/bin", "/bin"):
+            if os.path.isdir(base):
+                with os.scandir(base) as entries:
+                    for entry in entries:
+                        if entry.name in ("uv", "uvx", "ruff", "bandit", "pip-audit"):
+                            continue
+                        link = self.sysbin / entry.name
+                        if not link.exists():
+                            link.symlink_to(entry.path)
         # Omit user tool directories so the direct route cannot accidentally
-        # provision an audit through an installed uv. Use the test interpreter.
+        # provision an audit through an installed uv. Use the test interpreter
+        # and modern Bash (>= 4.0 on macOS where /bin/bash is 3.2).
         (self.bin / "python3").symlink_to(sys.executable)
+        if real_bash := shutil.which("bash"):
+            (self.bin / "bash").symlink_to(real_bash)
         self.calls = self.root / "calls.jsonl"
         self.pids = self.root / "pids.json"
         self.env = {key: value for key, value in os.environ.items()
                     if not key.startswith(("UBS_", "UV_", "XDG_"))}
-        self.env.update(PATH=f"{self.bin}:/usr/bin:/bin", NO_COLOR="1", CI="1",
+        self.env.update(PATH=f"{self.bin}:{self.sysbin}", NO_COLOR="1", CI="1",
                         PYTHONDONTWRITEBYTECODE="1", ENABLE_UV_TOOLS="1",
                         UBS_CACHE_DIR=str(self.root / "cache"), UBS_NO_AUTO_UPDATE="1",
                         UBS_TEST_FORCE_NO_AST_GREP="1", UV_TIMEOUT="10",
@@ -2063,8 +2077,10 @@ sys.exit(CODE)
         direct = self.root / "direct"
         direct.mkdir()
         (direct / "python3").symlink_to(sys.executable)
+        if real_bash := shutil.which("bash"):
+            (direct / "bash").symlink_to(real_bash)
         (direct / "ruff").symlink_to(shutil.which("ruff"))
-        proc, summary = self.scan("ruff", PATH=f"{direct}:/usr/bin:/bin")
+        proc, summary = self.scan("ruff", PATH=f"{direct}:{self.sysbin}")
         self.assertIn(proc.returncode, (0, 1), proc.stdout + proc.stderr)
         self.assertEqual(summary["status"], "ok", summary)
         self.assertNotIn("module_error", summary)

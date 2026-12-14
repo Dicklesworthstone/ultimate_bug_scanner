@@ -1,11 +1,11 @@
 ---
 name: ubs
-description: "Ultimate Bug Scanner - Pre-commit static analysis for AI coding workflows. 14 languages, including bounded PHP request-flow and PostgreSQL migration analysis, with language-specific detection categories and native or ast-grep analysis. The AI agent's quality gate."
+description: "Ultimate Bug Scanner - Pre-commit static analysis for AI coding workflows. 15 languages, including Terraform/HCL, bounded PHP request-flow, and PostgreSQL migration analysis, with language-specific detection categories and native or ast-grep analysis. The AI agent's quality gate."
 ---
 
 # UBS - Ultimate Bug Scanner
 
-Static analysis tool built for AI coding workflows. Catches bugs that AI agents commonly introduce: null safety, async/await issues, security holes, memory leaks. Scans JS/TS, Python, Go, Rust, Java, Kotlin, C/C++, Ruby, Swift, C#, Elixir, Bash, and PHP. PHP covers request-derived SQL, command/code execution, includes, deserialization, and unsafe output; it does not provide the async or lifecycle coverage of other modules. Single-file scans take a few seconds; scope scans to changed files (see Speed Tips).
+Static analysis tool built for AI coding workflows. Catches bugs that AI agents commonly introduce: null safety, async/await issues, security holes, memory leaks. Scans JS/TS, Python, Go, Rust, Java, Kotlin, C/C++, Ruby, Swift, C#, Elixir, Terraform/HCL, Bash, PHP, and PostgreSQL SQL. PHP covers request-derived SQL, command/code execution, includes, deserialization, and unsafe output; it does not provide the async or lifecycle coverage of other modules. Single-file scans take a few seconds; scope scans to changed files (see Speed Tips).
 
 ## Why This Exists
 
@@ -265,13 +265,31 @@ Huge (1M lines):      58 seconds
 
 ## Installation
 
-```bash
-# One-liner (recommended)
-curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/ultimate_bug_scanner/main/install.sh?$(date +%s)" | bash -s -- --easy-mode
+### Reviewable & Verified Install (Recommended)
 
-# Manual
-curl -fsSL https://raw.githubusercontent.com/Dicklesworthstone/ultimate_bug_scanner/main/ubs \
-  -o /usr/local/bin/ubs && chmod +x /usr/local/bin/ubs
+Download from a pinned release tag and inspect locally (or verify signed release checksums via `scripts/verify.sh` with `SHA256SUMS` / `SHA256SUMS.sigstore.json` / `SHA256SUMS.minisig`), or install via Homebrew (`brew install dicklesworthstone/tap/ubs`) / Nix (`nix run github:Dicklesworthstone/ultimate_bug_scanner`):
+
+```bash
+# 1. Pin a release tag, download install.sh, inspect it, then run
+UBS_TAG="v5.5.28"
+curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/ultimate_bug_scanner/${UBS_TAG}/install.sh" -o install.sh
+less install.sh
+bash install.sh --easy-mode
+
+# 2. Or use the signed-checksum verifier (checks SHA256SUMS via cosign/minisign before running)
+curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/ultimate_bug_scanner/${UBS_TAG}/scripts/verify.sh" -o verify.sh
+less verify.sh
+bash verify.sh
+
+# 3. Manual unified runner (inspect before marking executable)
+curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/ultimate_bug_scanner/${UBS_TAG}/ubs" -o /usr/local/bin/ubs
+less /usr/local/bin/ubs && chmod +x /usr/local/bin/ubs
+```
+
+### Convenience One-Liner
+
+```bash
+curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/ultimate_bug_scanner/main/install.sh?$(date +%s)" | bash -s -- --easy-mode
 ```
 
 ## Custom AST Rules

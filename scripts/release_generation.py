@@ -423,7 +423,7 @@ def check_ready(path: Path, manifest: Manifest, *, complete: bool) -> None:
         check_inventory(path, set(manifest.assets) | {READY_FILE})
 
 
-def snapshot_helpers(manifest: Manifest, source: Path, destination: Path) -> Path:
+def snapshot_helpers(manifest: Manifest, source: Path, destination: Path, only=()) -> Path:
     """Copy only verified helper pins into an exclusively created private tree.
 
     Doctor may inspect a legacy or sibling source tree with additional files.
@@ -437,6 +437,10 @@ def snapshot_helpers(manifest: Manifest, source: Path, destination: Path) -> Pat
     destination.mkdir(mode=0o700)
     assets = {name.removeprefix("helpers/"): expected
               for name, expected in manifest.assets.items() if name.startswith("helpers/")}
+    if only:
+        if any(name not in assets for name in only):
+            raise UpdateError("requested helper is missing from the pinned manifest")
+        assets = {name: assets[name] for name in only}
     if not assets:
         raise UpdateError("manifest has no pinned diagnostic helpers")
     for relative, expected in sorted(assets.items()):
@@ -961,8 +965,9 @@ def main() -> int:
             result = repair_daemon(Path(installed), version, expected, base, allow_override=override)
         elif command == "snapshot-helpers" and len(args) >= 4:
             source, destination, version, *entries = args
+            only = entries.pop(0).removeprefix("--only=").split(",") if entries[0].startswith("--only=") else ()
             result = snapshot_helpers(manifest_from_arguments(version, entries),
-                                      Path(source), Path(destination))
+                                      Path(source), Path(destination), only)
         elif command in ("prepare-manifest", "repair-manifest", "refresh-manifest") and len(args) >= 4:
             root, version, base, *entries = args
             local_source = None

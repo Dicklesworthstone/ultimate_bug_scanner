@@ -66,8 +66,19 @@ class AstGrepLauncher(unittest.TestCase):
         self.exec_log = self.root / "launcher-executions.log"
         self.launcher_dir = self.root / "launcher"
         self.real_dir = self.root / "real"
+        self.sysbin_dir = self.root / "sysbin"
         self.launcher_dir.mkdir()
         self.real_dir.mkdir()
+        self.sysbin_dir.mkdir()
+        for base in ("/usr/bin", "/bin"):
+            if os.path.isdir(base):
+                with os.scandir(base) as entries:
+                    for entry in entries:
+                        if entry.name in ("ast-grep", "sg"):
+                            continue
+                        link = self.sysbin_dir / entry.name
+                        if not link.exists():
+                            link.symlink_to(entry.path)
         self.launcher = self.write_launcher(self.launcher_dir / "ast-grep")
         self.real = self.real_dir / "ast-grep"
         self.real.write_text(
@@ -139,7 +150,8 @@ raise SystemExit(2)
         return engine
 
     def bash(self, functions: str, body: str, path: str) -> subprocess.CompletedProcess[str]:
-        env = {"PATH": f"{path}{os.pathsep}/usr/bin{os.pathsep}/bin",
+        sys_path = os.pathsep.join(part for part in (path, str(self.sysbin_dir)) if part)
+        env = {"PATH": sys_path,
                "HOME": str(self.root), "LC_ALL": "C", "TMPDIR": str(self.scratch),
                "UBS_KEEP_TEMP": "1"}
         with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=self.root,
@@ -366,7 +378,7 @@ raise SystemExit(2)
         target = self.root / 'clean.py'
         target.write_text('value = 1\n', encoding='utf-8')
         env = os.environ.copy()
-        env.update(PATH=f'{tools}:{self.launcher_dir}:/usr/bin:/bin', HOME=str(self.root),
+        env.update(PATH=f'{tools}:{self.launcher_dir}:{self.sysbin_dir}', HOME=str(self.root),
                    UBS_NO_AUTO_UPDATE='1', UBS_NO_CACHE='1', NO_COLOR='1', ENABLE_UV_TOOLS='0',
                    UBS_KEEP_TEMP='1', TMPDIR=str(self.scratch))
         result = subprocess.run(
@@ -397,8 +409,9 @@ raise SystemExit(2)
         for name in ("bash", "python3", "rg", "jq"):
             located = shutil.which(name)
             self.assertIsNotNone(located, f"{name} is required for the real runner test")
-            tool_dirs.append(str(Path(located).parent))
-        tool_dirs.extend(("/usr/bin", "/bin"))
+            parent = str(Path(located).parent)
+            tool_dirs.append(str(self.sysbin_dir) if parent in ("/usr/bin", "/bin") else parent)
+        tool_dirs.append(str(self.sysbin_dir))
         env = {key: value for key, value in os.environ.items()
                if not key.startswith("UBS_") and key not in ("BASH_ENV", "ENV", "PYTHONPATH")}
         env.update(PATH=os.pathsep.join(dict.fromkeys(tool_dirs)), HOME=str(self.root),
@@ -512,8 +525,9 @@ raise SystemExit(2)
         for name in ("bash", "python3", "rg", "jq"):
             located = shutil.which(name)
             self.assertIsNotNone(located, f"{name} is required for the real runner test")
-            tool_dirs.append(str(Path(located).parent))
-        tool_dirs.extend(("/usr/bin", "/bin"))
+            parent = str(Path(located).parent)
+            tool_dirs.append(str(self.sysbin_dir) if parent in ("/usr/bin", "/bin") else parent)
+        tool_dirs.append(str(self.sysbin_dir))
         env = {key: value for key, value in os.environ.items()
                if not key.startswith("UBS_") and key not in ("BASH_ENV", "ENV", "PYTHONPATH")}
         env.update(PATH=os.pathsep.join(dict.fromkeys(tool_dirs)), HOME=str(self.root),

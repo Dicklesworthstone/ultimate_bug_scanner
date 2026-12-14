@@ -196,7 +196,8 @@ bash -n ubs install.sh
 bash scripts/verify_checksums.sh >/dev/null
 bash scripts/verify_sha256sums.sh >/dev/null
 python3 scripts/build_release_candidate.py --version "$VERSION_NEW" --check-only
-if ! ./ubs --version | grep -q "v$VERSION_NEW"; then
+_ubs_version_out="$(./ubs --version 2>&1 || true)"
+if ! grep -q "v$VERSION_NEW" <<<"$_ubs_version_out"; then
   echo "error: ./ubs --version does not report $VERSION_NEW" >&2
   exit 1
 fi

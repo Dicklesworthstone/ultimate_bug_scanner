@@ -202,7 +202,7 @@ ast_grep_candidate_valid() {
   if ! version="$("$@" --version 2>/dev/null)"; then
     return 1
   fi
-  printf '%s' "$version" | grep -qi 'ast-grep'
+  grep -qi 'ast-grep' <<<"$version"
 }
 
 set_ast_grep_candidate() {

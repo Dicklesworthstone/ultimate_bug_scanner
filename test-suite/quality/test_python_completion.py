@@ -1390,7 +1390,6 @@ class CoreCliCompletionTests(unittest.TestCase):
                                        "healthy_sibling", healthy)]
                 for jobs in (1, 2, 4):
                     with self.subTest(lang=lang, fault=fault, jobs=jobs), \
-                         patch.object(cli, "get_analyzer", return_value=registered), \
                          patch.object(registry, "get", return_value=registered), \
                          patch.object(registry, "analyzers_for_lang", return_value=registered):
                         code, rows, stderr = self.invoke(files, layer=layer, lang=lang,
@@ -1445,7 +1444,6 @@ class CoreCliCompletionTests(unittest.TestCase):
         for lang, layer in (("python", "guards"), ("javascript", "scan")):
             for jobs in (1, 2):
                 with self.subTest(lang=lang, jobs=jobs), \
-                     patch.object(cli, "get_analyzer", return_value=[]), \
                      patch.object(registry, "get", side_effect=ImportError("registry unavailable")), \
                      patch.object(registry, "analyzers_for_lang",
                                   side_effect=ImportError("registry unavailable")):

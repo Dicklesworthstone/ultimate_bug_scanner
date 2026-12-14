@@ -268,8 +268,12 @@ check_ast_grep() {
   if command -v ast-grep >/dev/null 2>&1; then
     return 0
   fi
-  if command -v sg >/dev/null 2>&1 && sg --version 2>&1 | grep -qi "ast-grep"; then
-    return 0
+  local _sg_ver=""
+  if command -v sg >/dev/null 2>&1; then
+    _sg_ver="$(sg --version 2>&1 || true)"
+    if grep -qi "ast-grep" <<<"$_sg_ver"; then
+      return 0
+    fi
   fi
   return 1
 }
@@ -535,11 +539,14 @@ run_contract_v2_js(){
       echo 'ERROR: --rules requires ast-grep; requested policies cannot be skipped' >&2
       return 2
     fi
-    local has_sensitive=0
+    local has_sensitive=0 _f=""
     if [[ -f "$list_file" ]]; then
-      if tr '\0' '\n' <"$list_file" 2>/dev/null | grep -qE '\.(tsx?|mts|cts|jsx)$'; then
-        has_sensitive=1
-      fi
+      while IFS= read -r -d '' _f; do
+        if [[ "$_f" =~ \.(tsx?|mts|cts|jsx)$ ]]; then
+          has_sensitive=1
+          break
+        fi
+      done <"$list_file"
     fi
     if [[ "$has_sensitive" -eq 1 ]]; then
       echo ""

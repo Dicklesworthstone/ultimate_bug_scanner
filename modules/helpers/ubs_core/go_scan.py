@@ -838,6 +838,11 @@ def run_lifecycle(helper: str, files: Sequence[Path], project_dir: str,
     Ambient build flags can select dry-run mode or replace compiler execution;
     they cannot establish that this standalone analyzer actually ran.
     The helper parses selected source; it never executes the scanned program.
+
+    Selected paths follow the FileSet contract used by every other scan layer:
+    relative paths are relative to the caller's working directory. project_dir
+    only anchors native report locations, including for a single-file target;
+    it is not an input-path base and need not contain every selected file.
     """
     selected = [path for path in files if path.suffix == ".go"]
     if not selected:
@@ -850,7 +855,7 @@ def run_lifecycle(helper: str, files: Sequence[Path], project_dir: str,
     names = {}
     full_paths = []
     for path in selected:
-        full = str(path) if path.is_absolute() else os.path.join(root, str(path))
+        full = os.path.abspath(path)
         full_paths.append(full)
         names.setdefault(os.path.relpath(full, root), str(path))
     command = [executable, "run"]
@@ -1013,7 +1018,7 @@ def _skip_set(args) -> set[int]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python3 -m ubs_core.go_scan")
-    parser.add_argument("--files-from", default="-", help="NUL-separated file list ('-' = stdin)")
+    parser.add_argument("--files-from", default="-", help="NUL-separated file list; relative paths use CWD ('-' = stdin)")
     parser.add_argument("--sink", required=True, help="NDJSON findings sink path")
     parser.add_argument("--project-dir", default="", help="base dir recorded in outputs")
     parser.add_argument("--skip", default="", help="comma-separated category numbers to skip")

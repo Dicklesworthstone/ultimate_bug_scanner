@@ -2,7 +2,7 @@
 """Go optional tools must provide fresh findings and truthful coverage (#128)."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import chdir, contextmanager, redirect_stderr
 import hashlib
 import io
 import json
@@ -21,6 +21,7 @@ from unittest.mock import patch
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "modules/helpers"))
 from ubs_core import external_tools as tools
+from ubs_core import go_scan
 
 MODULE = "example.invalid/sample"
 OSV = "GO-2026-0001"
@@ -836,6 +837,173 @@ class RealGoTools(unittest.TestCase):
         self.assertTrue(all(row["severity"] == "warning" and "fmt.Printf format %d" in row["message"]
                             for row in rows))
         self.assertEqual({path: hashlib.sha256(path.read_bytes()).hexdigest() for path in files}, hashes)
+
+
+class LifecycleSelectedPaths(unittest.TestCase):
+    """The selected-file stream is relative to CWD, independently of its root."""
+
+    LEAK = 'package sample\nimport "os"\nfunc run() {\n fh, _ := os.Open("fixed")\n _ = fh\n}\n'
+    CLEAN = 'package sample\nimport "os"\nfunc run() {\n fh, _ := os.Open("fixed")\n defer fh.Close()\n}\n'
+
+    def setUp(self) -> None:
+        artifacts = REPO / "test-suite/artifacts/go-analyzers"
+        artifacts.mkdir(parents=True, exist_ok=True)
+        self.case = Path(tempfile.mkdtemp(prefix="ubs-go-selected-", dir=artifacts))
+        self.project = self.case / "project root"
+        self.nested = self.project / "nested dir"
+        self.caller = self.case / "caller work"
+        self.scratch = self.case / "scratch"
+        for directory in (self.nested, self.caller, self.scratch):
+            directory.mkdir(parents=True)
+        self.helper = REPO / "modules/helpers/resource_lifecycle_go.go"
+        self.env = {key: value for key, value in os.environ.items() if not key.startswith("UBS_")}
+        self.env.update(
+            UBS_KEEP_TEMP="1", UBS_NO_AUTO_UPDATE="1", UBS_ENABLE_AUTO_UPDATE="0",
+            UBS_NO_CACHE="1", UBS_CACHE_DIR=str(self.case / "cache"),
+            PYTHONDONTWRITEBYTECODE="1", NO_COLOR="1", CI="1",
+            TMPDIR=str(self.scratch), TEMP=str(self.scratch), TMP=str(self.scratch),
+            GOCACHE=os.environ.get("GOCACHE") or str(artifacts / "compiler-cache"),
+            GOTMPDIR=str(self.scratch), GOTOOLCHAIN="local", GOPROXY="off",
+            GOSUMDB="off", GOWORK="off", GOFLAGS="-work=false", GOMAXPROCS="2")
+        self.sequence = 0
+
+    def native(self, cwd: Path, root: Path, selected: list[Path]):
+        errors, diagnostics = [], io.StringIO()
+        with chdir(cwd), patch.dict(os.environ, self.env, clear=True), redirect_stderr(diagnostics):
+            records = go_scan.run_lifecycle(str(self.helper), selected, str(root), 120, errors)
+        self.sequence += 1
+        (self.case / f"native-{self.sequence}.json").write_text(json.dumps({
+            "cwd": str(cwd), "root": str(root), "selected": [str(path) for path in selected],
+            "records": records, "errors": errors, "stderr": diagnostics.getvalue(),
+        }, indent=2) + "\n")
+        return records, errors, diagnostics.getvalue()
+
+    def test_input_paths_use_cwd_for_every_project_layout(self) -> None:
+        relative = Path("project root/nested dir/leak.go")
+        selected = self.nested / "leak.go"
+        cases = (
+            ("relative-root", self.case, Path("project root"), relative, selected),
+            ("absolute-root", self.case, self.project, relative, selected),
+            ("nested-cwd", self.nested, self.project, Path("leak.go"), selected),
+            ("nested-cwd-relative-root", self.nested, Path(".."), Path("leak.go"), selected),
+            ("nested-prefix", self.nested, self.project, Path("nested dir/leak.go"),
+             self.nested / "nested dir/leak.go"),
+            ("disjoint-cwd", self.caller, self.project, Path("outside.go"), self.caller / "outside.go"),
+            ("absolute-input", self.caller, Path("../project root"), selected, selected),
+            ("outside-root", self.nested, self.project, Path("../../caller work/outside.go"),
+             self.caller / "outside.go"),
+            ("relative-file-root", self.case, relative, relative, selected),
+            ("absolute-file-root", self.case, selected, relative, selected),
+        )
+        for label, cwd, root, source, expected in cases:
+            with self.subTest(layout=label):
+                expected.parent.mkdir(parents=True, exist_ok=True)
+                expected.write_text(self.LEAK)
+                report_root = root if root.is_absolute() else cwd / root
+                captured = {}
+
+                def native(argv, **kwargs):
+                    listing = Path(argv[argv.index("--files-from") + 1]).read_bytes()
+                    captured.update(argv=argv, paths=[os.fsdecode(path) for path in listing.split(b"\0") if path],
+                                    environment=kwargs["env"])
+                    location = os.path.relpath(expected, report_root)
+                    return subprocess.CompletedProcess(argv, 0,
+                        os.fsencode(location) + b":4\tfile_handle\tfh\n", b"")
+
+                with patch.object(go_scan.shutil, "which", return_value="/fixture/go"), \
+                        patch.object(go_scan.subprocess, "run", side_effect=native):
+                    records, errors, _ = self.native(cwd, root, [source, Path("notes.txt")])
+                self.assertEqual(captured["paths"], [str(expected)])
+                self.assertEqual(captured["argv"][:3], ["/fixture/go", "run", "-work"])
+                self.assertEqual(captured["argv"][-1], os.path.normpath(report_root))
+                self.assertEqual(captured["environment"]["GOFLAGS"], "")
+                self.assertEqual(captured["environment"]["GOENV"], "off")
+                self.assertEqual(errors, [])
+                self.assertEqual([(row["rule"], row["path"], row["line"]) for row in records],
+                                 [("go.lifecycle.file_handle", str(source), 4)])
+
+    @unittest.skipUnless(shutil.which("go"), "Go toolchain not available")
+    def test_nested_cwd_selects_the_source_and_retains_compiler_work(self) -> None:
+        (self.project / "leak.go").write_text(self.CLEAN)
+        (self.nested / "leak.go").write_text(self.LEAK)
+        records, errors, diagnostics = self.native(self.nested, Path(".."), [Path("leak.go")])
+        self.assertEqual(errors, [], diagnostics)
+        self.assertEqual([(row["rule"], row["path"], row["line"]) for row in records],
+                         [("go.lifecycle.file_handle", "leak.go", 4)])
+        work = [line.removeprefix("WORK=") for line in diagnostics.splitlines() if line.startswith("WORK=")]
+        self.assertEqual(len(work), 1, diagnostics)
+        self.assertTrue(Path(work[0]).is_dir() and Path(work[0]).is_relative_to(self.scratch), diagnostics)
+
+    @unittest.skipUnless(shutil.which("go"), "Go toolchain not available")
+    def test_missing_cwd_input_is_not_replaced_by_an_existing_project_decoy(self) -> None:
+        (self.caller / "valid.go").write_text(self.LEAK)
+        (self.project / "valid.go").write_text(self.CLEAN)
+        (self.project / "missing.go").write_text(self.LEAK)
+        records, errors, diagnostics = self.native(
+            self.caller, self.project, [Path("valid.go"), Path("missing.go")])
+        self.assertEqual([(row["rule"], row["path"], row["line"]) for row in records],
+                         [("go.lifecycle.file_handle", "valid.go", 4)], diagnostics)
+        self.assertTrue(any("Go lifecycle helper exited" in error for error in errors), errors)
+        self.assertIn(str(self.caller / "missing.go"), diagnostics)
+        self.assertNotIn(str(self.project / "missing.go"), diagnostics)
+        self.assertFalse((self.caller / "missing.go").exists())
+
+    def public_scan(self, target: Path, *, direct: bool, output: str):
+        command = ["bash", str(REPO / ("modules/ubs-golang.sh" if direct else "ubs")),
+                   "--ci", "--fail-on-warning", f"--format={output}",
+                   "--skip=" + ",".join(str(number) for number in range(1, 23) if number != 17)]
+        if not direct:
+            command += ["--only=golang", "--no-config", f"--module-dir={REPO / 'modules'}"]
+        command.append(str(target))
+        result = subprocess.run(command, cwd=self.case, env=self.env,
+                                capture_output=True, text=True, timeout=60)
+        self.sequence += 1
+        (self.case / f"scan-{self.sequence}.stdout").write_text(result.stdout)
+        (self.case / f"scan-{self.sequence}.stderr").write_text(result.stderr)
+        self.assertEqual(result.returncode, 1, f"{command}\n{result.stdout}\n{result.stderr}")
+        return result.stdout
+
+    @unittest.skipUnless(shutil.which("go"), "Go toolchain not available")
+    def test_public_relative_and_absolute_targets_match_in_json_and_sarif(self) -> None:
+        source = self.nested / "leak.go"
+        source.write_text(self.LEAK)
+        before = source.read_bytes()
+        targets = (source, source.relative_to(self.case), self.project, self.project.relative_to(self.case))
+        for target in targets:
+            for direct in (True, False):
+                for output in ("json", "sarif"):
+                    with self.subTest(target=str(target), direct=direct, output=output):
+                        report = json.loads(self.public_scan(target, direct=direct, output=output))
+                        if output == "json":
+                            self.assertEqual(report["status"], "ok", report)
+                            counts = report if direct else report["totals"]
+                            self.assertEqual(tuple(counts[key] for key in ("files", "critical", "warning", "info")),
+                                             (1, 0, 1, 0), report)
+                            sites = [(row["rule"] if direct else row["rule_id"],
+                                      row["path"] if direct else row["file"], row["line"])
+                                     for row in report["findings"]]
+                        else:
+                            self.assertFalse(any(invocation.get("executionSuccessful") is False
+                                                 for run in report["runs"]
+                                                 for invocation in run.get("invocations", [])), report)
+                            sites = [(row["ruleId"], unquote(urlsplit(row["locations"][0]["physicalLocation"]
+                                      ["artifactLocation"]["uri"]).path),
+                                      row["locations"][0]["physicalLocation"]["region"]["startLine"])
+                                     for run in report["runs"] for row in run["results"]]
+                        normalized = {(rule, os.path.normpath(self.case / path), line)
+                                      for rule, path, line in sites}
+                        self.assertEqual(normalized, {("go.lifecycle.file_handle", str(source), 4)}, report)
+                        self.assertEqual(source.read_bytes(), before)
+
+    @unittest.skipUnless(shutil.which("go"), "Go toolchain not available")
+    def test_public_relative_file_text_names_the_selected_source(self) -> None:
+        source = self.nested / "leak.go"
+        source.write_text(self.LEAK)
+        for direct in (True, False):
+            with self.subTest(direct=direct):
+                output = self.public_scan(source.relative_to(self.case), direct=direct, output="text")
+                self.assertIn("leak.go:4", output)
+                self.assertNotIn("[.:4]", output)
 
 
 @unittest.skipUnless(shutil.which("go"), "Go toolchain not available")

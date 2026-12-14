@@ -337,7 +337,7 @@ class ServiceTests(unittest.TestCase):
 
     def test_engine_reads_are_cancellable_and_refuse_truncated_observations(self):
         engine = self.work / 'selected-engine'
-        engine.write_bytes(b'x' * (512 * 1024))
+        engine.write_bytes(b'x' * daemon.PARALLEL_ENGINE_BYTES)
         engine.chmod(0o755)
         initial = engine.stat()
         original = os.read
@@ -353,6 +353,62 @@ class ServiceTests(unittest.TestCase):
             with self.assertRaisesRegex(daemon.ServiceError, 'cancelled'):
                 daemon.snapshot(self.root, self.scanner, cancel=stop)
             self.assertIsNone(daemon.snapshot(self.root, self.scanner))
+
+    def test_large_engine_reads_overlap_sources_and_join_before_revalidation(self):
+        directory = self.work / 'engines'
+        directory.mkdir()
+        engine = directory / 'ast-grep'
+        engine.write_bytes(b'x' * daemon.PARALLEL_ENGINE_BYTES)
+        engine.chmod(0o755)
+        (directory / 'sg').symlink_to(engine.name)
+        initial, source = engine.stat(), self.source.stat()
+        read = os.read
+        with patch.dict(os.environ, {'PATH': str(directory), 'UBS_AST_GREP_BIN': str(engine)}):
+            with patch.object(daemon, 'PARALLEL_ENGINE_BYTES', initial.st_size + 1):
+                serial = daemon.snapshot(self.root, self.scanner)
+            self.assertIsNotNone(serial)
+            for edit in (False, True):
+                started, scanned = threading.Event(), threading.Event()
+                received = 0
+
+                def rendezvous(fd, size):
+                    nonlocal received
+                    info = os.fstat(fd)
+                    data = read(fd, size)
+                    if os.path.samestat(info, initial):
+                        started.set()
+                        self.assertTrue(scanned.wait(5), 'engine blocked source traversal')
+                        received += len(data)
+                        if edit and not data:
+                            self.source.write_text('changed after source read')
+                    elif os.path.samestat(info, source) and not data:
+                        self.assertTrue(started.wait(5), 'engine read was never scheduled')
+                        scanned.set()
+                    return data
+
+                with self.subTest(edit=edit), patch.object(os, 'read', rendezvous):
+                    result = daemon.snapshot(self.root, self.scanner)
+                    self.assertEqual(received, initial.st_size)
+                    self.assertEqual(result, None if edit else serial)
+
+    def test_worker_failure_disables_reuse_and_releases_descriptors(self):
+        engine = self.work / 'ast-grep'
+        engine.write_bytes(b'x' * daemon.PARALLEL_ENGINE_BYTES)
+        engine.chmod(0o755)
+        initial, read = engine.stat(), os.read
+        descriptors = []
+
+        def fail(fd, size):
+            if os.path.samestat(os.fstat(fd), initial):
+                descriptors.append(fd)
+                raise OSError('read interrupted')
+            return read(fd, size)
+
+        with patch.dict(os.environ, {'PATH': str(self.work)}), patch.object(os, 'read', fail):
+            self.assertIsNone(daemon.snapshot(self.root, self.scanner))
+            self.assertEqual(len(descriptors), 1)
+            with self.assertRaises(OSError):
+                os.fstat(descriptors[0])
 
     def test_fallback_ast_engines_participate_in_snapshot(self):
         early, later = self.work / 'early-bin', self.work / 'later-bin'

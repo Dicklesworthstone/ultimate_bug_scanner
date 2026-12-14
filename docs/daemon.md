@@ -94,8 +94,10 @@ entries, or over 128 MiB of snapshot input disable reuse rather than skip scans.
 The daemon also hashes the contents of selectable Python and ast-grep executables,
 including explicit overrides, later ast-grep and sg candidates on PATH, and the
 installed ast-grep cache. These inputs have a separate 128 MiB budget. Executable
-aliases share one read within each snapshot. If a read fails or exceeds the
-budget, the ordinary scanner runs without reusing a report.
+aliases share one read within each snapshot. Up to two workers hash engines
+of 1 MiB or larger while the daemon reads project files. The daemon waits
+for these reads before rechecking the input tree. If a read fails or exceeds
+the budget, the ordinary scanner runs without reusing a report.
 Runtime-directory environment overrides, redirected/linked Git metadata,
 inherited parent repositories and Git external include/exclude configuration
 also disable reuse. Active custom rule directories from `.ubs.json` or

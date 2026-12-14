@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import argparse
 from collections import OrderedDict, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 import ctypes
 import errno
 import hashlib
@@ -41,6 +41,7 @@ MAX_OUTPUT = 8 * 1024 * 1024
 MAX_RESPONSE = 2 * MAX_OUTPUT + 65536
 MAX_SNAPSHOT = 128 * 1024 * 1024
 MAX_ENGINE_BYTES = 128 * 1024 * 1024
+PARALLEL_ENGINE_BYTES = 1024 * 1024
 MAX_SNAPSHOT_ENTRIES = 20000
 MAX_CLIENTS = 32
 MAX_PENDING_SCANS = 8
@@ -299,6 +300,17 @@ def snapshot(root: Path, scanner: Path, *, cancel: threading.Event | None = None
     are included. External symlinks or large/special-file trees disable reuse.
     Any uncertainty is a cache miss, never a clean result.
     """
+    # The executor starts threads only when a large engine is selected.
+    # Keep each observation independent and join workers on every early exit.
+    stop = threading.Event()
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix='ubs-engine') as workers:
+        try:
+            return _snapshot(root, scanner, cancel, external_tools, workers, stop)
+        finally:
+            stop.set()
+
+
+def _snapshot(root, scanner, cancel, external_tools, workers, stop):
     check_cancelled(cancel)
     if any(os.environ.get(name) for name in ('UBS_MODULE_DIR', 'UBS_VERIFIED_ASSET_DIR', 'UBS_HELPERS_DIR')):
         return None  # The override can select runtime assets outside this graph.
@@ -345,33 +357,48 @@ def snapshot(root: Path, scanner: Path, *, cancel: threading.Event | None = None
             if descriptor is not None:
                 os.close(descriptor)
 
+    def read_engine(path, before, remaining):
+        """Hash a pinned engine without mutating the inventory or shared digest."""
+        if stop.is_set():
+            return None
+        descriptor = open_nofollow(path)
+        try:
+            if stamp(os.fstat(descriptor)) != before:
+                return None
+            content = hashlib.sha256()
+            while remaining:
+                check_cancelled(cancel)
+                if stop.is_set():
+                    return None
+                chunk = os.read(descriptor, min(256 * 1024, remaining))
+                if not chunk:
+                    return None
+                remaining -= len(chunk)
+                content.update(chunk)
+            if os.read(descriptor, 1) or stamp(os.fstat(descriptor)) != before:
+                return None
+            return content.digest()
+        finally:
+            os.close(descriptor)
+
     def hash_engine(path, info):
-        """Read each unique engine once per observation, never across requests."""
+        """Reserve bytes synchronously, sharing one read per physical engine."""
         nonlocal engine_bytes
         before = stamp(info)
-        if before not in engine_hashes:
-            if info.st_size > MAX_ENGINE_BYTES - engine_bytes:
-                return False
-            descriptor = open_nofollow(path)
+        if before in engine_hashes:
+            return True
+        if info.st_size > MAX_ENGINE_BYTES - engine_bytes:
+            return False
+        engine_bytes += info.st_size
+        if info.st_size >= PARALLEL_ENGINE_BYTES:
             try:
-                if stamp(os.fstat(descriptor)) != before:
-                    return False
-                remaining = info.st_size
-                content = hashlib.sha256()
-                while remaining:
-                    check_cancelled(cancel)
-                    chunk = os.read(descriptor, min(256 * 1024, remaining))
-                    if not chunk:
-                        return False
-                    remaining -= len(chunk)
-                    content.update(chunk)
-                if os.read(descriptor, 1) or stamp(os.fstat(descriptor)) != before:
-                    return False
-                engine_bytes += info.st_size
-                engine_hashes[before] = content.digest()
-            finally:
-                os.close(descriptor)
-        digest.update(engine_hashes[before])
+                engine_hashes[before] = workers.submit(read_engine, path, before, info.st_size)
+            except RuntimeError:  # Can't start another thread. Delegate to the scanner.
+                return False
+        else:
+            engine_hashes[before] = read_engine(path, before, info.st_size)
+            if engine_hashes[before] is None:
+                return False
         return True
 
     def selected_tools():
@@ -564,6 +591,16 @@ def snapshot(root: Path, scanner: Path, *, cancel: threading.Event | None = None
                     digest.update(b'\0')
                 else:
                     return None
+        # Each path above already identifies its engine by stamp. Bind those
+        # stamps to exact contents in discovery order, never completion order.
+        # Join all reads *before* the final revalidation of sources and tools.
+        digest.update(b'\0engine-contents\0')
+        for before, result in engine_hashes.items():
+            check_cancelled(cancel)
+            content = result.result() if isinstance(result, Future) else result
+            if content is None:
+                return None
+            digest.update(repr(before).encode() + b'\0' + content)
         # Verifying each file immediately after reading it is insufficient:
         # an earlier file can change while later sources/runtime are hashed.
         # A cache hit must reject that mixed-generation snapshot too.

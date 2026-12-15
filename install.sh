@@ -1166,10 +1166,20 @@ version_compare() {
 resolve_release_tag() {
   [ "$VERSION" = "main" ] || return 0
   [ -n "${UBS_ARTIFACT_BASE:-}" ] && return 0
-  local effective tag latest_url
+  local effective tag latest_url attempt
   latest_url="https://github.com/Dicklesworthstone/ultimate_bug_scanner/releases/latest"
   if command -v curl >/dev/null 2>&1; then
-    effective="$(curl -fsSL --max-time 5 -o /dev/null -w '%{url_effective}' "$latest_url" 2>/dev/null)" || return 0
+    # Read the 302's Location; never follow it. Following (-L) also downloads
+    # the release page's HTML, and a cold GitHub page took longer than the
+    # whole 5 s budget on 3 of 4 hosts (2026-12-15), which left VERSION at
+    # "main" and made the secure path refuse the update. One retry covers a
+    # transient failure.
+    effective=""
+    for attempt in 1 2; do
+      effective="$(curl -fsS --max-time 10 -o /dev/null -w '%{redirect_url}' "$latest_url" 2>/dev/null)" || effective=""
+      [ -n "$effective" ] && break
+    done
+    [ -n "$effective" ] || return 0
   elif command -v wget >/dev/null 2>&1; then
     # GNU Wget exposes redirect headers with --server-response. Accept a
     # single redirect and a successful terminal response before pinning it.

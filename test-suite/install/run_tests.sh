@@ -957,8 +957,10 @@ emit() {
 }
 case "$url" in
   *releases/latest)
-    [ "$write_out" = '%{url_effective}' ] && \
-      printf 'https://github.com/Dicklesworthstone/ultimate_bug_scanner/releases/tag/v5.4.2'
+    case "$write_out" in
+      '%{redirect_url}'|'%{url_effective}')
+        printf 'https://github.com/Dicklesworthstone/ultimate_bug_scanner/releases/tag/v5.4.2' ;;
+    esac
     exit 0 ;;
   */main/VERSION) emit '5.4.4
 '; exit 0 ;;
@@ -1049,8 +1051,67 @@ STUB
   echo "[PASS] streamed_easy_mode_does_not_self_relaunch_forever"
 }
 
+test_resolve_release_tag_reads_redirect_without_following() {
+  # 2026-12-15: resolve_release_tag ran `curl -L --max-time 5`, which also
+  # downloads the release page's HTML. A cold GitHub page took over 5 s on 3
+  # of 4 fleet hosts, VERSION stayed "main", and the secure path refused with
+  # "Could not resolve latest release to an exact version" (acfs update failed
+  # the UBS step on 7 of 17 hosts). The tag must come from the redirect's
+  # Location without fetching the page. Here a followed redirect behaves like
+  # that timeout, so only the non-following request can succeed.
+  echo "[TEST] resolve_release_tag_reads_redirect_without_following"
+  local ctx
+  ctx="$(mktemp_dir)"
+  if [ -z "$ctx" ]; then
+    echo "[FAIL] could not create temp dir"
+    tests_failed=1
+    return 1
+  fi
+  tmpdirs+=("$ctx")
+  mkdir -p "$ctx/bin"
+  cat > "$ctx/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+follow=0; write_out=""; prev=""
+for arg in "$@"; do
+  case "$prev" in -w) write_out="$arg" ;; esac
+  case "$arg" in --location|-[!-]*L*) follow=1 ;; esac
+  prev="$arg"
+done
+if [ "$follow" -eq 1 ]; then
+  echo "curl: (28) Operation timed out after 5002 milliseconds with 0 bytes received" >&2
+  exit 28
+fi
+[ "$write_out" = '%{redirect_url}' ] && \
+  printf 'https://github.com/Dicklesworthstone/ultimate_bug_scanner/releases/tag/v9.8.7'
+exit 0
+STUB
+  chmod +x "$ctx/bin/curl"
+
+  local fn got want
+  fn="$(sed -n '/^resolve_release_tag() {$/,/^}$/p' "$INSTALLER")"
+  if [ -z "$fn" ]; then
+    echo "[FAIL] could not extract resolve_release_tag from $INSTALLER"
+    tests_failed=1
+    return 1
+  fi
+  got="$(env -u UBS_ARTIFACT_BASE PATH="$ctx/bin:$PATH" bash -c "
+    VERSION=main ARTIFACT_BASE=unset RESOLVED_FROM_LATEST_RELEASE=0
+    $fn
+    resolve_release_tag
+    printf '%s|%s|%s' \"\$VERSION\" \"\$ARTIFACT_BASE\" \"\$RESOLVED_FROM_LATEST_RELEASE\"
+  " 2>&1)"
+  want="9.8.7|https://github.com/Dicklesworthstone/ultimate_bug_scanner/releases/download/v9.8.7|1"
+  if [ "$got" != "$want" ]; then
+    echo "[FAIL] resolve_release_tag did not pin the release from the redirect: got '$got', want '$want'"
+    tests_failed=1
+    return 1
+  fi
+  echo "[PASS] resolve_release_tag_reads_redirect_without_following"
+}
+
 test_bash_guard_precedes_bash4_syntax
 test_streamed_easy_mode_does_not_self_relaunch_forever
+test_resolve_release_tag_reads_redirect_without_following
 python3 "$ROOT_DIR/test-suite/install/test_claude_hook_scope.py" || tests_failed=1
 test_basic_smoke
 test_no_alias_written_when_no_path_modify

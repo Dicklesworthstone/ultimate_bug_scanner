@@ -2865,6 +2865,15 @@ class CsharpNugetIntegration(unittest.TestCase):
         self.bin = self.work / "bin"
         self.bin.mkdir()
         (self.bin / "python3").symlink_to(sys.executable)
+        for tool_name in ("bash", "jq"):
+            located = (
+                next((p for p in ("/opt/homebrew/bin/bash", "/usr/local/bin/bash", shutil.which("bash"))
+                      if p and Path(p).is_file()), None)
+                if tool_name == "bash" else shutil.which(tool_name)
+            )
+            if located:
+                (self.bin / tool_name).symlink_to(located)
+        self.bash_exe = str(self.bin / "bash") if (self.bin / "bash").exists() else "bash"
         self.config, self.calls = self.work / "dotnet.json", self.work / "calls.jsonl"
         dotnet = self.bin / "dotnet"
         dotnet.write_text(f"#!{sys.executable}\n" + r'''
@@ -2916,13 +2925,13 @@ raise SystemExit(spec.get("exit", 0))
         cache = artifact.with_suffix(".cache.json")
         if meta:
             command = [
-                "bash", str(ROOT / "ubs"), str(self.project), "--only=csharp", "--ci",
+                self.bash_exe, str(ROOT / "ubs"), str(self.project), "--only=csharp", "--ci",
                 f"--format={fmt}", f"--report-json={summary}",
                 f"--module-dir={ROOT / 'modules'}", *extra,
             ]
         else:
             command = [
-                "bash", str(ROOT / "modules/ubs-csharp.sh"), f"--format={fmt}", "--ci",
+                self.bash_exe, str(ROOT / "modules/ubs-csharp.sh"), f"--format={fmt}", "--ci",
                 f"--summary-json={summary}", f"--report-json={records}",
                 f"--files-from={self.files}", "--only=11,14,18", *extra, str(self.project),
             ]
@@ -3402,6 +3411,15 @@ class SwiftLintIntegration(unittest.TestCase):
         self.bin = self.work / "bin"
         self.bin.mkdir()
         (self.bin / "python3").symlink_to(sys.executable)
+        for tool_name in ("bash", "jq"):
+            located = (
+                next((p for p in ("/opt/homebrew/bin/bash", "/usr/local/bin/bash", shutil.which("bash"))
+                      if p and Path(p).is_file()), None)
+                if tool_name == "bash" else shutil.which(tool_name)
+            )
+            if located:
+                (self.bin / tool_name).symlink_to(located)
+        self.bash_exe = str(self.bin / "bash") if (self.bin / "bash").exists() else "bash"
         self.config = self.work / "swiftlint.json"
         self.calls = self.work / "calls.jsonl"
         self.other_calls = self.work / "other-calls"
@@ -3463,13 +3481,13 @@ raise SystemExit(spec.get("exit", 0))
         cache = artifact.with_suffix(".cache.json")
         if meta:
             command = [
-                "bash", str(ROOT / "ubs"), str(target or self.project), "--only=swift", "--ci",
+                self.bash_exe, str(ROOT / "ubs"), str(target or self.project), "--only=swift", "--ci",
                 f"--format={fmt}", f"--report-json={summary}",
                 f"--module-dir={ROOT / 'modules'}", *extra,
             ]
         else:
             command = [
-                "bash", str(ROOT / "modules/ubs-swift.sh"), str(target or self.project),
+                self.bash_exe, str(ROOT / "modules/ubs-swift.sh"), str(target or self.project),
                 "--ci", f"--format={fmt}", "--only=11,15",
                 f"--files-from={self.files}", f"--summary-json={summary}",
                 f"--report-json={records}", *extra,

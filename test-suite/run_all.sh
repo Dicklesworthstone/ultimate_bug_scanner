@@ -265,6 +265,7 @@ run_step sarif-parity "${PY[@]}" shareable/test_sarif_parity.py --assert=python,
 run_step python-resource-helper "${PY[@]}" python/tests/test_resource_helper.py
 run_step java-resource-lifecycle-helper "${PY[@]}" java/tests/test_resource_lifecycle_helper.py
 run_step csharp-helper-scanners "${PY[@]}" csharp/tests/test_helper_scanners.py
+run_step e2e-scenarios bash e2e/run_e2e.sh
 run_step docs-claims "${PY[@]}" ../scripts/check_docs_claims.py
 
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"

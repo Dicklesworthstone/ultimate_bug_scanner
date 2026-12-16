@@ -545,6 +545,7 @@
         "--dump-rules",
         "--ex-tools",
         "--json-out",
+        "--keep-temp",
         "--list-categories",
         "--list-rules",
         "--no-mix",

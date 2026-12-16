@@ -554,6 +554,18 @@ class KeepTempCliTests(unittest.TestCase):
             source, destination = Path(record["source"]), Path(record["destination"])
             self.assertTrue(source.is_absolute() and destination.is_absolute(), context)
             self.assertTrue(source.is_relative_to(run) and destination.is_relative_to(run), context)
+            # Atomic assembly can publish through an intermediate staging name
+            # (e.g., combined.pending.json.qualified -> combined.pending.json -> combined.json).
+            # Follow any subsequent publication chain without cycles and require the
+            # terminal published file to exist on disk.
+            if record["destination"] in publications:
+                terminal, seen = record["destination"], {record["source"]}
+                while terminal in publications:
+                    self.assertNotIn(terminal, seen, context)
+                    seen.add(terminal)
+                    terminal = publications[terminal]
+                self.assertTrue(Path(terminal).is_file(), "published evidence disappeared\n" + context)
+                continue
             self.assertTrue(destination.is_file(), "published evidence disappeared\n" + context)
             self.assertEqual(digest(destination), record["destination_sha256"], context)
         # Atomic report publication retains the bytes at the destination,
@@ -1241,33 +1253,96 @@ class KeepTempCliTests(unittest.TestCase):
         self.assertTrue(any(row.get("rule") == "swift.narrowing.negative_nil_guard"
                             and row["line"] == 2 for row in report["findings"]), context)
 
-    def test_unsupported_elixir_refuses_before_module_execution(self) -> None:
-        source = self.source("unsupported.ex", 'defmodule Unsupported do\nend\n')
-        (source.parent / "supported.py").write_text(CASES["python"][3], encoding="utf-8")
-        for languages, target in (("elixir", source), ("python,elixir", source.parent)):
-            with self.subTest(languages=languages):
-                result, observations, run = self.run_scan(languages, target)
+    def test_elixir_retains_findings_and_source_list(self) -> None:
+        source = self.source("unsafe_query.ex",
+            'defmodule Demo do\n'
+            '  def handle(_conn, params) do\n'
+            '    Ecto.Adapters.SQL.query!(ApplicationRepo, params["sql"], [])\n'
+            '  end\n'
+            'end\n')
+        for mode in ("runner-env", "runner-flag", "direct-module"):
+            with self.subTest(mode=mode):
+                if mode == "direct-module":
+                    result, observations, run = self.run_scan(
+                        "elixir", source, "--format=json", "--fail-on-warning", str(source),
+                        command_mode="--keep-temp", direct_module=True,
+                        environment={"UBS_KEEP_TEMP": "0"})
+                elif mode == "runner-flag":
+                    result, observations, run = self.run_scan(
+                        "elixir", source, "--keep-temp",
+                        environment={"UBS_KEEP_TEMP": "0"})
+                else:
+                    result, observations, run = self.run_scan("elixir", source)
                 context = f"{run}\n{result.stdout}\n{result.stderr}"
-                self.assertEqual(result.returncode, 2, context)
-                self.assertIn("UBS_KEEP_TEMP", result.stderr + result.stdout, context)
-                self.assertIn("elixir", (result.stderr + result.stdout).lower(), context)
-                self.assertEqual(json.loads(result.stdout)["reason"],
-                                 "retention-unsupported-language", context)
-                self.assertFalse(any(re.search(r"ubs-[a-z]+\.sh", line)
-                                     for line in observations["executions"]), context)
+                self.assertEqual(result.returncode, 1, context)
+                report = json.loads(result.stdout)
+                self.assertEqual(report["status"], "ok", context)
+                key = "rule" if mode == "direct-module" else "rule_id"
+                self.assertTrue(any(row.get(key) == "ex.security.sql-interpolation"
+                                    and row["line"] == 3 and row["severity"] == "critical"
+                                    for row in report["findings"]), context)
+                retained = [path for path in (run / "tmp").rglob("*") if path.is_file()]
+                self.assertTrue(any(path.read_bytes() == os.fsencode(source) + b"\0"
+                                    for path in retained), context)
+                self.assertTrue(observations["created_paths"], context)
+
+    def test_elixir_retains_core_findings_when_mix_tool_refuses(self) -> None:
+        project = self.root / "elixir-mix-project"
+        project.mkdir()
+        (project / "mix.exs").write_text(
+            'defmodule Demo.MixProject do\n'
+            '  def project, do: [app: :demo, deps: [{:credo, "~> 1.7"}]]\n'
+            'end\n',
+            encoding="utf-8",
+        )
+        source = project / "lib.ex"
+        source.write_text(
+            'defmodule Demo do\n'
+            '  def handle(_conn, params) do\n'
+            '    Ecto.Adapters.SQL.query!(ApplicationRepo, params["sql"], [])\n'
+            '  end\n'
+            'end\n',
+            encoding="utf-8",
+        )
+        tool = self.root / "mix"
+        marker = self.root / "mix-launched"
+        tool.write_text(
+            f'#!/bin/sh\n'
+            f'if [ "$1" = "help" ] && [ "$2" = "credo" ]; then exit 0; fi\n'
+            f'touch "{marker}"\n'
+            f'echo \'{{"issues": []}}\'\n',
+            encoding="utf-8",
+        )
+        tool.chmod(0o755)
+        result, _, run = self.run_scan(
+            "elixir", project, "--format=json", "--ex-tools=credo", str(project),
+            command_mode="--keep-temp", direct_module=True,
+            environment={"UBS_KEEP_TEMP": "0",
+                         "PATH": str(self.root) + os.pathsep + os.environ["PATH"]})
+        context = f"{run}\n{result.stdout}\n{result.stderr}"
+        self.assertEqual(result.returncode, 2, context)
+        self.assertFalse(marker.exists(), context)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["status"], "partial", context)
+        self.assertIn("cannot retain external Mix analyzer scratch",
+                      report.get("message", "") + result.stderr, context)
+        self.assertTrue(any(row.get("rule") == "ex.security.sql-interpolation"
+                            and row["line"] == 3 for row in report["findings"]), context)
 
     def test_early_retention_refusals_create_no_temporary_paths(self) -> None:
         source = self.source("control.py", CASES["python"][4])
         scenarios = [
-            ("invalid-value", {"UBS_KEEP_TEMP": "invalid"}, None),
-            ("legacy-compat-numeric", {"BASH_COMPAT": "50"}, None),
-            ("legacy-compat-decimal", {"BASH_COMPAT": "5.0"}, None),
-            *[(mode, {}, mode) for mode in ("doctor", "serve", "daemon", "--client", "--update")],
+            ("invalid-value", {"UBS_KEEP_TEMP": "invalid"}, None, ()),
+            ("legacy-compat-numeric", {"BASH_COMPAT": "50"}, None, ()),
+            ("legacy-compat-decimal", {"BASH_COMPAT": "5.0"}, None, ()),
+            *[(mode, {}, mode, ()) for mode in ("doctor", "serve", "daemon", "--client", "--update")],
+            ("flag-doctor", {"UBS_KEEP_TEMP": "0"}, "--keep-temp", ("doctor",)),
+            ("flag-serve", {"UBS_KEEP_TEMP": "0"}, "--keep-temp", ("serve",)),
         ]
-        for label, environment, mode in scenarios:
+        for label, environment, mode, extra_args in scenarios:
             with self.subTest(scenario=label):
                 result, observations, run = self.run_scan(
-                    "python", source, environment=environment, command_mode=mode)
+                    "python", source, *extra_args, environment=environment, command_mode=mode)
                 context = f"{run}\n{result.stdout}\n{result.stderr}"
                 self.assertEqual(result.returncode, 2, context)
                 self.assertIn("UBS_KEEP_TEMP", result.stderr + result.stdout, context)

@@ -16,7 +16,7 @@ set -Eeuo pipefail
 
 # Shared primitives (bead A1): locale export, json_escape, format contract,
 # NUL-safe file listing. Shipped and checksum-verified next to the modules.
-UBS_LIB_CHECKSUM="056a6eb20fb46da9982e7fc3fbb81d44339eb7cac8889497f37a09d8566bf918"
+UBS_LIB_CHECKSUM="acd42fa8e1243bd816d5c6de3bd1cfeae7751816132fe30856846b8bb5eb4baa"
 UBS_MODULE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -n "${UBS_VERIFIED_ASSET_DIR:-}" ]]; then
   if [[ -f "${UBS_VERIFIED_ASSET_DIR}/lib/ubs-common.sh" ]]; then
@@ -85,6 +85,12 @@ DISABLE_PIPEFAIL_DURING_SCAN=1
 ENABLE_MIX_TOOLS=1
 EX_TOOLS="dialyzer,credo,sobelow,doctor,inch,mix_audit"
 EX_TIMEOUT="${EX_TIMEOUT:-1200}"
+KEEP_TEMP="${UBS_KEEP_TEMP:-0}"
+
+ubs_elixir_remove_temp(){
+  [[ "${KEEP_TEMP:-0}" == "1" || "${UBS_KEEP_TEMP:-0}" == "1" ]] && return 0
+  rm "$@" 2>/dev/null || true
+}
 
 SUMMARY_JSON=""
 REPORT_JSON=""                         # --report-json=FILE: NDJSON findings record stream (K2)
@@ -148,9 +154,10 @@ Options:
   --fail-on-warning        Exit non-zero on warnings or critical
   --no-mix                 Disable Mix-based extra analyzers
   --ex-tools=CSV           Which extra tools to run (default: $EX_TOOLS)
+  --keep-temp              Retain scanner scratch (same as UBS_KEEP_TEMP=1)
   -h, --help               Show help
 Env:
-  JOBS, NO_COLOR, CI, EX_TIMEOUT, UBS_METRICS_DIR
+  JOBS, NO_COLOR, CI, EX_TIMEOUT, UBS_METRICS_DIR, UBS_KEEP_TEMP
 Args:
   PROJECT_DIR              Directory to scan (default: ".")
   OUTPUT_FILE              File to save the report (optional)
@@ -188,6 +195,7 @@ while [[ $# -gt 0 ]]; do
     --fail-on-warning) FAIL_ON_WARNING=1; shift;;
     --no-mix)     ENABLE_MIX_TOOLS=0; shift;;
     --ex-tools=*) EX_TOOLS="${1#*=}"; shift;;
+    --keep-temp)  KEEP_TEMP=1; shift;;
     -h|--help)    print_usage; exit 0;;
     *)
       if [[ -z "$PROJECT_DIR" || "$PROJECT_DIR" == "." ]] && ! [[ "$1" =~ ^- ]]; then
@@ -208,6 +216,10 @@ done
 
 : "$VERBOSE" "$DETAIL_LIMIT" "$MAX_DETAILED" "$JOBS" "$DISABLE_PIPEFAIL_DURING_SCAN"
 : "$JSON_OUT" "$SARIF_OUT" "$SUMMARY_JSON"
+
+if [[ "$KEEP_TEMP" == "1" ]]; then
+  export UBS_KEEP_TEMP=1 PYTHONDONTWRITEBYTECODE=1
+fi
 
 # CI auto-detect + color override
 if [[ -n "${CI:-}" ]]; then CI_MODE=1; fi
@@ -279,7 +291,7 @@ PY
     fi
   fi
   ( set +o pipefail; awk 'BEGIN{FS=":"}/^id:[[:space:]]*/{gsub(/^[[:space:]]*id:[[:space:]]*/,"");print;}' "$tmp_rules"/rules/*.yml "$tmp_rules"/*.yml 2>/dev/null || true ) | LC_ALL=C sort -u
-  rm -rf "$tmp_rules" 2>/dev/null || true
+  ubs_elixir_remove_temp -rf "$tmp_rules"
   exit 0
 fi
 
@@ -492,7 +504,7 @@ PY
   PYTHONPATH="$helpers_dir${PYTHONPATH:+:$PYTHONPATH}" python3 -m ubs_core.elixir_scan \
     "${scan_args[@]}" --version "1.0.2" || exit_code=$?
   if [[ -n "$ast_rule_dir" ]]; then
-    rm -rf "$ast_rule_dir" 2>/dev/null || true
+    ubs_elixir_remove_temp -rf "$ast_rule_dir"
   fi
   # Require completion for every format, including a child that exited 0/1.
   run_v2_legacy_parity_bridges_elixir "$sink" "$list_file" "$exit_code" "$text_out" \
@@ -502,7 +514,7 @@ PY
     cat "$v2_json_out"
   elif [[ -n "$text_out" ]]; then
     cat "$text_out" 2>/dev/null || true
-    rm -f "$text_out" 2>/dev/null || true
+    ubs_elixir_remove_temp -f "$text_out"
   fi
   if [[ -n "$SUMMARY_JSON" && -n "$v2_json_out" ]]; then
     cp "$v2_json_out" "$SUMMARY_JSON" 2>/dev/null || true
@@ -510,7 +522,7 @@ PY
   if [[ -n "$REPORT_JSON" ]]; then
     cp "$sink" "$REPORT_JSON" 2>/dev/null || true   # K2: the sink IS the findings record stream
   fi
-  rm -f "$list_file" "$sink" "$completion_out" "${v2_json_out:-}" 2>/dev/null || true
+  ubs_elixir_remove_temp -f "$list_file" "$sink" "$completion_out" "${v2_json_out:-}"
   return "$exit_code"
 }
 

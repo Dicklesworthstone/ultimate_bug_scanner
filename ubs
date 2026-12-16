@@ -682,6 +682,7 @@ finish_primary_output(){
   fi
   return 0
 }
+RETAINED_TEMP_REPORTED=0
 # Invoked by the EXIT trap below and the later cleanup callback.
 # shellcheck disable=SC2317,SC2329
 early_cleanup(){
@@ -697,6 +698,11 @@ early_cleanup(){
       printf 'WARNING: Could not remove scanner temporary path %q; retained for inspection.\n' "$p" >&2 || true
     fi
   done
+  if [[ "${UBS_KEEP_TEMP:-0}" == "1" && "${RETAINED_TEMP_REPORTED:-0}" -eq 0 \
+        && -n "${TMPDIR_RUN:-}" && -d "$TMPDIR_RUN" ]]; then
+    RETAINED_TEMP_REPORTED=1
+    printf 'Retained scanner temporary directory: %s\n' "$TMPDIR_RUN" >&2 || true
+  fi
   return 0
 }
 # Invoked by the early EXIT trap, before the full cleanup handler is installed.
@@ -889,7 +895,11 @@ emit_error_envelope(){
   local kind="$1" status="$2" reason="$3" message="$4" extra="${5:-}"
   local proj; proj="$(json_escape "${SOURCE_PROJECT_DIR:-$PROJECT_DIR}")"
   local msg; msg="$(json_escape "$message")"
-  local body="\"error\":\"$kind\",\"status\":\"$status\",\"reason\":\"$reason\",\"exit_code\":2,\"project\":\"$proj\",\"message\":\"$msg\"${extra:+,$extra}"
+  local retained_field=""
+  if [[ "${UBS_KEEP_TEMP:-0}" == "1" && -n "${TMPDIR_RUN:-}" && -d "$TMPDIR_RUN" ]]; then
+    retained_field="\"retained_temp_dir\":\"$(json_escape "$TMPDIR_RUN")\""
+  fi
+  local body="\"error\":\"$kind\",\"status\":\"$status\",\"reason\":\"$reason\",\"exit_code\":2,\"project\":\"$proj\",\"message\":\"$msg\"${extra:+,$extra}${retained_field:+,$retained_field}"
   case "${FORMAT:-text}" in
     json|toon) printf '{%s}\n' "$body" ;;
     jsonl) printf '{"type":"error",%s}\n' "$body" ;;
@@ -2710,6 +2720,7 @@ cat <<'JSON'
           "totals": {"$ref": "#/$defs/totals"},
           "git": {"type": "object", "description": "present when the project has a GitHub remote", "properties": {"repository": {"type": "string"}, "commit": {"type": "string"}, "blob_base": {"type": "string"}}, "required": ["repository"]},
           "comparison": {"type": "object"},
+          "retained_temp_dir": {"type": "string", "description": "present with UBS_KEEP_TEMP=1 or --keep-temp; scratch directory retained for inspection"},
           "profile": {"type": "object", "description": "present with UBS_PROFILE=1", "required": ["total_ms", "list_ms", "fanout_ms", "merge_ms", "modules"], "properties": {"total_ms": {"type": "integer"}, "list_ms": {"type": "integer"}, "fanout_ms": {"type": "integer"}, "merge_ms": {"type": "integer"}, "modules": {"type": "object", "additionalProperties": {"type": "integer"}}, "list_modules": {"type": "object", "additionalProperties": {"type": "integer"}}, "files_considered": {"type": "integer"}, "files_after_prefilter": {"type": "integer"}, "cache_hits": {"type": "integer"}, "cache_misses": {"type": "integer"}, "cache_hit_rate": {"type": "number"}, "slots": {"type": "integer"}, "slot_utilization": {"type": "array", "items": {"type": "number"}}}}
         },
         "additionalProperties": true
@@ -2740,7 +2751,8 @@ cat <<'JSON'
           "failed_modules": {"type": "array", "items": {"type": ["string", "object"]}, "description": "language names in a pre-scan envelope; {language,status,module_error,message} objects when scanners ran"},
           "size_mb": {"type": "integer"},
           "limit_mb": {"type": "integer"},
-          "target": {"type": "string"}
+          "target": {"type": "string"},
+          "retained_temp_dir": {"type": "string", "description": "present with UBS_KEEP_TEMP=1 or --keep-temp when a scratch directory was created"}
         },
         "additionalProperties": true
       }
@@ -2968,6 +2980,7 @@ cat <<'JSON'
           "warning": {"$ref": "#/$defs/count"},
           "info": {"$ref": "#/$defs/count"},
           "timestamp": {"type": "string"},
+          "retained_temp_dir": {"type": "string"},
           "occurrence_export": {"$ref": "#/$defs/occurrence_export"}
         }
       },
@@ -2981,7 +2994,8 @@ cat <<'JSON'
           "reason": {"type": "string"},
           "exit_code": {"const": 2},
           "project": {"type": "string"},
-          "message": {"type": "string"}
+          "message": {"type": "string"},
+          "retained_temp_dir": {"type": "string"}
         },
         "additionalProperties": true
       }
@@ -10597,11 +10611,17 @@ qualify_combined_json(){
       exit_code=2
     fi
   fi
+  local retained_temp_dir=""
+  if [[ "${UBS_KEEP_TEMP:-0}" == "1" && -n "${TMPDIR_RUN:-}" && -d "$TMPDIR_RUN" ]]; then
+    retained_temp_dir="$TMPDIR_RUN"
+  fi
   jq -ec --arg status "$run_status" --slurpfile failures <(printf '%s' "$failed") \
         --arg reason "$reason" --arg message "$message" \
+        --arg retained_temp_dir "$retained_temp_dir" \
         --argjson exit_code "$exit_code" \
         --argjson env_error "${HAS_ENV_ERROR:-0}" --argjson analysis_error "${HAS_ANALYSIS_ERROR:-0}" '
     . + {status: $status, failed_modules: $failures[0]}
+    + (if $retained_temp_dir == "" then {} else {retained_temp_dir: $retained_temp_dir} end)
     + (if $reason == "" then {}
        else {reason: $reason, message: $message}
             + (if $exit_code == null then {} else {exit_code: $exit_code} end)
@@ -10798,7 +10818,7 @@ write_jsonl_summary(){
     {type:"totals", project:$project, status:(.status // "ok"), failed_modules:(.failed_modules // []),
      files:(.totals.files//0), critical:(.totals.critical//0),
      warning:(.totals.warning//0), info:(.totals.info//0), timestamp:(.timestamp // $ts)}
-    + ({error, reason, exit_code, message} | with_entries(select(.value != null)))
+    + ({error, reason, exit_code, message, retained_temp_dir} | with_entries(select(.value != null)))
   ' "$COMBINED_JSON_FILE" >>"$tmp" || return 1
 
   if [[ -n "$dest" ]]; then

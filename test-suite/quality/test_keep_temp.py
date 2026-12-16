@@ -597,6 +597,13 @@ class KeepTempCliTests(unittest.TestCase):
         self.assertEqual(scanner["files"], 1, context)
         self.assertTrue(observations["created_paths"], "full scan created no observed temp paths\n" + context)
         self.assertTrue(list((run / "tmp").rglob("combined.json")), "no retained combined report\n" + context)
+        retained_dir = document.get("retained_temp_dir")
+        self.assertIsInstance(retained_dir, str, "missing retained_temp_dir in JSON envelope\n" + context)
+        retained_path = Path(retained_dir)
+        self.assertTrue(retained_path.is_dir(), "retained_temp_dir does not exist\n" + context)
+        self.assertTrue((retained_path / "combined.json").is_file(), "retained_temp_dir missing combined.json\n" + context)
+        self.assertEqual(retained_path.resolve().parent, (run / "tmp").resolve(), context)
+        self.assertIn(f"Retained scanner temporary directory: {retained_dir}", result.stderr, context)
         published = json.loads((run / "requested-report.json").read_text(encoding="utf-8"))
         generated_at = published.pop("generated_at")
         self.assertIsInstance(generated_at, str, context)
@@ -1347,6 +1354,7 @@ class KeepTempCliTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, context)
                 self.assertIn("UBS_KEEP_TEMP", result.stderr + result.stdout, context)
                 self.assertEqual(observations["created_paths"], [], context)
+                self.assertNotIn("Retained scanner temporary directory:", result.stderr, context)
                 self.assertFalse(any(re.search(r"ubs-[a-z]+\.sh", line)
                                      for line in observations["executions"]), context)
 
@@ -1364,7 +1372,27 @@ class KeepTempCliTests(unittest.TestCase):
         self.assertEqual(document["totals"], {"files": 1, "critical": 0, "warning": 0, "info": 0}, context)
         self.assertTrue(observations["created_paths"], context)
         self.assertTrue(list((run / "tmp").rglob("combined.json")), context)
+        retained_dir = document.get("retained_temp_dir")
+        self.assertIsInstance(retained_dir, str, context)
+        self.assertTrue((Path(retained_dir) / "combined.json").is_file(), context)
+        self.assertIn(f"Retained scanner temporary directory: {retained_dir}", result.stderr, context)
         self.assertFalse((blocker / "report.json").exists(), context)
+
+    def test_retained_temp_dir_reported_in_jsonl_totals(self) -> None:
+        source = self.source("jsonl-control.sh", CASES["bash"][4])
+        result, observations, run = self.run_scan("bash", source, "--format=jsonl")
+        context = f"{run}\n{result.stdout}\n{result.stderr}"
+        self.assertEqual(result.returncode, 0, context)
+        records = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+        totals = [record for record in records if record.get("type") == "totals"]
+        self.assertEqual(len(totals), 1, context)
+        retained_dir = totals[0].get("retained_temp_dir")
+        self.assertIsInstance(retained_dir, str, context)
+        retained_path = Path(retained_dir)
+        self.assertTrue((retained_path / "combined.json").is_file(), context)
+        self.assertEqual(retained_path.resolve().parent, (run / "tmp").resolve(), context)
+        self.assertIn(f"Retained scanner temporary directory: {retained_dir}", result.stderr, context)
+        self.assertTrue(observations["created_paths"], context)
 
     def test_large_valid_category_csv_preserves_the_planted_bug(self) -> None:
         source = self.source("large-control.py", CASES["python"][3])

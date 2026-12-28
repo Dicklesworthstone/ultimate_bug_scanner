@@ -1192,6 +1192,72 @@ module.exports = { analyse, handler };
         self.assertLess(used, 0.9, f'graph walker with helpers used {used:.2f}x its work limit')
 
 
+class FinalizerReplayCostTests(unittest.TestCase):
+    """A finalizer replays each distinct pending completion once (#252)."""
+
+    def engine(self, root, source):
+        from ubs_core.js_modules import ModuleGraph
+        path = Path(root) / "handler.js"
+        path.write_text(source, encoding="utf-8")
+        graph = ModuleGraph([path])
+        return taint_js._Engine("", "", graph, next(iter(graph.components())))
+
+    @staticmethod
+    def nested(depth, calls=7):
+        body = ("try { " + " ".join(["work();"] * calls) + " }\n"
+                "finally { " + " ".join(["done();"] * calls) + " }")
+        for _ in range(depth - 1):
+            body = "try {\n" + body + "\n} finally { " + " ".join(["done();"] * calls) + " }"
+        return f"function run(req, shell, work, done) {{\n{body}\nshell.exec(req.query.cmd);\n}}\n"
+
+    def test_nested_finalizers_keep_the_sink_with_linear_work(self):
+        # Every unknown call can throw, and each finalizer level replayed all
+        # the identical throws pending inside it: depth 3 spent about 105,000
+        # units, and depth 4 passed the 500,000 cap and dropped the finding.
+        with tempfile.TemporaryDirectory(prefix="ubs-nested-finally-") as root:
+            used = []
+            for depth in (3, 4, 5):
+                with self.subTest(depth=depth):
+                    engine = self.engine(root, self.nested(depth))
+                    findings = list(engine.findings())
+                    self.assertEqual(Counter(row[1] for row in findings), {"js.taint.command": 1})
+                    used.append(engine.work_limit - engine.budget.remaining)
+        self.assertLess(max(used), 10_000, used)
+
+    def test_throws_in_different_states_each_reach_the_handler(self):
+        # Only identical completions are merged. A throw after the tainted
+        # write and one after the clean overwrite differ in their state, and
+        # the handler must see the tainted one whichever comes first.
+        template = """function run(req, res, work, done) {{
+  let v = "safe";
+  try {{
+    try {{ v = {first}; work(); v = {second}; work(); v = "safe"; }}
+    finally {{ done(); }}
+  }} catch (e) {{ res.send(v); }}
+}}
+"""
+        with tempfile.TemporaryDirectory(prefix="ubs-finally-states-") as root:
+            for first, second, expected in (("req.query.x", '"safe"', 1), ('"safe"', "req.query.x", 1),
+                                            ('"safe"', '"fixed"', 0)):
+                with self.subTest(first=first, second=second):
+                    engine = self.engine(root, template.format(first=first, second=second))
+                    findings = list(engine.findings())
+                    self.assertEqual(Counter(row[1] for row in findings),
+                                     Counter({"js.taint.xss": expected}) if expected else Counter())
+
+    def test_many_distinct_throws_keep_the_finding(self):
+        # One finalizer over 100 throws whose states all differ. Comparing
+        # each completion with every earlier one passed the work cap here and
+        # lost the finding, which the unchanged analysis reports.
+        names = ", ".join(f"v{i}" for i in range(100))
+        body = "\n".join(f"    v{i} = req.query.p{i}; work();" for i in range(100))
+        source = (f"function run(req, res, work, done) {{\n  let {names};\n  try {{\n{body}\n"
+                  f"  }} finally {{ done(); }}\n  res.send(v0);\n}}\n")
+        with tempfile.TemporaryDirectory(prefix="ubs-finally-distinct-") as root:
+            findings = list(self.engine(root, source).findings())
+        self.assertEqual(Counter(row[1] for row in findings), {"js.taint.xss": 1})
+
+
 @unittest.skipUnless(sys.platform.startswith("linux"), "GNU time reports peak RSS in KiB")
 class SinkFreeComponentCostTests(unittest.TestCase):
     def test_large_sink_free_import_component_stays_bounded(self) -> None:

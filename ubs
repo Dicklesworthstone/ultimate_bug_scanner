@@ -222,21 +222,21 @@ MODULE_PATH_TEMPLATE_LATEST="$REPO_RAW_LATEST/modules/ubs-%s.sh"
 
 # Known-good module digests (sha256) for supply-chain verification.
 declare -A MODULE_CHECKSUMS=(
-  [bash]='94e5f1ab173c917d6e97a6f1117fada4cc348dbab53cd548683f45904cba3c01'
-  [cpp]='3e60e43363e09b6bc3cbb78ddf186807b12b8005d3efdeafebf7207f05687be6'
-  [csharp]='e407215faf071feb3d31ff2f7649eea48401b02c3314c820d452e7bba219328b'
-  [elixir]='9a41635bbcbd24f84a5ce838a0f35b7c9360607002bccd4da68e54dacd4bbe69'
-  [golang]='16adc25eae6ef23c32d836c1d8ea6849e598f5f9af1832af5b24a447602b685f'
-  [hcl]='2d9267b91ae0c5c83875b89e9fa9d9926168109e4ecfbd0d8e1705f53b323665'
-  [java]='dcdfd2692761d50053b80fb0d2aeef002bb30615397eaebc20e00b654501ab1a'
-  [js]='702f45515de64841993b6784548cd8ef1bf5c494ebb1148e372c87aaf8ff9790'
-  [kotlin]='c1dbb570348874e7d362d597b42536eb21464c7a6129ca64c1161f44ff56d6aa'
-  [php]='4929bce5adcd666bc1ce101cfb7098e697d59904317cf2154379b222e6c1e070'
-  [python]='7c2bd6bc989630b839a3b84fea9c14c8b81644c718bd1def0ce3baaac4421cff'
-  [ruby]='beabc07df40f36f63876829bb118062404b24ef8bcc4acb12c29638e3984879f'
-  [rust]='09875e1a054ef13eb646a890fe9c7f89f3ce6dd971a7f2a14efa4bc030c8ad6e'
-  [sql]='f08a9797681ee90c6e15cb420c0e7ef6778123e39eb8ae12e3a0f00e09f7fb77'
-  [swift]='baa440d18cc98e0ba8526179be045d1eb83ba6340d4be21ecf702ae78c489129'
+  [bash]='5a8e11d71fb2130b1b333bdc8a296f3a50e71f17f21b573dd3fc1a66ecce2756'
+  [cpp]='bc86f3faca2241fe5d92882f6370ed981cba43b43c375639bbdee9bd38a3559e'
+  [csharp]='fb652da81296207369f4444997942a694e6684547f6c7c9f71a68966685abe52'
+  [elixir]='3d00daad9d075e47a128c3a46cb50c64e31804ffe006b767e832ca831fc802e0'
+  [golang]='8ed37af76c037d35d225ce33861eb5313102f13e56810f51b86fa5f423a9474c'
+  [hcl]='96f8b174dc2809598f0c6637c7728cbd326f4ec56f9f75eab0f5137a21e2919d'
+  [java]='783995a46a27f81aa4c681d3f84131c9702d38375b4da06462c0487bf965bba3'
+  [js]='fe8096541db4fe108320e6179b4fd278f3b165caf22d539eacd1793f5ab14efd'
+  [kotlin]='712f22c2fcb4b29f6bde3ca2e52badf348871891af5c0eeacbadccdfcecdbd5f'
+  [php]='782b90be1e6e479e4bcdc761f1a6a95341f9325eedd37735a25ccbe4f5f33ca6'
+  [python]='97ccf29c2169904b547d381ae73132b5258e1b0d9fb1338f25bfdadd2859c61b'
+  [ruby]='cb5497d19d4cb4b35cea9c0db4da6334132e139afdfff0b285c00c127436627e'
+  [rust]='d4fae08a66708197359208efc0086d8116737abe209ae08a7c8e2566838faed6'
+  [sql]='eff6577252b88d49d7bf4f44081ac12c0928158290417d4466b7269d30b8dcca'
+  [swift]='af010fa63d0ca74df83b61b4792296ec085927994c9342ced3eafdc59413d5d2'
 )
 
 # Helper assets used by some modules (AST correlation and type narrowing).
@@ -341,7 +341,7 @@ declare -A HELPER_CHECKSUMS=(
   ['helpers/ubs_core/analyzers/taint_java_redirect.py']='9b692ef24912c2a9fe1276bf19b8328d451fab5913aeaa1d9908a2aaf26f1e0d'
   ['helpers/ubs_core/analyzers/taint_java_sql.py']='56ff633be1543bbbdaeed6df03cfc8df80d157ee9b4a41d500048cd560e61278'
   ['helpers/ubs_core/analyzers/taint_java_traversal.py']='2b780e675840f251f6f5545e3856ff3c50e22358433e7bfab09bddebadd334fd'
-  ['helpers/ubs_core/analyzers/taint_js.py']='a282e06793cce147ecdbbb2b8fd1231c6489819a9a66aa4d7e4ed87f7664e600'
+  ['helpers/ubs_core/analyzers/taint_js.py']='bc42017fd5b1a0e46d7b6a4b7fd35a07f9b5c2571ab002ba10f8701d85fd717b'
   ['helpers/ubs_core/analyzers/taint_kotlin_sql.py']='c52803389df70d21da5479cf6094a81940c04258a697b131f9dcd2d3d97a20bd'
   ['helpers/ubs_core/analyzers/taint_php.py']='63a4788e772475f610e8e599eb626e8e5cf0b3838fbb2f5733cad9a11df1af0d'
   ['helpers/ubs_core/analyzers/taint_py.py']='9e1213edbb7454f19ba163ccbdb426ce50a281deb1974803f575ada34fc7b4fb'
@@ -612,7 +612,7 @@ declare -A HELPER_CHECKSUMS=(
   ['helpers/ubs_core/swift_rules.py']='a832cfbaa194d08944d2cc18b4683eb0ddc78b845da8de77163cb6882d605826'
   ['helpers/ubs_core/swift_scan.py']='859fbf43460a6737975a74bf5ee7efe20c41c12434cbce077d91261f0a509aae'
   ['helpers/ubs_core/taint_flow.py']='b50925e0f4bf7263f41650a1274c208b5e2c2a994d7cdfd518fb26b3dd5251cf'
-  ['lib/ubs-common.sh']='4716672393561b7d1b4f762a637904d6cc1433eb56a7ee59852abde2edd0e372'
+  ['lib/ubs-common.sh']='4fb35895cf9eaf9b780d7726120e6f2ad2b5c87695a0addc46b11210c78bc8bf'
 )
 
 # contract.json as shipped by earlier releases (sha256 -> first tag), kept out

@@ -800,6 +800,63 @@ def _cell_value(key, state):
     return state.cells.get(key, _cell_input(key))
 
 
+def _evidence(fact):
+    """A fact's traces with their evidence paths, which fact equality ignores."""
+    return frozenset((trace, trace.path) for trace in fact) if isinstance(fact, frozenset) else fact
+
+
+def _same_exit_state(left, right):
+    """Whether two exit states are identical, evidence paths included."""
+    if left is right:
+        return True
+    if left != right:
+        return False
+    return (all(_evidence(value) == _evidence(right[name]) for name, value in left.items())
+            and all(_evidence(value) == _evidence(right.cells[key]) for key, value in left.cells.items())
+            and all(_evidence(value) == _evidence(right.heap[ref][slot])
+                    for ref, slots in left.heap.items() for slot, value in slots.items()))
+
+
+def _completion_digest(value, exit_state):
+    """A hash that identical completions share, or None if a part is unhashable."""
+    try:
+        return hash((_evidence(value),
+                     frozenset((name, _evidence(fact)) for name, fact in exit_state.items()),
+                     frozenset((key, _evidence(fact)) for key, fact in exit_state.cells.items()),
+                     frozenset((ref, slot, _evidence(fact)) for ref, slots in exit_state.heap.items()
+                               for slot, fact in slots.items())))
+    except TypeError:
+        return None
+
+
+def _distinct_completions(pending, budget, *, valued=True):
+    """Keep the first of identical pending completions, in order (#252).
+
+    Replaying a finalizer for an identical completion repeats identical work
+    and yields an identical completion, which a later join absorbs. Without
+    this, every nested finalizer multiplied the throws pending inside it.
+    Completions are compared only with earlier ones of the same digest, so
+    many distinct completions cost linear work, not a comparison per pair.
+    """
+    distinct = []
+    groups = {}
+    for completion in pending:
+        value, exit_state = completion if valued else (None, completion)
+        if budget is not None:
+            budget.spend(1 + len(exit_state) + len(exit_state.cells) + _heap_work(exit_state.heap))
+        group = groups.setdefault(_completion_digest(value, exit_state), [])
+        for seen_value, seen_state in group:
+            if budget is not None:
+                budget.spend(1 + len(exit_state))
+            if ((value is seen_value or value == seen_value and _evidence(value) == _evidence(seen_value))
+                    and _same_exit_state(exit_state, seen_state)):
+                break
+        else:
+            group.append((value, exit_state))
+            distinct.append(completion)
+    return distinct
+
+
 def _join_states(*states):
     states = [state for state in states if state is not None]
     if not states:
@@ -7252,12 +7309,12 @@ class _Flow:
                 self.breaks[break_count:] = []
                 self.continues[continue_count:] = []
                 for destination, pending in ((self.returns, returns), (self.throws, throws)):
-                    for value, exit_state in pending:
+                    for value, exit_state in _distinct_completions(pending, state.budget):
                         tail = self.block(node.extra, exit_state.copy())
                         if tail is not None:
                             destination.append((value, tail))
                 for destination, pending in ((self.breaks, breaks), (self.continues, continues)):
-                    for exit_state in pending:
+                    for exit_state in _distinct_completions(pending, state.budget, valued=False):
                         tail = self.block(node.extra, exit_state.copy())
                         if tail is not None:
                             destination.append(tail)

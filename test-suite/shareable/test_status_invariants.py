@@ -345,6 +345,39 @@ def check_allow_partial_exits_on_findings(tmpdir: Path) -> None:
           f"exit_code={doc.get('exit_code')!r} but the process returned {proc.returncode}")
 
 
+def check_final_line_names_run_status(tmpdir: Path) -> None:
+    """The last line tells an error run from a partial one (issue #253).
+
+    CI logs often show only that line. Both runs below fail the same python
+    module the same way ("python: error") and exit 2: in the partial run the
+    real bash scanner completes, in the error run python is the only module
+    requested. A module that timed out alone leaves a partial run with
+    nothing completed. The line may suggest UBS_ALLOW_PARTIAL=1 only where
+    setting it changes the exit, which each case also runs to confirm.
+    """
+    target, bin_dir = make_workspace(tmpdir / "final-line")
+    failed = {"STUB_MODE": "clean", "STUB_EXIT": "2"}
+    timed_out = {"STUB_MODE": "sleep", "STUB_EXIT": "0",
+                 "UBS_MODULE_TIMEOUT": "5", "UBS_MODULE_TIMEOUT_GRACE": "1"}
+    hint = "Set UBS_ALLOW_PARTIAL=1 to accept partial results."
+    for case_id, stub_env, only, prefix, offers_hint in (
+            ("partial", failed, "python,bash", "✗ Partial run: python: error.", True),
+            ("error", failed, "python", "✗ Run error: python: error.", False),
+            ("partial-nothing-completed", timed_out, "python", "✗ Partial run: python:", False)):
+        for fmt_args in ([], ["--format=json"]):
+            name = f"final-line/{case_id}/{'json' if fmt_args else 'text'}"
+            proc = run_scan(target, bin_dir, fmt_args, stub_env, only=only)
+            lines = [line for line in proc.stderr.splitlines() if line.strip()]
+            last = lines[-1] if lines else ""
+            check(f"{name}/exit-2", proc.returncode == 2,
+                  f"expected 2, got {proc.returncode}\n{proc.stderr[-400:]}")
+            check(f"{name}/names-status", last.startswith(prefix), f"last line: {last!r}")
+            check(f"{name}/accept-hint", (hint in last) == offers_hint, f"last line: {last!r}")
+        accepted = run_scan(target, bin_dir, ["--format=json"], {**stub_env, "UBS_ALLOW_PARTIAL": "1"}, only=only)
+        check(f"final-line/{case_id}/hint-matches-behaviour", (accepted.returncode != 2) == offers_hint,
+              f"UBS_ALLOW_PARTIAL=1 exited {accepted.returncode}\n{accepted.stderr[-400:]}")
+
+
 def check_new_only_preserves_execution_state(tmpdir: Path) -> None:
     """--new-only filters findings; it must not filter the failure."""
     target, bin_dir = make_workspace(tmpdir / "new-only")
@@ -614,6 +647,7 @@ def main() -> int:
         check_matrix(tmpdir)
         check_failed_module_diagnostics(tmpdir)
         check_allow_partial_exits_on_findings(tmpdir)
+        check_final_line_names_run_status(tmpdir)
         check_new_only_preserves_execution_state(tmpdir)
         check_incomplete_scan_refuses_baseline(tmpdir)
         check_analyzer_failure_is_never_a_clean_module(tmpdir)

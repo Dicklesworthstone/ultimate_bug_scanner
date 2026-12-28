@@ -324,6 +324,48 @@ class ArgparseSourceTests(SourceTest):
                 self.scan(source + 'try:\n p.parse_args(["--help"])\n'
                           'except (KeyError,ValueError):\n cursor.execute(input())\n')
 
+    def test_module_docstring_is_inert_parser_metadata(self):
+        # ArgumentParser(description=__doc__) is the usual CLI header (#251).
+        sources = (
+            '"""Sample CLI."""\nimport argparse\np=argparse.ArgumentParser(description=__doc__)\n'
+            'p.add_argument("--query")\ncursor.execute(p.parse_args().query)\n',
+            'import argparse\np=argparse.ArgumentParser(epilog=__doc__)\n'
+            'p.add_argument("--query")\ncursor.execute(p.parse_args().query)\n',
+            '"""Sample CLI."""\nimport argparse\ndef main():\n'
+            ' p=argparse.ArgumentParser(description=__doc__)\n'
+            ' p.add_argument("--query")\n cursor.execute(p.parse_args().query)\n',
+        )
+        for source in sources:
+            with self.subTest(source=source):
+                self.assert_rules(source, 'sql')
+
+    def test_rebindable_module_docstring_stays_unresolved(self):
+        parser = ('p=argparse.ArgumentParser(description=__doc__)\n'
+                  'p.add_argument("--query")\ncursor.execute(p.parse_args().query)\n')
+        writers = (
+            '__doc__ = input()\n',
+            'del __doc__\n',
+            'def reset():\n global __doc__\n __doc__ = input()\nreset()\n',
+        )
+        for writer in writers:
+            with self.subTest(writer=writer), self.assertRaises(taint_py.AnalysisLimit):
+                self.scan('"""Doc."""\nimport argparse\n' + writer + parser)
+
+    def test_imported_module_docstring_write_keeps_it_unresolved(self):
+        view = ('"""Doc."""\nimport argparse\np=argparse.ArgumentParser(description=__doc__)\n'
+                'p.add_argument("--query")\ncursor.execute(p.parse_args().query)\n')
+
+        def scan(peer):
+            with temporary_directory(prefix='ubs-taint-dataflow-') as tmp:
+                paths = [Path(tmp) / 'view.py', Path(tmp) / 'other.py']
+                paths[0].write_text(view, encoding='utf-8')
+                paths[1].write_text(peer, encoding='utf-8')
+                return sorted(f['rule'] for f in taint_py.run(RunContext(lang='python', files=paths)))
+
+        self.assertEqual(scan('import view\nVALUE = 1\n'), ['python.taint.sql'])
+        with self.assertRaises(taint_py.AnalysisLimit):
+            scan('import view\nview.__doc__ = input()\n')
+
     def test_dynamic_argv_namespace_and_file_expansion_are_explicit(self):
         sources = (
             'import argparse\np=argparse.ArgumentParser(fromfile_prefix_chars="@")\n',

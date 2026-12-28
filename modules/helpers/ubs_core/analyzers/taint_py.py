@@ -3161,6 +3161,22 @@ class _Flow:
             return True
         return any(name in _local_names(scope) for scope, _outer in self.class_environments)
 
+    def module_doc(self):
+        """Return the module docstring constant that an unbound __doc__ reads.
+
+        A class body reads its own class docstring instead. Every scanned
+        module must be free of __doc__ writers, since an imported module's
+        __doc__ is writable through its module object (#251).
+        """
+        if '__doc__' in self.engine.global_names or self.class_environments:
+            return None
+        project = self.engine.project
+        engines = ((self.engine,) if project is None
+                   else (engine for _path, _text, engine, _offset in project.sources))
+        if any(engine.module_doc_writers for engine in engines):
+            return None
+        return self.engine.module_doc_binding
+
     def global_contents(self, name, state):
         if name in state.deleted_globals:
             return _CellContents(bound=False)
@@ -12736,6 +12752,8 @@ class _Flow:
                 fact = state.value(slot)
                 binding = state.bindings[slot]
                 self.expression_facts[node] = fact
+            if binding is None and node.id == '__doc__':
+                binding = self.module_doc()
             if any((value if isinstance(value, str) else value.name
                     if isinstance(value, _BoundCallable) and value.namespace_proven else None)
                    in _URLLIB3_INTERNALS for value in _binding_choices(binding)):
@@ -14632,6 +14650,25 @@ class _Analysis:
             for node in literal_authority)
         self.generator_attribute_writes = {node.attr for node in nodes if isinstance(node, ast.Attribute)
                                            and isinstance(node.ctx, (ast.Store, ast.Del))}
+        # A module reads its own docstring through __doc__ (#251). Any syntax
+        # that can bind, delete or name it, including an attribute write on a
+        # module object, code strings and namespace access, keeps the read
+        # unresolved. Under python -OO the value is None instead, which only
+        # changes help text and is still an inert constant.
+        self.module_doc_writers = self.generator_namespace_exposed or '__doc__' in self.generator_attribute_writes or any(
+            isinstance(node, ast.Name) and node.id == '__doc__' and not isinstance(node.ctx, ast.Load)
+            or isinstance(node, ast.arg) and node.arg == '__doc__'
+            or isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler))
+            and node.name == '__doc__'
+            or isinstance(node, ast.alias) and (node.asname or node.name.split('.')[0]) == '__doc__'
+            or isinstance(node, (ast.Global, ast.Nonlocal)) and '__doc__' in node.names
+            or isinstance(node, ast.keyword) and node.arg == '__doc__'
+            or isinstance(node, ast.Constant) and isinstance(node.value, str) and '__doc__' in node.value
+            or isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {'exec', 'eval'}
+            or _pattern_capture(node) == '__doc__'
+            for node in nodes)
+        docstring = ast.get_docstring(tree, clean=False) if isinstance(tree, ast.Module) else None
+        self.module_doc_binding = ast.Constant(value=None) if docstring is None else _LiteralString(docstring)
         self.generator_index_protocol_defined = any(
             isinstance(node, ast.ClassDef) and any(
                 isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) and member.name == '__index__'
